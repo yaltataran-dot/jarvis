@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { plural, prepareForSpeech } from '../src/lib/speechText.ts'
+import { plural, prepareForSpeech, splitForVoice, VOICE_LINE_MAX } from '../src/lib/speechText.ts'
 
 const ru = (s: string) => prepareForSpeech(s, 'ru')
 
@@ -192,4 +192,22 @@ test('punctuation that reads badly', () => {
 
 test('English mode keeps English expansions', () => {
   assert.equal(prepareForSpeech('Battery at 5%', 'en'), 'Battery at 5 percent.')
+})
+
+test('a tariff is read as words, not as a symbol and a slash', () => {
+  const said = prepareForSpeech('Стандарт 30 ₽/км, Минивэн 55 руб/км.', 'ru')
+  assert.doesNotMatch(said, /₽|\//)
+  assert.match(said, /за километр/)
+})
+
+test('a line too long for the voice is cut at a clause, losing no word; a short one is left alone', () => {
+  assert.deepEqual(splitForVoice('Короткая строка.'), ['Короткая строка.'])
+  const long = Array.from({ length: 30 }, (_, i) => `часть номер ${i}`).join(', ')
+  const parts = splitForVoice(long)
+  assert.ok(parts.length > 1)
+  assert.ok(parts.every((p) => p.length <= VOICE_LINE_MAX + 1), parts.map((p) => p.length).join())
+  assert.equal(parts.join(' '), long)
+  assert.ok(parts.slice(0, -1).every((p) => p.endsWith(',')))
+  const word = 'я'.repeat(500)
+  assert.equal(splitForVoice(word).join(''), word)
 })

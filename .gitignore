@@ -30,3 +30,37 @@ dist-ssr
 
 # Copied out of node_modules by scripts/start.mjs — 34MB of build output.
 public/mediapipe/
+
+# Local data, browser profiles, and agent authentication
+data/
+/backups/
+**/profile/
+**/sessions/
+**/credentials/
+.claude/
+.codex/
+.aws/
+.ssh/
+.playwright-mcp/
+claude-no-login/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.token
+*.tsbuildinfo
+/agents/hub/connector-grants.json
+
+# Local renders can contain deployment contact details.
+/agents/brand/brand.html
+/agents/brand/overlay-1080x1350.png
+/agents/brand/yug-transfer-overlay-1080x1350.png
+/agents/brand/preview.png

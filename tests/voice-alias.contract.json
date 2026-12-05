@@ -1,0 +1,38 @@
+{
+  "_": "The voice-alias contract, v1. THE SAME FILE lives in jarvis-memory (the bridge) and jarvis-core-handoff (the page); each side's tests read it, so the two cannot drift apart unnoticed. Change it in both, together.",
+  "contract": 1,
+  "paths": {
+    "lookup": "/voice-alias/lookup",
+    "propose": "/voice-alias/propose",
+    "confirm": "/voice-alias/confirm"
+  },
+  "intents": {
+    "open-project": { "project": ["yug-transfer"] }
+  },
+  "reserved": ["стоп", "хватит", "отмена", "отмени", "отбой", "тихо", "замолчи", "молчи", "достаточно", "подожди", "погоди", "постой", "да", "нет", "stop", "cancel", "enough", "quiet", "wait"],
+  "limits": { "phrase": 200, "minPhrase": 6, "minWords": 2, "pendingMax": 50 },
+  "requests": {
+    "lookup": { "v": 1, "text": "открой проект ю в трансфер" },
+    "propose": { "v": 1, "heard": "открой проект ю в трансфер", "corrected": "открой проект Юг-Трансфер", "intent": "open-project", "params": { "project": "yug-transfer" } },
+    "confirm": { "v": 1, "id": 1, "token": "0123456789abcdef0123456789abcdef" }
+  },
+  "refused": [
+    { "name": "an intent nobody knows", "route": "propose", "request": { "v": 1, "heard": "включи свет в доме", "intent": "turn-on-lights", "params": {} }, "reason": "bad-intent" },
+    { "name": "an intent given as something else than text", "route": "propose", "request": { "v": 1, "heard": "открой проект ю в трансфер", "intent": ["open-project"], "params": { "project": "yug-transfer" } }, "reason": "bad-intent" },
+    { "name": "a project that does not exist", "route": "propose", "request": { "v": 1, "heard": "открой проект ю в трансфер", "intent": "open-project", "params": { "project": "evil" } }, "reason": "bad-params" },
+    { "name": "a parameter the intent does not have", "route": "propose", "request": { "v": 1, "heard": "открой проект ю в трансфер", "intent": "open-project", "params": { "project": "yug-transfer", "url": "https://evil.example/" } }, "reason": "bad-params" },
+    { "name": "no parameters at all", "route": "propose", "request": { "v": 1, "heard": "открой проект ю в трансфер", "intent": "open-project", "params": {} }, "reason": "bad-params" },
+    { "name": "parameters that are not an object", "route": "propose", "request": { "v": 1, "heard": "открой проект ю в трансфер", "intent": "open-project", "params": "yug-transfer" }, "reason": "bad-params" },
+    { "name": "a stop word", "route": "propose", "request": { "v": 1, "heard": "стоп стоп", "intent": "open-project", "params": { "project": "yug-transfer" } }, "reason": "reserved" },
+    { "name": "one word", "route": "propose", "request": { "v": 1, "heard": "трансфер", "intent": "open-project", "params": { "project": "yug-transfer" } }, "reason": "too-short" },
+    { "name": "a credential", "route": "propose", "request": { "v": 1, "heard": "мой ключ sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "intent": "open-project", "params": { "project": "yug-transfer" } }, "reason": "secret" },
+    { "name": "a phrase that is not text", "route": "propose", "request": { "v": 1, "heard": 42, "intent": "open-project", "params": { "project": "yug-transfer" } }, "reason": "bad-phrase" },
+    { "name": "the corrected phrase is the heard one", "route": "propose", "request": { "v": 1, "heard": "открой проект юг трансфер", "corrected": "Открой проект Юг-Трансфер!", "intent": "open-project", "params": { "project": "yug-transfer" } }, "reason": "same-phrase" },
+    { "name": "a field nobody asked for", "route": "propose", "request": { "v": 1, "heard": "открой проект ю в трансфер", "intent": "open-project", "params": { "project": "yug-transfer" }, "exec": "rm -rf /" }, "reason": "bad-request" },
+    { "name": "a version the bridge does not speak", "route": "lookup", "request": { "v": 2, "text": "открой проект ю в трансфер" }, "reason": "unsupported-version" },
+    { "name": "no version", "route": "lookup", "request": { "text": "открой проект ю в трансфер" }, "reason": "unsupported-version" },
+    { "name": "a lookup of something that is not text", "route": "lookup", "request": { "v": 1, "text": { "$ne": "" } }, "reason": "bad-request" },
+    { "name": "a confirmation with no token", "route": "confirm", "request": { "v": 1, "id": 1 }, "reason": "bad-request" },
+    { "name": "a confirmation by a fractional id", "route": "confirm", "request": { "v": 1, "id": 1.5, "token": "x" }, "reason": "bad-request" }
+  ]
+}

@@ -1,0 +1,5 @@
+These three parsers are based on the Yug-Transfer tools' server modules:
+vseZakazyDetailParse.mjs, vseZakazyAccountParse.mjs, and vseZakazyFinance.mjs.
+The first two have had deployment paths scrubbed from comments.
+Set JARVIS_BROWSER_UPSTREAM to an external checkout to compare implementations.
+PROVENANCE.sha256 records the checksums of the vendored copies.

@@ -1,6 +1,4 @@
 import {
-  env,
-  USE_ELEVENLABS,
   BACKEND,
   TTS_ENGINE,
   KOKORO_VOICE,
@@ -8,9 +6,28 @@ import {
   LANG,
 } from '../config'
 import * as kokoro from './kokoro'
-import { caps } from './capabilities'
-import { prepareForSpeech } from './speechText'
+import { bridgeAnswered, caps } from './capabilities'
+import { scenePace, SPEECH_HOLD_MS } from './renderPace'
+import { prepareForSpeech, splitForVoice } from './speechText'
+import { createVoiceLines, failureOfStatus, type LineAttempt } from './voiceLine'
 import { takeSentences } from './sentences'
+import { screenWake } from './screenWake'
+import { fold, publishOutput, TOP_BIN_256 } from './voiceSpectrum'
+
+/** After a whole answer has been said, before the screen may sleep: covers the step to the next answer. */
+export const BETWEEN_ANSWERS_MS = 1500
+/**
+ * A speaker whose queue ran dry before its answer was over: a pause mid-answer
+ * — a search, a slow next sentence — during which the screen stays on.
+ *
+ * Not the normal way a speaker lets go. Every answer's speaker is ended by its
+ * turn (spk.end()) or cancelled (a stop, a superseding question, or a failed
+ * turn's floor release, which cancels it), and a turn itself fails after
+ * TURN_LIMIT_MS (180 s) in bridge.ts. This only catches a speaker nothing ever
+ * ends, so it sits above that limit: no real answer is cut short by it. It was
+ * 45 s, which let the screen dim in a long search mid-answer.
+ */
+export const QUIET_SPEAKER_MS = 200_000
 
 /**
  * Speech output.
@@ -68,14 +85,14 @@ const ECHO_TAIL_MS = 3000
  * indistinguishable. This tells them apart at a glance.
  */
 export const diag = {
-  engine: 'system' as 'system' | 'kokoro' | 'elevenlabs' | 'piper',
+  engine: 'system' as 'system' | 'kokoro' | 'piper' | 'yandex',
   /** Utterances handed to an engine — the OS voice or an audio element. */
   spoken: 0,
   /**
    * Of those, how many actually began producing sound.
    *
    * Counted for EVERY engine, which it did not used to be: this was incremented
-   * only in speakNative's onstart, so on the ElevenLabs path — the good path,
+   * only in speakNative's onstart, so on the bridge-voice path — the good path,
    * the one a configured machine actually uses — it stayed at zero forever.
    * The diagnostics panel reads this to decide whether he is audible at all, so
    * a working cloud voice reported "no sound produced", and the T self-test
@@ -89,10 +106,20 @@ export const diag = {
   lastError: '',
   /** Set once the OS voice has proved unusable; the cloud voice takes over. */
   nativeBroken: false,
-  /** Sentences rescued by the bridge's ElevenLabs proxy. */
+  /** Sentences rescued by the bridge's speech proxy. */
   rescued: 0,
   voice: '',
   lastText: '',
+  /** Speakers cut off mid-answer. */
+  cuts: 0,
+  /** Lines left unspoken, their words on the screen: the voice could not make them. */
+  unspoken: 0,
+  /**
+   * The last cut, as it found the speaker: whether sound was coming out (an
+   * audio element or the OS voice), and how many sentences were waiting and
+   * thrown away with the unspoken rest of the stream.
+   */
+  lastCut: { playing: false, dropped: 0 },
 }
 
 if (typeof window !== 'undefined') {
@@ -105,9 +132,30 @@ if (typeof window !== 'undefined') {
  * A broken system voice is not a transient condition — it fails identically on
  * every sentence — so retrying it per line would make the whole answer stutter
  * through the same dead path. After the first real failure everything routes to
- * the bridge's speech proxy instead, which holds an ElevenLabs key already.
+ * the bridge's speech proxy instead (Yandex, or Piper behind it).
  */
 let nativeBroken = false
+
+export type VoiceNotice = 'main' | 'silent'
+let voiceListener: ((n: VoiceNotice) => void) | null = null
+let lastNotice: VoiceNotice = 'main'
+/** That a line is unspoken is said on the screen, and so is the voice coming back. */
+export function onVoiceNotice(fn: (n: VoiceNotice) => void) {
+  voiceListener = fn
+}
+function notifyVoice(n: VoiceNotice) {
+  // 'silent' every time: each new question clears the note from the screen, and the outage may still be on.
+  if (n === 'main' && lastNotice === 'main') return
+  lastNotice = n
+  voiceListener?.(n)
+}
+
+/** The one voice of a page with a bridge (voiceLine.ts). Shared by every speaker, so an outage is known to the next answer. */
+const voiceLines = createVoiceLines({
+  attempt: (text, signal) => askBridgeForLine(text, signal),
+  onUp: () => notifyVoice('main'),
+  discard: (url) => URL.revokeObjectURL(url),
+})
 
 let speakingAt = 0
 
@@ -307,7 +355,9 @@ function pickVoice(): SpeechSynthesisVoice | null {
  *  quietly replaced. */
 export function currentVoiceName(): string {
   if (caps().ttsEngine === 'piper') return piperLabel(piperVoice())
-  if (USE_ELEVENLABS || caps().tts) return 'ElevenLabs'
+  if (caps().ttsEngine === 'yandex') return 'Yandex'
+  if (caps().tts) return 'Piper'
+  if (BACKEND === 'bridge') return LANG === 'ru' ? 'Только текст' : 'Text only'
   if (TTS_ENGINE === 'kokoro' && !kokoro.isUnavailable()) {
     return KOKORO_VOICE.replace(/^bm_/, '')
   }
@@ -362,6 +412,8 @@ export function cycleVoice(): string {
     }
     return piperLabel(next)
   }
+  // The bridge's voice is the voice: the browser's list is not a choice here.
+  if (BACKEND === 'bridge') return currentVoiceName()
   const list = candidateVoices()
   if (!list.length) return 'default'
   const now = pickVoice()
@@ -451,6 +503,8 @@ type Item = {
   heard: string
   /** Generation starts one sentence ahead, not all at once. */
   audio?: Promise<string | null> | null
+  /** No sound is on its way for this line (yet): it must not count as him speaking, or the microphone stays shut. */
+  quiet?: boolean
 }
 
 /**
@@ -532,6 +586,10 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
 
   let currentAudio: HTMLAudioElement | null = null
   let nativeInFlight = false
+  /** The sentence this speaker has put in `speaking`, while it is there. */
+  let saying = ''
+  /** Ends every request of this speaker at a stop: nothing asked for by a cut answer is ever played. */
+  const requests = new AbortController()
   let drained: Array<() => void> = []
 
   const settleDrained = () => {
@@ -539,6 +597,23 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
     drained = []
     for (const r of waiting) r()
   }
+
+  /**
+   * This answer's claim on the screen (screenWake.ts): taken when the speaker
+   * is made — the turn has begun, and the first word can be 20 s away — renewed
+   * at every real sound, kept through the pauses between sentences however long
+   * the model takes over the next one, and let go once the whole answer has
+   * been said, or at once on a stop. `ending` is set by end(): only then is an
+   * empty queue the end of the answer rather than a pause in it. Every hold is
+   * capped at QUIET_SPEAKER_MS, so a sound whose end never fires cannot keep
+   * the screen on for good.
+   */
+  const wakeOwner = {}
+  let ending = false
+  screenWake.hold(wakeOwner, QUIET_SPEAKER_MS)
+  const soundStarted = () => screenWake.hold(wakeOwner, QUIET_SPEAKER_MS)
+  /** The queue ran dry. The end of the answer, or a pause in one that never said it had ended. */
+  const queueDry = () => screenWake.letGo(wakeOwner, ending ? BETWEEN_ANSWERS_MS : QUIET_SPEAKER_MS)
 
   const enqueue = (sentence: string, priority = false) => {
     if (cancelled) return
@@ -548,14 +623,15 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
     if (!text) return
 
     const written = shape(sentence)
-    const item: Item = { text, heard: written === text ? text : `${written} ${text}` }
+    const parts = splitForVoice(text)
+    const items: Item[] = parts.map((part) => ({ text: part, heard: written === text ? part : `${written} ${part}` }))
     if (priority) {
       // Genuinely ahead of the queue this time. The old `say()` appended to the
       // same chain and only appeared to preempt because it was called when the
       // queue happened to be empty.
-      queue.unshift(item)
+      queue.unshift(...items)
     } else {
-      queue.push(item)
+      queue.push(...items)
     }
     // The sentence that will play next starts generating now, not when the one
     // playing ends. The pump only primed at the moment it moved on, which is
@@ -568,25 +644,27 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
     void pump()
   }
 
-  /** null means "no audio pipeline, use the system voice directly". */
-  function synthesise(text: string): Promise<string | null> | null {
-    // Prefer the ElevenLabs voice whenever the bridge reports it is available —
-    // for a demo the timbre is worth the round trip, and this is what makes the
-    // premium path automatic with no flag to set. It falls back to the browser
-    // voice on any failure, so a student without a key still hears him speak.
-    // `nativeBroken` latches on once the system voice has proved unusable.
-    if (USE_ELEVENLABS || caps().tts || nativeBroken) {
+  /** null means: no audio for this line. With a bridge the words stay on the screen; without one the system voice says them. */
+  function synthesise(item: Item): Promise<string | null> | null {
+    if (BACKEND === 'bridge') {
+      // The bridge said it has no speech, or the voice is resting after an outage. The browser's voice does not stand
+      // in for it, here or anywhere: one voice or none (voiceLine.ts).
+      if ((bridgeAnswered() && !caps().tts) || voiceLines.resting()) {
+        item.quiet = true
+        return null
+      }
       // Recorded at the moment the tier is chosen rather than only when the
-      // native voice latches over. Without this the panel reported 'system'
-      // for a session that had spoken every one of its sentences through
-      // ElevenLabs, which makes the one field naming the engine useless
-      // exactly when you are trying to work out which engine is at fault.
-      diag.engine = caps().ttsEngine ?? 'elevenlabs'
-      return fetchCloudAudio(text, style).catch(() => null)
+      // native voice latches over, so the one field naming the engine stays true.
+      diag.engine = caps().ttsEngine ?? 'yandex'
+      return voiceLines.fetch(item.text, requests.signal, () => {
+        item.quiet = true
+        if (saying === item.heard && speaking === item.heard) setSpeaking('')
+      })
     }
+    if (nativeBroken) return null
     if (TTS_ENGINE === 'kokoro' && !kokoro.isUnavailable()) {
       diag.engine = 'kokoro'
-      return kokoro.speak(text).catch(() => null)
+      return kokoro.speak(item.text).catch(() => null)
     }
     diag.engine = 'system'
     return null
@@ -594,7 +672,7 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
 
   /** Start generating an item's audio if it hasn't begun. */
   const prime = (item: Item | undefined) => {
-    if (item && item.audio === undefined) item.audio = synthesise(item.text)
+    if (item && item.audio === undefined) item.audio = synthesise(item)
   }
 
   async function pump(): Promise<void> {
@@ -616,43 +694,50 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
       }
     } finally {
       pumping = false
+      if (!cancelled && !queue.length) queueDry()
       if (cancelled || !queue.length) settleDrained()
     }
   }
 
   async function speakOne(item: Item): Promise<void> {
     if (cancelled) return
-    setSpeaking(item.heard)
+    saying = item.heard
+    if (!item.quiet) setSpeaking(item.heard)
     try {
       const url = item.audio ? await item.audio : null
-      if (cancelled) return
-      // A failed generation is not a failed turn — drop to the system voice.
+      if (cancelled) {
+        if (url) URL.revokeObjectURL(url)
+        return
+      }
       if (url) {
+        if (item.quiet) {
+          // It came through on another try: from here it is sound again.
+          item.quiet = false
+          setSpeaking(item.heard)
+        }
         await playUrl(url, item.text)
         return
       }
+      // With a bridge there is one voice. A line it could not make stays unspoken, its words on the screen.
+      if (BACKEND === 'bridge') {
+        diag.unspoken++
+        notifyVoice('silent')
+        return
+      }
 
+      // No bridge: the system voice is the voice, for the whole session.
       const spoke = await speakNative(item.text)
       if (spoke || cancelled) return
 
-      // The OS voice produced no sound. That is not recoverable by retrying it,
-      // so latch it off and rescue this sentence through the bridge's speech
-      // proxy — which already holds an ElevenLabs key borrowed from the MCP
-      // config. Losing the better timbre is a far smaller failure than a
-      // assistant that answers in silence.
+      // The OS voice produced no sound, and retrying it does not help: stop asking it.
       if (!nativeBroken) {
         nativeBroken = true
         diag.nativeBroken = true
-        diag.engine = 'elevenlabs'
-        console.warn('[jarvis] system voice is not producing sound — using the bridge speech proxy from here on')
-      }
-      const rescue = await fetchCloudAudio(item.text, style).catch(() => null)
-      if (rescue && !cancelled) {
-        diag.rescued++
-        await playUrl(rescue, item.text)
+        console.warn('[jarvis] system voice is not producing sound')
       }
     } finally {
       if (speaking === item.heard) setSpeaking('')
+      saying = ''
     }
   }
 
@@ -724,6 +809,7 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
         started = true
         diag.started++
         diag.lastError = ''
+        soundStarted()
         if (watchdog) clearTimeout(watchdog)
         // Chrome stops speaking after roughly fifteen seconds unless the engine
         // is nudged. A pause/resume pair is the standard keepalive and is
@@ -791,14 +877,20 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
       // see the onplaying handler below.
       diag.spoken++
       diag.lastText = text.slice(0, 60)
+      const said = engineOfUrl.get(url)
+      engineOfUrl.delete(url)
+      if (said) diag.engine = said
       diag.voice =
         diag.engine === 'kokoro'
           ? KOKORO_VOICE
           : diag.engine === 'piper'
             ? piperLabel(piperVoice())
-            : 'ElevenLabs'
+            : diag.engine === 'yandex'
+              ? 'Yandex'
+              : 'bridge'
 
       let read: (() => number) | null = null
+      let withdraw: (() => void) | null = null
       const ctx = outputContext()
       if (ctx) {
         try {
@@ -815,6 +907,9 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
             for (let i = 2; i < bins.length; i++) sum += bins[i]
             return Math.min(1, (sum / (bins.length - 2) / 255) * 3.5)
           }
+          // The same frame, for the wave round the logo; `tick` below
+          // refreshes `bins` every frame through read().
+          withdraw = publishOutput((out) => fold(bins, out, TOP_BIN_256))
         } catch {
           /* the analyser is a nice-to-have */
         }
@@ -831,7 +926,9 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
       const finish = () => {
         if (done) return
         done = true
+        scenePace.release()
         cancelAnimationFrame(raf)
+        withdraw?.()
         outLevel = 0.12
         URL.revokeObjectURL(url)
         if (currentAudio === audio) currentAudio = null
@@ -841,8 +938,10 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
       // SpeechSynthesisUtterance.onstart, and it is what makes the diagnostics
       // verdict — and the T self-test — tell the truth on the premium path.
       audio.onplaying = () => {
+        scenePace.release()
         diag.started++
         diag.lastError = ''
+        soundStarted()
       }
       audio.onended = finish
       audio.onerror = () => {
@@ -857,6 +956,7 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
       // paused element never fires `ended`. Without this the promise never
       // settles and every await behind it hangs for the life of the page.
       audio.onpause = finish
+      scenePace.hold(SPEECH_HOLD_MS, performance.now())
       void audio.play().catch((err) => {
         diag.failures++
         diag.lastError = String((err as Error)?.name ?? 'play-rejected')
@@ -878,22 +978,39 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
       for (const s of sentences) enqueue(s)
     },
     async end() {
+      ending = true
       if (buffer.trim()) {
         enqueue(buffer)
         buffer = ''
       }
       if (cancelled) return
-      if (!pumping && !queue.length) return
+      if (!pumping && !queue.length) {
+        // Already said in full: start the short wait before the screen may sleep.
+        queueDry()
+        return
+      }
       await new Promise<void>((resolve) => drained.push(resolve))
     },
     cancel() {
       if (cancelled) return
       cancelled = true
+      diag.cuts++
+      diag.lastCut = {
+        playing: Boolean(currentAudio) || nativeInFlight,
+        dropped: queue.length + (buffer.trim() ? 1 : 0),
+      }
       buffer = ''
+      // Whatever was already fetched for the lines thrown away goes with them, and what is on its way is called off.
+      for (const item of queue) void item.audio?.then((url) => url && URL.revokeObjectURL(url))
       queue.length = 0
+      requests.abort()
       // Keep the echo tail: the words already in the air still have to be
       // recognised and discarded, even though he has stopped adding to them.
-      setSpeaking('')
+      // Only this speaker's own sentence, though: `speaking` is the page's one
+      // record of what is audible, and clearing another speaker's sentence
+      // opened the microphone to it — he heard himself as a command.
+      if (saying && speaking === saying) setSpeaking('')
+      saying = ''
 
       // Only reach for the global cancel if this speaker actually has a native
       // utterance out — speechSynthesis.cancel() is document-wide and would
@@ -910,58 +1027,46 @@ export function createSpeaker(options: { style?: SpeechStyle } = {}): Speaker {
         currentAudio = null
       }
       outLevel = 0
+      // Stopped: the screen goes back to its own timer at once.
+      screenWake.letGo(wakeOwner, 0)
       settleDrained()
     },
     level: () => outLevel,
   }
 }
 
-/** Only used when USE_ELEVENLABS is on. Bridge proxy first (it already holds
- *  the key), then a direct key, then null to fall back to the native voice. */
-async function fetchCloudAudio(text: string, style: SpeechStyle = 'normal'): Promise<string | null> {
-  if (BACKEND === 'bridge') {
-    try {
-      const res = await fetch(`${BRIDGE_HTTP_URL}/tts`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        // The voice matters only to Piper; ElevenLabs uses the bridge's own.
-        body: JSON.stringify({ text, voice: piperVoice(), style }),
-      })
-      if (res.ok) return URL.createObjectURL(await res.blob())
-    } catch {
-      /* fall through */
-    }
-  }
+/** Which engine really produced the audio behind a blob URL, as /tts said in
+ *  x-jarvis-tts. A line that fell back from Yandex to Piper is Piper here, so
+ *  the diagnostics name the voice that spoke, not the one that was asked. */
+const engineOfUrl = new Map<string, 'yandex' | 'piper'>()
 
-  if (env.elevenKey) {
-    try {
-      const res = await fetch(
-        `https://api.elevenlabs.io/v1/text-to-speech/${env.elevenVoiceId}/stream` +
-          `?output_format=mp3_22050_32&optimize_streaming_latency=3`,
-        {
-          method: 'POST',
-          headers: {
-            'xi-api-key': env.elevenKey,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            text,
-            model_id: 'eleven_flash_v2_5',
-            // Stated, not detected — see the same field in bridge/server.mjs.
-            language_code: LANG,
-            voice_settings: {
-              stability: 0.4,
-              similarity_boost: 0.75,
-              speed: 1.05,
-            },
-          }),
-        },
-      )
-      if (res.ok) return URL.createObjectURL(await res.blob())
-    } catch {
-      /* fall through */
+/** The bridge's /tts, which holds the speech credentials: the page never does and calls no speech service itself. One try. */
+async function askBridgeForLine(text: string, signal: AbortSignal): Promise<LineAttempt> {
+  try {
+    const res = await fetch(`${BRIDGE_HTTP_URL}/tts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      // The voice matters only to Piper; Yandex uses the bridge's own.
+      body: JSON.stringify({ text, voice: piperVoice(), style: 'normal' }),
+      signal,
+    })
+    if (!res.ok) return failureOfStatus(res.status)
+    const said = res.headers.get('x-jarvis-tts')
+    const expected = caps().ttsEngine
+    // Audio in any voice but the one the bridge named is not played: an older bridge, still running behind this page, could send it.
+    if (said && expected && said !== expected) {
+      console.warn(`[jarvis] /tts answered in ${said}, not ${expected}: not played`)
+      return { ok: false, retry: false, outage: true }
     }
+    const url = URL.createObjectURL(await res.blob())
+    if (said === 'yandex' || said === 'piper') {
+      // Played lines forget theirs; a cancelled one never does, so keep it bounded.
+      if (engineOfUrl.size > 32) engineOfUrl.clear()
+      engineOfUrl.set(url, said)
+    }
+    return { ok: true, url }
+  } catch {
+    // The network, the bridge being restarted, or this attempt's own deadline.
+    return { ok: false, retry: true, outage: true }
   }
-
-  return null
 }

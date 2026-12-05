@@ -9,6 +9,8 @@ import type { Drive } from './Scene'
  */
 
 const COUNT = 4000
+/** Point size at a full window; Drive.pointScale takes it down in a small frame. */
+const SIZE = 3.4
 
 const vertex = /* glsl */ `
   uniform float uTime;
@@ -96,27 +98,30 @@ export function Particles({ drive }: { drive: Drive }) {
     () => ({
       uTime: { value: 0 },
       uLevel: { value: 0 },
-      uSize: { value: 3.4 },
+      uSize: { value: SIZE },
       uColor: { value: new THREE.Color('#ff7a00') },
       uIntensity: { value: 1 },
     }),
     [],
   )
 
-  useFrame((state, dt) => {
+  useFrame((_, dt) => {
     if (!mat.current || !pts.current) return
     const u = mat.current.uniforms
     pts.current.visible = drive.reactor.visible
     u.uIntensity.value = drive.reactor.intensity
-    u.uTime.value = state.clock.elapsedTime
+    // Accumulated, at the motes' pace: at rest exactly the clock's rate, a
+    // little livelier while he listens, thinks or speaks — without a jump.
+    u.uTime.value += dt * (0.8 + 0.8 * drive.core.motes)
     u.uLevel.value += (drive.level - u.uLevel.value) * Math.min(1, dt * 6)
+    u.uSize.value = SIZE * drive.pointScale
     ;(u.uColor.value as THREE.Color).lerp(drive.color, Math.min(1, dt * 3))
   })
 
-  // Each point's own orbit runs at a constant per-particle rate, so unlike the
-  // core the shader can take the clock directly — nothing here rescales time by
-  // a value that changes. Culling, though, is off for the same reason as the
-  // core: loudness pushes the shell out past its authored radius.
+  // Each point's own orbit runs at a per-particle rate off uTime, which is
+  // accumulated above rather than read off the clock, so a change of pace
+  // never moves a point. Culling is off for the same reason as the core:
+  // loudness pushes the shell out past its authored radius.
   return (
     <points ref={pts} frustumCulled={false}>
       <bufferGeometry>

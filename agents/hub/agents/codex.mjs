@@ -1,0 +1,166 @@
+/**
+ * Agent adapter: OpenAI Codex CLI on the ChatGPT Plus sign-in (no API key), its own profile and its own system user.
+ *
+ * An adapter is {id, title, role, capabilities, status(), run(task, ctx)}. The hub knows nothing else about an agent,
+ * so another one is one more file in this folder and one line in agents/index.mjs.
+ *
+ * What it does: one image per `codex exec` (the built-in image_generation tool), in Codex's own sandbox
+ * (workspace-write, never the bypass flag). It never retries by itself: a failure is returned to the hub, which stops on
+ * limits and sign-in errors.
+ */
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, copyFileSync } from 'node:fs'
+import { resolve, join } from 'node:path'
+import { acquireProfileLock } from './profileLock.mjs'
+
+const HOME = resolve(process.env.CODEX_AGENT_DIR || './data/codex')
+const CODEX_HOME = join(HOME, 'home')
+const WORK = join(HOME, 'work')
+const BIN = process.env.CODEX_BIN || 'codex'
+const TIMEOUT_MS = Number(process.env.CODEX_TASK_TIMEOUT_MS || 300_000)
+
+const LIMIT_RE = /usage limit|rate.?limit|too many requests|\b429\b|quota|try again (in|at|after)|limit (reached|exceeded)/i
+const AUTH_RE = /\b401\b|\b403\b|unauthori[sz]ed|not logged in|log ?in again|sign in again|token.*(expired|invalid|revoked)|refresh token/i
+
+const env = () => ({
+  PATH: process.env.CODEX_AGENT_PATH || '/usr/local/bin:/usr/bin:/bin',
+  HOME,
+  CODEX_HOME,
+  LANG: 'C.UTF-8',
+})
+
+function pngsSince(dir, since) {
+  const out = []
+  const walk = (d) => {
+    let names = []
+    try {
+      names = readdirSync(d, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of names) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) walk(p)
+      else if (/\.png$/i.test(e.name)) {
+        const st = statSync(p)
+        if (st.mtimeMs >= since - 1000) out.push({ p, m: st.mtimeMs })
+      }
+    }
+  }
+  walk(dir)
+  return out.sort((a, b) => b.m - a.m)
+}
+
+function loginStatus() {
+  return new Promise((resolve) => {
+    const c = spawn(BIN, ['login', 'status'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] })
+    let o = ''
+    c.stdout.on('data', (d) => (o += d))
+    c.stderr.on('data', (d) => (o += d))
+    const t = setTimeout(() => c.kill('SIGKILL'), 10_000)
+    c.on('close', () => {
+      clearTimeout(t)
+      resolve(/logged in using chatgpt/i.test(o))
+    })
+    c.on('error', () => {
+      clearTimeout(t)
+      resolve(false)
+    })
+  })
+}
+
+export const codex = {
+  id: 'codex',
+  title: 'Codex (ChatGPT Plus)',
+  role: 'executor',
+  capabilities: ['images'],
+  delegation: ['images'],
+  async status() {
+    const loggedIn = existsSync(join(CODEX_HOME, 'auth.json')) ? await loginStatus() : false
+    return { loggedIn, auth: 'chatgpt-plus', apiKey: false }
+  },
+  /**
+   * @param {{prompt: string, outPng: string}} task  outPng: where the PNG is put when it was made
+   * @param {{onChild?: (c: import('node:child_process').ChildProcess) => void}} ctx
+   * @returns {Promise<{ok: true, seconds: number, usage: any} | {ok: false, kind: 'limit'|'unauthorized'|'busy'|'timeout'|'failed', error: string}>}
+   */
+  async run(task, ctx = {}) {
+    const lock = acquireProfileLock(HOME)
+    if (!lock) return { ok: false, kind: 'busy', error: 'Codex уже занят другим процессом.' }
+    try {
+      mkdirSync(WORK, { recursive: true, mode: 0o700 })
+      const started = Date.now()
+      const last = join(WORK, `last-${started}.txt`)
+      return await new Promise((resolve) => {
+        // pictures for the model to see with the prompt (the brand style reference), as `--image=<file>`: one value each, so the
+        // prompt's `-` is never taken for another image
+        const images = (task.images ?? []).filter((p) => typeof p === 'string' && existsSync(p)).map((p) => `--image=${p}`)
+        const child = spawn(
+          BIN,
+          ['exec', ...images, '--json', '--ephemeral', '-s', 'workspace-write', '--skip-git-repo-check', '-C', WORK, '-o', last, '-'],
+          { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true },
+        )
+        // The whole process group goes: Codex starts its sandbox and tools as children.
+        const killTree = (sig) => {
+          try {
+            process.kill(-child.pid, sig)
+          } catch {
+            try {
+              child.kill(sig)
+            } catch {}
+          }
+        }
+        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
+        let events = ''
+        let err = ''
+        child.stdout.on('data', (d) => {
+          if (events.length < 2_000_000) events += d
+        })
+        child.stderr.on('data', (d) => {
+          if (err.length < 200_000) err += d
+        })
+        child.stdin.end(task.prompt)
+        let timedOut = false
+        const timer = setTimeout(() => {
+          timedOut = true
+          killTree('SIGKILL')
+        }, TIMEOUT_MS)
+        child.on('error', (e) => {
+          clearTimeout(timer)
+          resolve({ ok: false, kind: 'failed', error: `Не удалось запустить Codex: ${e.message}` })
+        })
+        child.on('close', (code, sig) => {
+          clearTimeout(timer)
+          const seconds = Math.round((Date.now() - started) / 100) / 10
+          // Only what Codex reports as failing is read for limits and sign-in; the instructions it reads along the way are not.
+          let failures = ''
+          let usage = null
+          for (const line of events.split('\n')) {
+            try {
+              const j = JSON.parse(line)
+              if (j.type === 'error' || j.type === 'turn.failed') failures += ` ${JSON.stringify(j.error ?? j.message ?? j)}`
+              if (j.type === 'turn.completed') usage = j.usage ?? null
+            } catch {}
+          }
+          const bad = `${failures} ${code === 0 ? '' : err}`
+          if (timedOut) return resolve({ ok: false, kind: 'timeout', error: `Codex не ответил за ${Math.round(TIMEOUT_MS / 1000)} с, задача остановлена.` })
+          if (LIMIT_RE.test(bad)) return resolve({ ok: false, kind: 'limit', error: 'Достигнут лимит подписки ChatGPT Plus.' })
+          if (AUTH_RE.test(bad)) return resolve({ ok: false, kind: 'unauthorized', error: 'Вход Codex в ChatGPT отклонён: нужна повторная авторизация.' })
+          if (code !== 0) return resolve({ ok: false, kind: 'failed', error: `Codex завершился с кодом ${code ?? sig}.` })
+          const found = pngsSince(join(CODEX_HOME, 'generated_images'), started)
+          if (!found.length) return resolve({ ok: false, kind: 'failed', error: 'Codex ответил, но новой картинки нет (встроенный генератор не был вызван).' })
+          copyFileSync(found[0].p, task.outPng)
+          // its last message (for a banner: the advertising copy it wrote), read from `-o last`
+          let text = ''
+          try {
+            text = readFileSync(last, 'utf8').slice(0, 20_000)
+            unlinkSync(last)
+          } catch {}
+          resolve({ ok: true, seconds, usage, text })
+        })
+      })
+    } finally {
+      lock.release()
+    }
+  },
+}

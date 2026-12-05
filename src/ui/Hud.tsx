@@ -1,14 +1,28 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { useStore, accentFor, type Phase, type Turn } from '../store'
+import { CoreState } from './CoreState'
 import { Suggestions } from './Suggestions'
 import { BladeSweep, Blades } from './Blades'
 import { Effects } from './Effects'
 import { Pointer } from './Pointer'
 import { GestureGuide } from './GestureGuide'
+import { LeaveDust } from './LeaveDust'
 import { LANG } from '../config'
+import { HUD_IN } from '../lib/bootTimeline'
+import { coreMode, coreWithModel, hearingStatus, modelDownStatus } from '../lib/coreMode'
+import { reconnectNow } from '../lib/bridge'
 
 const ru = LANG === 'ru'
+
+/** The root's variables: the phase colour, and when it comes up after the
+ *  start-up scene (HUD_IN). */
+const HUD_VARS = (accent: string) =>
+  ({
+    '--accent': accent,
+    '--hud-in-delay': `${HUD_IN.DELAY_MS}ms`,
+    '--hud-in': `${HUD_IN.FADE_MS}ms`,
+  }) as CSSProperties
 
 /** The interface's own words, in the language he speaks. */
 const t = {
@@ -19,6 +33,7 @@ const t = {
   signal: ru ? 'Сигнал' : 'Signal',
   accessing: ru ? 'обращение' : 'accessing',
   you: ru ? 'Вы' : 'You',
+  system: ru ? 'Система' : 'System',
   dialog: ru ? 'Диалог' : 'Dialogue',
   him: ru ? 'Юг-Трансфер' : 'Assistant',
   cameraOn: ru ? 'Камера включена · G — выключить' : 'Camera on · G to stop',
@@ -46,81 +61,6 @@ const statusText: Record<Phase, string> = ru
       tooling: 'ACCESSING SYSTEMS',
       speaking: 'RESPONDING',
     }
-
-/* ------------------------------------------------------------ centre state */
-
-/**
- * What the centre indicator shows. Five states the user has to be able to tell
- * apart at a glance — waiting, listening, working, answering, failed — and
- * because the phase colours are all one brand orange, each has its own motion
- * and its own label rather than relying on hue.
- */
-type CoreMode = 'idle' | 'waking' | 'listening' | 'processing' | 'speaking' | 'error'
-
-const coreLabel: Record<CoreMode, string> = ru
-  ? {
-      idle: 'Ожидание',
-      waking: 'Активация',
-      listening: 'Слушаю',
-      processing: 'Обработка',
-      speaking: 'Ответ',
-      error: 'Ошибка',
-    }
-  : {
-      idle: 'Standby',
-      waking: 'Online',
-      listening: 'Listening',
-      processing: 'Processing',
-      speaking: 'Responding',
-      error: 'Error',
-    }
-
-function coreMode(phase: Phase, error: string | null): CoreMode | null {
-  // The start-up has its own screen; nothing of this belongs under it.
-  if (phase === 'offline' || phase === 'boot') return null
-  // A failure outranks whatever phase it left behind — it is the thing to read.
-  if (error) return 'error'
-  switch (phase) {
-    case 'dormant':
-      return 'idle'
-    case 'waking':
-      return 'waking'
-    case 'listening':
-      return 'listening'
-    case 'thinking':
-    case 'tooling':
-      return 'processing'
-    case 'speaking':
-      return 'speaking'
-  }
-}
-
-/**
- * The company logo at the centre of the reactor, ringed by an indicator that
- * moves differently in each state and swells with the voice — the user's while
- * listening, his while answering (`level` already follows whichever is live).
- * Pure CSS motion, keyed by data-mode; only --level changes per frame.
- */
-function CoreState({ mode, level }: { mode: CoreMode; level: number }) {
-  return (
-    <div
-      className="core-state"
-      data-mode={mode}
-      style={{ ['--level' as string]: level.toFixed(3) }}
-      role="status"
-      aria-live="polite"
-    >
-      <div className="cs-glow" />
-      <svg className="cs-rings" viewBox="-100 -100 200 200" aria-hidden>
-        <circle r="96" className="cs-ring" />
-        <circle r="96" className="cs-arc" />
-        <circle r="88" className="cs-dash" />
-      </svg>
-      <img className="cs-logo" src="/ug-transfer-logo.png" alt="" draggable={false} />
-      <div className="cs-label">{coreLabel[mode]}</div>
-    </div>
-  )
-}
 
 function Corner({ at }: { at: 'tl' | 'tr' | 'bl' | 'br' }) {
   return <div className={`corner corner-${at}`} />
@@ -401,18 +341,18 @@ function DialogDock({ turns }: { turns: Turn[] }) {
             {turns.map((turn) => (
               <motion.div
                 key={turn.id}
-                className={`log-line log-${turn.role}`}
+                className={`log-line log-${turn.system ? 'system' : turn.role}`}
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 32 }}
               >
-                <span className="log-who">{turn.role === 'user' ? t.you : t.him}</span>
+                <span className="log-who">{turn.system ? t.system : turn.role === 'user' ? t.you : t.him}</span>
                 {/* Only his half decodes. What the user said was never
                     transmitted from anywhere — dressing it up as machine
                     output would be a lie about where the words came from. */}
                 <span className="log-text">
-                  {turn.role === 'jarvis' ? <DecodeText text={turn.text} /> : turn.text}
+                  {turn.role === 'jarvis' && !turn.system ? <DecodeText text={turn.text} /> : turn.text}
                 </span>
               </motion.div>
             ))}
@@ -453,6 +393,11 @@ export function Hud() {
   const activeTool = useStore((s) => s.activeTool)
   const connected = useStore((s) => s.connected)
   const error = useStore((s) => s.error)
+  const errorKind = useStore((s) => s.errorKind)
+  const link = useStore((s) => s.link)
+  const linkNote = useStore((s) => s.linkNote)
+  const projectGoing = useStore((s) => s.projectGoing)
+  const micElsewhere = useStore((s) => s.micElsewhere)
   const level = useStore((s) => s.level)
   const voice = useStore((s) => s.voice)
   const bootNote = useStore((s) => s.bootNote)
@@ -464,7 +409,9 @@ export function Hud() {
   // variable on the root carries a theme change into every .hud-* rule without
   // a single component knowing a theme exists.
   const colour = accentFor(phase, ui)
-  const mode = coreMode(phase, error)
+  const voiceHealth = useStore((s) => s.voiceHealth)
+  const modelDown = useStore((s) => s.modelDown)
+  const mode = coreWithModel(coreMode(phase, error, errorKind, voiceHealth), phase, Boolean(modelDown))
 
   useEffect(() => {
     // The ground has to be set on the document, not painted here: the HUD sits
@@ -477,7 +424,12 @@ export function Hud() {
   }, [ui.background])
 
   return (
-    <div className="hud" style={{ ['--accent' as string]: colour }}>
+    <div
+      className="hud"
+      // Hidden under the start-up scene, then brought up as it opens.
+      data-live={phase === 'offline' || phase === 'boot' ? undefined : ''}
+      style={HUD_VARS(colour)}
+    >
       {/* First in the tree on purpose. Everything after it is positioned with
           `z-index: auto`, so paint order is document order and the sweep stays
           behind the transcript and the panels without a z-index war. */}
@@ -507,7 +459,7 @@ export function Hud() {
                 the right thing to show during boot — as a general fallback a
                 note that never got cleared (a stuck 'voice 97%') sits over
                 LISTENING and PROCESSING for the rest of the session. */}
-            {phase === 'boot' && bootNote ? bootNote : statusText[phase]}
+            {phase === 'boot' && bootNote ? bootNote : (modelDownStatus(phase, Boolean(modelDown), voiceHealth, ru) ?? hearingStatus(phase, voiceHealth, ru) ?? statusText[phase])}
           </span>
         </div>
       </header>
@@ -576,6 +528,47 @@ export function Hud() {
       {ui.chrome.suggestions && <Suggestions />}
 
       {error && <div className="error">{error}</div>}
+      {modelDown && !error && <div className="error model-down" role="status">{modelDown}</div>}
+
+      {/* The connection (linkStatus.ts). A drop being mended is a quiet line,
+          not the red plate — and only after a moment, so a blink of the
+          network shows nothing at all. A lasting outage is said plainly, with
+          a way to try now. A note about the last reconnect sits on the quiet
+          line until the next question. */}
+      {link === 'reconnecting' && (
+        <div className={'link-status link-wait' + (error ? ' raised' : '')} role="status">
+          {ru ? 'Переподключение…' : 'Reconnecting…'}
+        </div>
+      )}
+      {link === 'down' && (
+        <div className={'error link-down' + (error ? ' raised' : '')} role="alert">
+          {ru ? 'Нет связи с мостом. Пробую снова раз в полминуты.' : 'No connection to the bridge. Trying again every half minute.'}{' '}
+          <button type="button" className="link-retry" onClick={() => reconnectNow()}>
+            {ru ? 'Подключиться' : 'Reconnect'}
+          </button>
+        </div>
+      )}
+      {/* «Открой проект Юг-Трансфер»: the core comes apart into particles
+          and the screen goes to the platform's colour while this tab is sent
+          there (projectOpen.ts); the panel gathers them into its emblem. */}
+      {projectGoing && (
+        <div className="project-leave" role="status" aria-live="polite">
+          <LeaveDust />
+          <span className="project-leave__text">{ru ? 'Открываю Юг-Трансфер' : 'Opening Юг-Трансфер'}</span>
+        </div>
+      )}
+      {micElsewhere && (
+        <div className={'link-status' + (error ? ' raised' : '')} role="status">
+          {ru
+            ? 'Микрофон у JARVIS в другой вкладке. Нажмите здесь или пробел, чтобы вернуть его.'
+            : 'JARVIS in another tab has the microphone. Click here or press Space to take it back.'}
+        </div>
+      )}
+      {link === 'ok' && linkNote && (
+        <div className={'link-status' + (error ? ' raised' : '')} role="status">
+          {linkNote}
+        </div>
+      )}
 
       <footer className="hud-bottom">
         <span className="hint">

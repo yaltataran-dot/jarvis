@@ -1,5 +1,5 @@
-import { useMemo } from 'react'
-import { Canvas, useFrame } from '@react-three/fiber'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import {
   EffectComposer,
   Bloom,
@@ -9,10 +9,13 @@ import {
 } from '@react-three/postprocessing'
 import { BlendFunction } from 'postprocessing'
 import * as THREE from 'three'
+import { ContextGuard } from './ContextGuard'
 import { Core } from './Core'
 import { Particles } from './Particles'
 import { Orbits } from './Orbits'
+import { scenePace, TIERS } from '../lib/renderPace'
 import { useStore, phaseColor, accentFor, type Phase } from '../store'
+import { coreTarget, followCore, idleDrive, nextQuality, type CoreDrive } from '../lib/coreDrive'
 
 /** Rings spin harder while JARVIS is working — reads as effort. */
 const spinFor: Record<Phase, number> = {
@@ -84,7 +87,31 @@ export type Drive = {
     style: number
     visible: boolean
   }
+  /** The layers' state, eased between phases (lib/coreDrive). */
+  core: CoreDrive
+  /**
+   * Each layer's own clock, accumulated from its rate — so a layer speeds up
+   * from where it is instead of jumping to where a faster clock would be.
+   */
+  clocks: { segments: number; comets: number; pulse: number; motes: number }
+  /** 1 full effects, down to 0.35 on a machine that cannot keep up. */
+  quality: number
+  /** The system asks for reduced motion: the layers turn, slowly, and nothing flies. */
+  still: boolean
+  /**
+   * The ring's diameter as a share of the frame's shorter side: the working
+   * screen's 0.6, or nearly the whole frame for the panel's emblem
+   * (`compact`), where the same reactor is drawn small.
+   */
+  fit: number
+  /** Point sizes are in pixels: a small frame takes smaller points, so the dust keeps its look. */
+  pointScale: number
 }
+
+/** The ring's share of the frame on the working screen, and in the panel's emblem. */
+export const FIT_FULL = 0.6
+/** Small enough that the outer halo (out to about 1.37 ring radii) is inside the frame, not cut by it. */
+export const FIT_COMPACT = 0.7
 
 /**
  * A colour target that only re-parses when the string actually changes.
@@ -106,7 +133,7 @@ function aim(tint: Tint, css: string): THREE.Color {
 
 const STYLE_INDEX = { ring: 0, sphere: 1, wire: 2 } as const
 
-function Rig() {
+function Rig({ compact, onDrawn }: { compact: boolean; onDrawn?: () => void }) {
   const drive = useMemo<Drive>(
     () => ({
       color: new THREE.Color(phaseColor.offline),
@@ -122,9 +149,19 @@ function Rig() {
         style: STYLE_INDEX.ring,
         visible: true,
       },
+      core: idleDrive(),
+      clocks: { segments: 0, comets: 0, pulse: 0, motes: 0 },
+      quality: 1,
+      still: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false,
+      fit: compact ? FIT_COMPACT : FIT_FULL,
+      pointScale: 1,
     }),
-    [],
+    [compact],
   )
+  /** Frames drawn, until the first few are on screen and the panel is told (onDrawn). */
+  const drawn = useRef(0)
+  /** Smoothed frame time, for the quality step-down. */
+  const frameMs = useRef(16.7)
   const target = useMemo<Tint>(() => ({ key: '', color: new THREE.Color() }), [])
   const reactorTarget = useMemo<Tint>(
     () => ({ key: '', color: new THREE.Color() }),
@@ -133,7 +170,11 @@ function Rig() {
 
   useFrame((state, dt) => {
     // Read imperatively rather than subscribing — see the note on Drive.
-    const { phase, level, ui } = useStore.getState()
+    const { phase: now, level, ui } = useStore.getState()
+    // In the panel's emblem the reactor has just been handed the particles of the one
+    // that left JARVIS's screen: until he is powered on it waits lit and calm, as when
+    // dormant, instead of going dark ("the machine is off") under the words «Запуск».
+    const phase: Phase = compact && now === 'offline' ? 'dormant' : now
 
     // accentFor owns the accent -> palette -> phase resolution order. The scene
     // asking the store for the answer rather than working it out again is what
@@ -169,6 +210,25 @@ function Rig() {
     const want = Math.max(level, breathe)
     drive.level += (want - drive.level) * Math.min(1, dt * 9)
 
+    // The layers: eased towards the phase's pace, each on its own clock.
+    // Reduced motion keeps them turning at a fifth of the pace.
+    const c = followCore(drive.core, coreTarget(phase), dt)
+    const pace = drive.still ? 0.2 : 1
+    drive.clocks.segments += dt * c.segments * pace
+    drive.clocks.comets += dt * c.comets * pace
+    drive.clocks.pulse += dt * c.pulse * pace
+    drive.clocks.motes += dt * c.motes * pace
+    // A hidden tab hands back one long frame; that is not a slow machine.
+    // In the full scene the frame's own cost: its rate is held down on purpose (Pace), and a slow machine's frames are
+    // long ones too, which this filter threw away, so the step-down never came where it was needed most.
+    if (!compact) frameMs.current = scenePace.costMs || frameMs.current
+    else if (dt < 0.25) frameMs.current += (dt * 1000 - frameMs.current) * Math.min(1, dt * 2)
+    drive.quality = nextQuality(drive.quality, frameMs.current, dt)
+    // Tuned for a full window (about 900 px tall); a small frame scales them down.
+    drive.pointScale = Math.min(1, Math.max(0.3, state.size.height / 900))
+    // A few frames in, the ring has opened enough to be seen: say so, once.
+    if (onDrawn && drawn.current < 3 && ++drawn.current === 3) onDrawn()
+
     // Slow drift on the camera keeps handheld-ish life in the shot.
     const t = state.clock.elapsedTime
     state.camera.position.x = Math.sin(t * 0.13) * 0.35
@@ -192,15 +252,100 @@ function Rig() {
   )
 }
 
-export function Scene() {
+/**
+ * The full scene's pace (renderPace.ts): draws on demand, so a frame can be followed by a rest for the rest of the page,
+ * and holds the DPR and the bloom's resolution to what this machine can do. Keeping up, it asks for the next frame at once:
+ * the same frames as a free-running loop.
+ */
+function Pace({ onTier }: { onTier: (tier: number) => void }) {
+  const invalidate = useThree((s) => s.invalidate)
+  const started = useRef(0)
+  const rested = useRef(0)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useFrame(() => {
+    const now = performance.now()
+    // From this frame's start to the next's, less the rest that was asked for. Not a hidden tab's long sleep.
+    if (started.current && !document.hidden && scenePace.frame(now - started.current - rested.current, now)) onTier(scenePace.tier)
+    started.current = now
+  }, -1000)
+
+  // After everything that draws (the composer's own frame is priority 1).
+  useFrame(() => {
+    const rest = scenePace.restMs
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = null
+    if (rest <= 0) {
+      rested.current = 0
+      invalidate()
+      return
+    }
+    // What was asked for, not what passed: a timer that fires late because the thread is busy is that machine's cost.
+    let asked = rest
+    const next = () => {
+      const held = scenePace.holdUntil - performance.now()
+      if (held > 0) {
+        asked += held
+        timer.current = setTimeout(next, held)
+        return
+      }
+      rested.current = asked
+      invalidate()
+    }
+    timer.current = setTimeout(next, rest)
+  }, 2)
+
+  useEffect(() => {
+    invalidate()
+    // Nothing may leave the loop stopped: a context restored, a tab come back.
+    const keep = setInterval(() => {
+      if (performance.now() - started.current > MAX_QUIET_MS) invalidate()
+    }, MAX_QUIET_MS)
+    return () => {
+      clearInterval(keep)
+      if (timer.current) clearTimeout(timer.current)
+    }
+  }, [invalidate])
+  return null
+}
+
+const MAX_QUIET_MS = 2000
+
+/**
+ * The reactor. `compact` is the same reactor for the Юг-Трансфер panel's
+ * emblem (ui/EmbedCore): the ring fills the small frame, the frame stays
+ * transparent over the panel, and only the bloom is kept of the lens effects —
+ * the vignette and the grain would lay a dark square over the panel.
+ * `onDrawn` is called once the first frames are on screen.
+ */
+export function Scene({ compact = false, onDrawn }: { compact?: boolean; onDrawn?: () => void }) {
+  // By props, rarely (a step of the pace). A ref on an effect would reach JSON.stringify(props) in its wrapper and stop the
+  // scene; and setDpr would be undone by the Canvas's own dpr prop on the next render.
+  const [tier, setTier] = useState(0)
+  if (compact) {
+    return (
+      <Canvas className="scene" camera={{ position: [0, 0, 6.2], fov: 45 }} gl={{ antialias: true, alpha: true, premultipliedAlpha: true }} dpr={[1, 1.5]}>
+        <ContextGuard />
+        <Rig compact onDrawn={onDrawn} />
+        <EffectComposer multisampling={0}>
+          <Bloom intensity={1.15} luminanceThreshold={0.22} luminanceSmoothing={0.85} mipmapBlur radius={0.72} />
+        </EffectComposer>
+      </Canvas>
+    )
+  }
   return (
     <Canvas
       className="scene"
       camera={{ position: [0, 0, 6.2], fov: 45 }}
-      gl={{ antialias: true, alpha: true }}
-      dpr={[1, 2]}
+      // No antialias: everything is drawn into the composer's own target, with multisampling={0} (below), and only a
+      // full-screen pass reaches this canvas. There is no edge here for it to smooth, and it was paid for on every frame.
+      gl={{ antialias: false, alpha: true }}
+      dpr={tier === 0 ? [1, TIERS[0].dpr] : Math.min(window.devicePixelRatio || 1, TIERS[tier].dpr)}
+      frameloop="demand"
     >
-      <Rig />
+      <ContextGuard />
+      <Pace onTier={setTier} />
+      <Rig compact={false} onDrawn={onDrawn} />
       {/*
         multisampling={0} on purpose. The default is 8, which allocates a
         half-float MSAA target — at dpr 2 that is a 3200x1800 buffer — and there
@@ -219,6 +364,7 @@ export function Scene() {
       <EffectComposer multisampling={0}>
         {/* Bloom is what turns additive lines into "hologram". */}
         <Bloom
+          resolutionScale={TIERS[tier].bloom}
           intensity={1.15}
           // A higher threshold keeps the mid-tones intact so the orb doesn't
           // flatten into a solid white disc.
