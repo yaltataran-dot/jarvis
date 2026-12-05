@@ -1,6 +1,26 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
+/**
+ * The Юг-Трансфер panel on this same origin, as in production (JARVIS at
+ * https://jarvis.example.invalid/, the panel at /yug-transfer/, which frames JARVIS as its
+ * emblem at /?embed=core). Off unless asked for:
+ *
+ *   JARVIS_YUG_DEV=http://127.0.0.1:4310     the panel's Vite server, started
+ *                                            with YUG_BASE=/yug-transfer/; the
+ *                                            prefix is kept, its HMR socket too
+ *   JARVIS_YUG_SERVER=http://127.0.0.1:8810  the panel's own server with its
+ *                                            build; the prefix is taken off, as
+ *                                            the proxy in production does
+ */
+const yugDev = process.env.JARVIS_YUG_DEV
+const yugServer = process.env.JARVIS_YUG_SERVER
+const yugProxy = yugDev
+  ? { '/yug-transfer': { target: yugDev, ws: true } }
+  : yugServer
+    ? { '/yug-transfer': { target: yugServer, rewrite: (p: string) => p.replace(/^\/yug-transfer/, '') || '/' } }
+    : undefined
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
@@ -15,6 +35,7 @@ export default defineConfig({
     // still reach this through http://localhost by falling back to 127.0.0.1,
     // and it stays loopback-only, never the LAN.
     host: '127.0.0.1',
+    proxy: yugProxy,
   },
   optimizeDeps: {
     // kokoro-js pulls in `phonemizer`, which carries espeak-ng as inline WASM.

@@ -18,6 +18,17 @@ import { OVERRIDE } from './stopWords'
  * Applies only while he is not audible; while he speaks, voice.ts accepts
  * nothing but a standalone stop phrase.
  */
+/**
+ * A question or a request by its first words, the way one is put to him. A voice over him with no name in it may be the
+ * television or someone in the room: on 2026-11-03 «да машка ждет прекрати…» and «сорок четыре километра…» cut him off.
+ */
+const ASKS_HIM = new RegExp(
+  `^(?:(?:а|и|ну|так|ладно|хорошо|слушай|скажи)[\\s,]+)*(?:что|кто|как\\p{L}*|где|когда|куда|откуда|почему|зачем|сколько|чей|чья|чьё|чье|` +
+    `можно|можешь|можете|скажи|скажите|расскажи|расскажите|покажи|покажите|назови|назовите|открой|включи|выключи|найди|найдите|посчитай|рассчитай|сделай|дай|подскажи|подскажите|объясни|проверь|запомни|напомни|поставь|переведи|повтори|продолжи)${'(?![\\p{L}\\p{N}_])'}`,
+  'iu',
+)
+export const asksHim = (text: string): boolean => ASKS_HIM.test(text.trim())
+
 export function isBargeIn(settled: string, interim: string): boolean {
   if (OVERRIDE.test(`${settled} ${interim}`)) return true
   return settled.trim().split(/\s+/).filter(Boolean).length >= 2

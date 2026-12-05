@@ -36,16 +36,6 @@ function choice<T extends string>(
   return fallback
 }
 
-/** Same, for the on/off options. Accepts true/false and 1/0. */
-function flag(name: string, raw: unknown, fallback: boolean): boolean {
-  const value = str(raw)?.toLowerCase()
-  if (value === undefined) return fallback
-  if (value === 'true' || value === '1') return true
-  if (value === 'false' || value === '0') return false
-  console.warn(`[jarvis] ${name}="${value}" is not true or false — using ${fallback}.`)
-  return fallback
-}
-
 /**
  * Which brain to use.
  *
@@ -75,6 +65,13 @@ export const BRIDGE_WS_URL = str(import.meta.env.VITE_BRIDGE_URL) ?? 'ws://local
 export const BRIDGE_HTTP_URL = BRIDGE_WS_URL.replace(/^ws/, 'http')
 
 /**
+ * The Юг-Трансфер web platform, opened by «открой проект Юг-Трансфер»
+ * (projectOpen.ts). No default: an address that is not set is said to be not
+ * set, rather than a guess opened. Checked when the command is heard.
+ */
+export const YUG_URL = str(import.meta.env.VITE_YUG_URL)
+
+/**
  * The language he hears and speaks.
  *
  *   'ru' (default) — recognition in ru-RU, a Russian system voice, Russian
@@ -90,23 +87,6 @@ export const LANG: 'ru' | 'en' = choice(
   import.meta.env.VITE_LANG,
   ['ru', 'en'] as const,
   'ru',
-)
-
-/**
- * Speech output engine.
- *
- * false (default) — the browser's own speechSynthesis. Runs on-device, so
- *   speech starts on the next frame with no request and no download. This is
- *   the fastest option that exists and it's why it's the default.
- *
- * true — ElevenLabs. Noticeably better voice, but every sentence costs a
- *   round trip plus generation, which is the difference between a conversation
- *   and a walkie-talkie. Turn it on when you want the voice more than the pace.
- */
-export const USE_ELEVENLABS = flag(
-  'VITE_USE_ELEVENLABS',
-  import.meta.env.VITE_USE_ELEVENLABS,
-  false,
 )
 
 /**
@@ -156,9 +136,6 @@ export const KOKORO_VOICE = choice(
 
 export const env = {
   anthropicKey: str(import.meta.env.VITE_ANTHROPIC_API_KEY) ?? '',
-  elevenKey: str(import.meta.env.VITE_ELEVENLABS_API_KEY) ?? '',
-  elevenVoiceId:
-    str(import.meta.env.VITE_ELEVENLABS_VOICE_ID) ?? 'JBFqnCBsd6RMkjVDRZzb',
   porcupineKey: str(import.meta.env.VITE_PICOVOICE_ACCESS_KEY) ?? '',
 }
 

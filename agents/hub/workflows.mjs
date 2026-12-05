@@ -1,0 +1,476 @@
+import { createHash, randomBytes, randomInt } from 'node:crypto'
+import { WRITE_EFFECTS } from './agents/connectorGrants.mjs'
+
+const ID = /^[a-z][a-z0-9_-]{0,31}$/
+const TOOL = /^[\w./-]{1,410}$/
+const EMAIL = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i
+const FINAL = new Set(['expired', 'done', 'failed', 'cancelled', 'interrupted', 'limit', 'unauthorized'])
+export const composeTool = { id: 'document.compose', effect: 'read', permission: 'allowed',
+  description: 'Assemble supplied plain-text parts into a document or letter, locally.',
+  schema: { type: 'object', properties: { parts: { type: 'array', items: { type: 'string' } } }, required: ['parts'] } }
+const DAY = 86_400_000
+
+function bind(value, outputs) {
+  if (Array.isArray(value)) return value.map(item => bind(item, outputs))
+  if (!value || typeof value !== 'object') return value
+  const entries = Object.entries(value)
+  if (entries.length === 1 && entries[0][0] === '$result') {
+    const id = value.$result
+    if (typeof id !== 'string' || !Object.hasOwn(outputs, id)) throw new Error('Нет результата предыдущего этапа.')
+    return outputs[id]
+  }
+  return Object.fromEntries(entries.map(([key, item]) => [key, bind(item, outputs)]))
+}
+
+function validate(steps) {
+  if (!Array.isArray(steps) || steps.length === 0 || steps.length > 8) throw new Error('Допустимо от одного до восьми этапов.')
+  const previous = new Set()
+  const check = value => {
+    if (!value || typeof value !== 'object') return
+    if (Object.hasOwn(value, '$result')) {
+      if (Object.keys(value).length !== 1 || !previous.has(value.$result)) throw new Error('Ссылка должна указывать на уже заданный этап.')
+      return
+    }
+    for (const item of Object.values(value)) check(item)
+  }
+  // The maximum JSON size is enforced by the HTTP handler. Keep deeply nested input out of the scheduler.
+  for (const step of steps) {
+    if (!step || !ID.test(step.id ?? '') || previous.has(step.id) || !TOOL.test(step.tool ?? '')
+        || !['read', ...WRITE_EFFECTS].includes(step.effect) || !step.args || typeof step.args !== 'object' || Array.isArray(step.args))
+      throw new Error('Некорректный этап поручения.')
+    check(step.args)
+    previous.add(step.id)
+  }
+  return steps.map(({ id, tool, effect, args }) => ({ id, tool, effect, args }))
+}
+
+function gmailArgs(args) {
+  const { to, subject, body } = args
+  if (typeof to !== 'string' || to.length > 254 || !EMAIL.test(to)
+      || typeof subject !== 'string' || !subject.trim() || subject.length > 200 || /[\r\n\x00-\x1f]/.test(subject)
+      || typeof body !== 'string' || !body.trim() || body.length > 40_000)
+    throw new Error('Для письма нужны один адрес, тема и текст в допустимом формате.')
+  return { to, subject, payload: { mime_type: 'text/plain', body: { content: body } },
+    response_fields: ['id', 'label_ids'] }
+}
+
+function matchesTool(tool, step) {
+  if (tool.id === step.tool || tool.aliases?.includes(step.tool)) return true
+  return step.effect === 'send' && tool.grant?.mailSent === true
+    && tool.aliases?.includes('gmail.send_email')
+    && (step.tool === 'gmail.send' || /^(?:mcp\/codex_apps\/|mcp__codex_apps__)?(?:gmail[._]{1,2})?_?send_email$/.test(step.tool))
+}
+
+function mailStep(step) {
+  return step?.effect === 'send' && (step.tool === 'gmail.send'
+    || /^(?:mcp\/codex_apps\/|mcp__codex_apps__)?(?:gmail[._]{1,2})?_?send_email$/.test(step.tool))
+}
+
+function mailDraft(job) {
+  const plan = job.workflow
+  const step = plan?.steps.find(mailStep)
+  if (!step) return null
+  const frozen = plan.confirmation?.mail ? plan.confirmation.args : null
+  return { to: frozen?.to ?? plan.completedMail?.to ?? step.args.to,
+    subject: frozen?.subject ?? plan.completedMail?.subject ?? step.args.subject,
+    body: frozen?.payload?.body?.content ?? step.args.body, bodyFingerprint: plan.completedMail?.bodyFingerprint }
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
+  if (value && typeof value === 'object')
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`
+  return JSON.stringify(value)
+}
+
+function writeKey(action) {
+  return createHash('sha256').update(stableJson([
+    action.agent, action.mail ? 'gmail.send_email' : action.tool, action.effect, action.args,
+  ])).digest('hex')
+}
+
+function sameMail(draft, args) {
+  return draft && typeof args.subject === 'string' && typeof args.body === 'string'
+    && draft.subject === args.subject
+    && (draft.body === args.body || draft.bodyFingerprint === createHash('sha256').update(args.body).digest('hex'))
+}
+
+export function selectTool(agents, step) {
+  return agents.flatMap(agent => {
+    if (!['ready', 'busy'].includes(agent.status) || !agent.underCap) return []
+    return (agent.tools ?? []).filter(tool => matchesTool(tool, step) && tool.effect === step.effect
+      && tool.permission === (step.effect === 'read' ? 'allowed' : 'confirmation-required'))
+      .map(tool => ({ agent, tool }))
+  }).sort((a, b) => Number(Boolean(a.agent.busy)) - Number(Boolean(b.agent.busy))
+    || (a.tool.priority ?? 0) - (b.tool.priority ?? 0) || a.agent.queued - b.agent.queued)
+}
+
+export function createWorkflows({ state, save, inventory, spawnResearch, invoke, cancelChild = () => {} }) {
+  const active = new Set()
+  const writes = state.workflowWrites ??= {}
+  const now = () => new Date().toISOString()
+  const get = id => state.jobs.find(job => job.id === id && job.workflow)
+  const finish = (job, status, note) => {
+    job.status = status
+    job.items[0].status = status
+    job.note = note
+    job.finishedAt = now()
+    delete job.workflowWait
+    job.announcedAt = null
+    save()
+  }
+  function uncertain(job) {
+    job.notify = true
+    const effect = job.workflow.steps[job.workflow.next]?.effect
+    finish(job, 'interrupted', effect === 'send'
+      ? 'Подтверждение отправки не получено. Проверьте папку «Отправленные». Автоматического повтора не будет.'
+      : 'Сервис не подтвердил изменение. Проверьте результат в самом сервисе. Автоматического повтора не будет.')
+  }
+  for (const job of state.jobs.filter(job => job.workflow && !FINAL.has(job.status))) {
+    if (job.workflow.dispatched) uncertain(job)
+  }
+
+  function create(task, steps) {
+    if (typeof task !== 'string' || !task.trim() || task.length > 2000) throw new Error('Нужен текст поручения.')
+    const plan = validate(steps)
+    const mail = plan.find(mailStep)
+    if (mail && typeof mail.args.to === 'string') {
+      const recipient = mail.args.to.trim().toLowerCase()
+      const related = state.jobs.filter(job => {
+        const draft = mailDraft(job)
+        return draft && String(draft.to).trim().toLowerCase() === recipient
+      })
+      const existing = related.find(job => job.workflow.dispatched || (!FINAL.has(job.status) && !canRenew(job)))
+        ?? related.find(job => job.status === 'done' && sameMail(mailDraft(job), mail.args))
+      if (existing) return existing
+      // An expired draft can be reused only when the requested letter is exactly the same.
+      const expired = related.find(job => canRenew(job) && sameMail(mailDraft(job), mail.args))
+      if (expired && !activeOffers().some(job => job.id !== expired.id) && renewOffer(expired, false)) return expired
+      if (expired && (completedMailMatch(expired.workflow.confirmation) || otherDispatch(expired, expired.workflow.confirmation)))
+        throw new Error('Проверьте результат предыдущей отправки этого письма.')
+    }
+    if (state.jobs.filter(job => job.workflow && !FINAL.has(job.status)).length >= 5) throw new Error('В очереди уже пять поручений.')
+    const job = {
+      id: `j-${now().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex')}`,
+      agent: 'jarvis', by: 'jarvis', type: 'text', count: 1, task, theme: task.slice(0, 300),
+      createdAt: now(), status: 'queued', notify: true, items: [{ n: 1, status: 'queued' }],
+      workflow: { steps: plan, next: 0, outputs: {} },
+    }
+    state.jobs.push(job)
+    save()
+    return job
+  }
+
+  function tokenFor(job) {
+    const plan = job.workflow
+    const action = plan.confirmation
+    const binding = [
+      job.id, plan.next, action.code, action.until, action.tool, action.agent, action.policy, action.effect, action.args,
+    ]
+    if (action.revision !== undefined) binding.push(action.revision)
+    return createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+  }
+
+  function activeOffers() {
+    return state.jobs.filter(job => job.status === 'waiting-confirmation' && job.workflow?.confirmation?.until > Date.now()
+      && !job.workflow.confirmation.approved && !job.workflow.dispatched)
+  }
+
+  function canRenew(job) {
+    const plan = job.workflow
+    const action = plan?.confirmation
+    return Boolean(action && !action.approved && !plan.dispatched && action.until <= Date.now()
+      && (['waiting-confirmation', 'expired'].includes(job.status) || (job.status === 'failed' && job.note === 'Срок подтверждения действия истёк.'))
+      && Date.parse(job.createdAt) + DAY > Date.now() && !writes[writeKey(action)])
+  }
+
+  function completedMailMatch(action) {
+    if (!action.mail) return false
+    const args = { subject: action.args.subject, body: action.args.payload?.body?.content }
+    return state.jobs.some(other => other.workflow?.completedMail
+      && String(other.workflow.completedMail.to).toLowerCase() === String(action.args.to).toLowerCase()
+      && sameMail(mailDraft(other), args))
+  }
+
+  function otherDispatch(job, action) {
+    const key = writeKey(action)
+    return state.jobs.some(other => other !== job && other.workflow?.confirmation
+      && (other.workflow.dispatched || (!FINAL.has(other.status) && other.workflow.confirmation.approved))
+      && writeKey(other.workflow.confirmation) === key)
+  }
+
+  function renewOffer(job, spoken) {
+    if (!canRenew(job) || completedMailMatch(job.workflow.confirmation) || otherDispatch(job, job.workflow.confirmation)) return false
+    const action = job.workflow.confirmation
+    action.until = Date.now() + 15 * 60_000
+    action.revision = (action.revision ?? 0) + 1
+    job.status = 'waiting-confirmation'
+    job.items[0].status = 'queued'
+    job.finishedAt = null
+    job.note = null
+    job.notify = true
+    job.announcedAt = spoken ? now() : null
+    save()
+    return true
+  }
+
+  function voiceOffer(renew = false, effect, subject) {
+    let offered = activeOffers()
+    if (renew && !offered.length) {
+      const match = typeof subject === 'string' && subject.trim() ? subject.trim().toLowerCase() : null
+      const expired = state.jobs.filter(job => canRenew(job) && !completedMailMatch(job.workflow.confirmation) && !otherDispatch(job, job.workflow.confirmation)
+        && (!effect || job.workflow.confirmation.effect === effect)
+        && (!match || (job.workflow.confirmation.mail && job.workflow.confirmation.args.subject.trim().toLowerCase() === match)))
+      // Multiple records are equivalent only when every parameter of the frozen action is the same.
+      const byAction = new Map()
+      for (const job of expired) {
+        const key = writeKey(job.workflow.confirmation)
+        if (!byAction.has(key)) byAction.set(key, job)
+      }
+      if (byAction.size > 1) return { reason: 'ambiguous' }
+      const job = byAction.values().next().value
+      if (job && renewOffer(job, true)) offered = [job]
+    }
+    if (offered.length !== 1) return { reason: offered.length ? 'ambiguous' : 'missing' }
+    const job = offered[0]
+    const action = job.workflow.confirmation
+    if ((effect && action.effect !== effect) || (subject && (!action.mail
+        || action.args.subject.trim().toLowerCase() !== subject.trim().toLowerCase()))) return { reason: 'different-action' }
+    return { id: job.id, token: tokenFor(job), effect: action.effect, alreadyAnnounced: Boolean(job.announcedAt), noticeId: `${job.id}-a${action.code}`, ...preview(job.id) }
+  }
+
+  function voiceDecision({ id, token, decision }) {
+    const job = get(id)
+    const action = job?.workflow.confirmation
+    if (!action || action.approved || job.workflow.dispatched || typeof token !== 'string')
+      return { reason: 'changed' }
+    if (action.until <= Date.now()) return { reason: 'expired' }
+    if (job.status !== 'waiting-confirmation' || tokenFor(job) !== token) return { reason: 'changed' }
+    if (activeOffers().length !== 1) return { reason: 'ambiguous' }
+    if (decision === 'reject') return cancel(id) ? { id } : { reason: 'changed' }
+    if (decision !== 'approve') return { reason: 'changed' }
+    const approved = approve(action.code, action.effect === 'send' ? 'send' : 'write')
+    return approved ? { id: approved } : { reason: 'changed' }
+  }
+
+  function approve(code, kind) {
+    const job = state.jobs.find(j => j.status === 'waiting-confirmation' && j.workflow?.confirmation?.code === code)
+    if (!job || job.workflow.confirmation.until <= Date.now()) return null
+    if (kind && kind !== (job.workflow.steps[job.workflow.next].effect === 'send' ? 'send' : 'write')) return null
+    job.workflow.confirmation.approved = true
+    job.status = 'queued'
+    job.notify = false
+    job.announcedAt = null
+    save()
+    return job.id
+  }
+
+  function advance(job, step, result) {
+    const plan = job.workflow
+    plan.outputs[step.id] = result
+    plan.next++
+    delete plan.child
+    delete plan.excluded
+    delete plan.retryAt
+    delete job.workflowWait
+    if (plan.confirmation && plan.dispatched) {
+      const record = writes[writeKey(plan.confirmation)]
+      if (record?.jobId === job.id) record.status = 'done'
+    }
+    delete plan.dispatched
+    if (plan.confirmation?.mail) {
+      const { to, subject, payload } = plan.confirmation.args
+      plan.completedMail = { to, subject, bodyFingerprint: createHash('sha256').update(payload.body.content).digest('hex') }
+    }
+    delete plan.confirmation
+    if (plan.next !== plan.steps.length) {
+      save()
+      return
+    }
+    job.notify = true
+    job.items[0].text = step.effect === 'send' ? `Сервис подтвердил отправку. Идентификатор: ${result}.`
+      : step.effect === 'read' ? result : `Сервис подтвердил действие. Ссылка или идентификатор: ${result}.`
+    job.items[0].summary = step.effect === 'send' ? 'Сервис подтвердил отправку.'
+      : step.effect === 'read' ? 'Поручение выполнено. Результат доступен в хабе.' : 'Сервис подтвердил изменение. Результат доступен в хабе.'
+    finish(job, 'done', null)
+  }
+
+  async function run(job) {
+    const plan = job.workflow
+    const step = plan.steps[plan.next]
+    if (job.status === 'waiting-confirmation') {
+      if (plan.confirmation.until <= Date.now()) {
+        // Expiration is a recoverable draft state and needs no final failure notification.
+        job.notify = false
+        finish(job, 'expired', 'Срок подтверждения действия истёк.')
+      }
+      return
+    }
+    if (Date.parse(job.createdAt) + DAY <= Date.now() || (plan.confirmation && plan.confirmation.until <= Date.now())) {
+      job.notify = true
+      finish(job, 'failed', 'Истёк срок выполнения. Проверьте подключение и разрешения.')
+      return
+    }
+    if (plan.child) {
+      const child = state.jobs.find(x => x.id === plan.child)
+      if (child && !FINAL.has(child.status)) return
+      if (child?.status === 'done' && child.items[0]?.text) return advance(job, step, child.items[0].text)
+      plan.excluded = [...new Set([...(plan.excluded ?? []), child?.agent].filter(Boolean))]
+      plan.retryAt = Date.now() + 120_000
+      delete plan.child
+      save()
+    }
+    if (step.tool === composeTool.id && step.effect === 'read') {
+      const { parts } = bind(step.args, plan.outputs)
+      if (!Array.isArray(parts) || !parts.length || parts.some(p => typeof p !== 'string'))
+        throw new Error('Для письма или отчёта нужны текстовые части.')
+      const document = parts.join('\n\n')
+      if (!document.trim() || document.length > 40_000) throw new Error('Подготовленный текст пуст или длиннее 40 000 знаков.')
+      return advance(job, step, document)
+    }
+    const agents = await inventory(step.tool)
+    if (job.status !== 'queued') return
+    if (plan.retryAt && Date.now() >= plan.retryAt) {
+      delete plan.excluded
+      delete plan.retryAt
+    }
+    const candidates = selectTool(agents, step).filter(({ agent }) => !plan.excluded?.includes(agent.id)
+      && (!plan.confirmation || agent.id === plan.confirmation.agent))
+    const route = candidates.find(({ agent }) => !agent.busy)
+    if (!route) {
+      if (!candidates.length && !job.workflowWait) {
+        job.note = 'Ожидаю инструмент с необходимыми правами. Если сервис требует входа или разрешения, подключите его штатным способом.'
+        job.workflowWait = true
+        job.notify = true
+        job.announcedAt = null
+        save()
+      }
+      return
+    }
+    let args = bind(step.args, plan.outputs)
+    if (step.effect !== 'read') {
+      if (route.tool.grant?.mailSent && typeof step.args.to !== 'string') throw new Error('Адрес получателя должен быть указан явно.')
+      if (!plan.confirmation) {
+        if (route.tool.grant?.mailSent) args = gmailArgs(args)
+        if (route.tool.grant?.denyArgs?.some(key => Object.hasOwn(args, key) && args[key] != null))
+          throw new Error('Параметр записи запрещён политикой подключения.')
+        let code
+        do { code = String(randomInt(100000, 1000000)) }
+        while (state.jobs.some(j => j.workflow?.confirmation?.code === code || j.workflow?.usedCodes?.includes(code)))
+        plan.usedCodes = [...(plan.usedCodes ?? []), code]
+        plan.confirmation = { code, args, agent: route.agent.id, tool: route.tool.id,
+          effect: step.effect, policy: route.tool.policy, mail: route.tool.grant?.mailSent === true, app: route.tool.app, until: Date.now() + 15 * 60_000 }
+        job.status = 'waiting-confirmation'
+        delete job.workflowWait
+        job.notify = true
+        job.note = null
+        job.announcedAt = null
+        save()
+        return
+      }
+      if (!plan.confirmation.approved || route.agent.id !== plan.confirmation.agent) return
+      if (plan.confirmation.policy !== route.tool.policy)
+        throw new Error('После подтверждения изменились условия подключения. Запросите действие заново.')
+      args = plan.confirmation.args
+    }
+    if (step.tool === 'research.public') {
+      if (typeof args.task !== 'string' || args.task.trim().length < 3 || args.task.length > 2000)
+        throw new Error('Укажите задачу исследования длиной от 3 до 2 000 знаков.')
+      spawnResearch(route.agent.id, args.task, job)
+      return
+    }
+    const actionKey = plan.confirmation ? writeKey(plan.confirmation) : null
+    const preventDuplicate = () => actionKey && (writes[actionKey] || completedMailMatch(plan.confirmation) || otherDispatch(job, plan.confirmation))
+    if (preventDuplicate()) {
+      job.notify = true
+      finish(job, 'cancelled', 'Такое действие уже было передано сервису. Повторный вызов не выполнен.')
+      return
+    }
+    try {
+      const result = await invoke(route.agent.id, { id: route.tool.id, effect: step.effect, policy: plan.confirmation?.policy, args, beforeCall() {
+        if (job.status !== 'queued' || (plan.confirmation && plan.confirmation.until <= Date.now())) return false
+        if (step.effect !== 'read') {
+          if (plan.dispatched || !plan.confirmation?.approved) return false
+          if (preventDuplicate()) {
+            job.notify = true
+            finish(job, 'cancelled', 'Такое действие уже было передано сервису. Повторный вызов не выполнен.')
+            return false
+          }
+          writes[actionKey] = { jobId: job.id, status: 'started' }
+          plan.dispatched = true
+          save()
+        }
+        return true
+      } })
+      if (job.status !== 'queued') return
+      if (result?.ok && typeof result.text === 'string') return advance(job, step, result.text)
+      if (result?.unavailable && !plan.dispatched) return
+      if (step.effect === 'read') {
+        plan.excluded = [...new Set([...(plan.excluded ?? []), route.agent.id])]
+        plan.retryAt = Date.now() + 120_000
+        save()
+        return
+      }
+      throw new Error(result?.error ?? 'Сервис не подтвердил выполнение действия.')
+    } catch (error) {
+      if (plan.dispatched) {
+        uncertain(job)
+        return
+      }
+      if (!FINAL.has(job.status)) job.note = 'Ожидает восстановления подключения.'
+    }
+  }
+
+  async function tick() {
+    for (const job of state.jobs) {
+      if (!job.workflow || active.has(job.id) || !['queued', 'waiting-confirmation'].includes(job.status)) continue
+      active.add(job.id)
+      void run(job).catch(error => {
+        job.notify = true
+        finish(job, 'failed', error.message)
+      }).finally(() => active.delete(job.id))
+    }
+  }
+
+  function cancel(id) {
+    const job = get(id)
+    if (!job || FINAL.has(job.status) || job.workflow.dispatched) return false
+    if (job.workflow.child) cancelChild(job.workflow.child)
+    job.notify = true
+    finish(job, 'cancelled', 'Поручение отменено.')
+    return true
+  }
+
+  function preview(id) {
+    const job = get(id)
+    if (job?.status !== 'waiting-confirmation' || job.workflow.confirmation.until <= Date.now()) return null
+    const { args, until, mail, app, tool, effect } = job.workflow.confirmation
+    const expiresAt = new Date(until).toISOString()
+    return mail ? { to: args.to, subject: args.subject, body: args.payload.body.content, expiresAt }
+      : { app, tool, effect, args, expiresAt }
+  }
+
+  function inspect(id) {
+    const job = get(id)
+    if (!job) return null
+    const plan = job.workflow
+    const current = plan.steps[plan.next]
+    return { id, status: job.status, note: job.note, waitingForTool: Boolean(job.workflowWait),
+      step: plan.next, tool: current?.tool, effect: current?.effect,
+      approved: Boolean(plan.confirmation?.approved), dispatched: Boolean(plan.dispatched) }
+  }
+
+  function resume(id) {
+    const state = inspect(id)
+    if (!state) return null
+    const job = get(id)
+    const confirmation = job.workflow.confirmation
+    if (job.status === 'waiting-confirmation' && confirmation?.until > Date.now()) {
+      return { ...state, confirmation: { code: confirmation.code, kind: confirmation.effect === 'send' ? 'send' : 'write' } }
+    }
+    void tick()
+    return state
+  }
+
+  return { create, approve, tick, cancel, preview, inspect, resume, voiceOffer, voiceDecision }
+}

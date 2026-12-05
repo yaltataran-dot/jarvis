@@ -20,8 +20,10 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { open, readdir, stat } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import * as nodePath from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { redactSecrets, systemEnv } from './secrets.mjs'
 
 /** The project this bridge lives in — the one folder allowed by default. */
 export const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -68,26 +70,17 @@ export const isSecretName = (name) => SECRET_NAMES.some((re) => re.test(name))
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', '.vite', '.cache', '.next', '.turbo'])
 
 /**
- * Key-shaped strings inside otherwise readable text. A README that quotes a
- * real key, or a test log that prints one, still never sends it on.
+ * Key-shaped strings inside otherwise readable text, and the bridge's own
+ * keys by value (secrets.mjs). A README that quotes a real key, or a test log
+ * that prints one, still never sends it on. On top of that, anything assigned
+ * to a secret-sounding name — stricter than the bridge's own logs need, since
+ * this text goes to the model.
  */
-const SECRET_VALUES = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\bsk-ant-[\w-]{10,}/g,
-  /\bsk-[A-Za-z0-9]{20,}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bxox[abprs]-[\w-]{10,}/g,
-  /\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/g,
-]
 const SECRET_ASSIGNMENT =
   /((?:password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|auth)[\w-]*["']?\s*[:=]\s*)(["']?)[^\s"',;]{4,}\2/gi
 
 export function redact(text) {
-  let out = String(text)
-  for (const re of SECRET_VALUES) out = out.replace(re, '[скрыто]')
-  return out.replace(SECRET_ASSIGNMENT, '$1$2[скрыто]$2')
+  return redactSecrets(text).replace(SECRET_ASSIGNMENT, '$1$2[скрыто]$2')
 }
 
 // ---------------------------------------------------------------------------
@@ -95,9 +88,9 @@ export function redact(text) {
 
 export class Refusal extends Error {}
 
-const inside = (root, p) => {
-  const rel = relative(root, p)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+const inside = (root, p, path = nodePath) => {
+  const rel = path.relative(root, p)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
 /**
@@ -106,20 +99,32 @@ const inside = (root, p) => {
  * `..` is refused as written, not merely resolved away; symbolic links and
  * junctions are followed and the real target checked again, so a link inside
  * the project that points at the home directory leads nowhere.
+ *
+ * `path` is the platform's own unless a test passes `path.posix` or
+ * `path.win32` to check the other one's rules.
  */
-export function resolveSafe(input, roots) {
-  const raw = String(input ?? '').trim() || '.'
+export function resolveSafe(input, roots, path = nodePath) {
+  let raw = String(input ?? '').trim() || '.'
   if (raw.length > 400 || raw.includes('\0')) throw new Refusal('Недопустимый путь.')
   // UNC shares, device paths, and "C:file" (relative to a drive's cwd).
   if (/^[\\/]{2}/.test(raw) || /^[a-z]:(?![\\/])/i.test(raw)) throw new Refusal('Такие пути не поддерживаются.')
+  if (path.sep === '/') {
+    // On Linux and macOS "C:\Windows\…" is not absolute but one odd file name,
+    // which would land inside the project; a drive path is never in reach here.
+    if (/^[a-z]:/i.test(raw)) throw new Refusal('Этот путь вне разрешённых папок.')
+    // And a backslash is an ordinary character, so "\etc\passwd" or ".\.env"
+    // would slip past the root and secret checks as one name. The model writes
+    // Windows separators often enough; read them as separators.
+    raw = raw.replaceAll('\\', '/')
+  }
   if (raw.split(/[\\/]+/).includes('..')) throw new Refusal('Переход в родительскую папку через «..» запрещён.')
 
-  const candidate = isAbsolute(raw) ? resolve(raw) : resolve(roots[0], raw)
-  const root = roots.find((r) => inside(r, candidate))
+  const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(roots[0], raw)
+  const root = roots.find((r) => inside(r, candidate, path))
   if (!root) throw new Refusal('Этот путь вне разрешённых папок.')
 
   const guard = (r, p) => {
-    for (const part of relative(r, p).split(sep)) {
+    for (const part of path.relative(r, p).split(path.sep)) {
       if (part && isSecretName(part)) throw new Refusal('Это закрытый файл: ключи, пароли и токены не читаются.')
     }
   }
@@ -129,12 +134,12 @@ export function resolveSafe(input, roots) {
   let realRoot = root
   if (existsSync(candidate)) {
     real = realpathSync.native(candidate)
-    realRoot = roots.find((r) => inside(r, real))
+    realRoot = roots.find((r) => inside(r, real, path))
     if (!realRoot) throw new Refusal('Ссылка ведёт за пределы разрешённых папок.')
     // And the name it really has: a link called notes.txt onto .env is .env.
     guard(realRoot, real)
   }
-  return { abs: real, root: realRoot, rel: relative(realRoot, real) || '.' }
+  return { abs: real, root: realRoot, rel: path.relative(realRoot, real) || '.' }
 }
 
 /** The display form of a path: relative to its root, forward slashes. */
@@ -253,7 +258,8 @@ export function createComputer(o = {}) {
     if (now() - last < LIMITS.reopenMs) return { app, label: a.label, already: true }
     if (!existsSync(a.exe)) throw new Error(`${a.label} не найден на этом компьютере.`)
     await new Promise((res, rej) => {
-      const child = spawn(a.exe, a.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false })
+      // The bridge's keys stay behind: an editor or a file manager has no use for them.
+      const child = spawn(a.exe, a.args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false, env: systemEnv(process.env) })
       child.once('error', rej)
       child.once('spawn', res)
       child.unref?.()
@@ -366,7 +372,10 @@ export function createComputer(o = {}) {
         cwd: PROJECT_ROOT,
         shell: false,
         windowsHide: true,
-        env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
+        // The system's basics only: the checks run the project's own code,
+        // which the model can read, and a test that printed the environment
+        // would print the bridge's keys.
+        env: { ...systemEnv(process.env), FORCE_COLOR: '0', NO_COLOR: '1' },
       })
       const take = (b) => {
         if (out.length < 200_000) out += b.toString()
@@ -379,7 +388,7 @@ export function createComputer(o = {}) {
         why = reason
         // The whole tree: node --test runs each file in its own process.
         if (platform === 'win32' && child.pid) {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, shell: false })
+          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, shell: false, env: systemEnv(process.env) })
         } else child.kill('SIGKILL')
       }
       const timer = setTimeout(() => kill('timeout'), c.timeoutMs)

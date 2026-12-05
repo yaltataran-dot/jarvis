@@ -20,7 +20,7 @@ export const R = '(?![\\p{L}\\p{N}_])'
  */
 export const OVERRIDE = new RegExp(
   `${L}(?:stop|wait|jarvis|cancel|enough|quiet|hold on|shut up|never ?mind|forget it|no|` +
-    `стоп|хватит|подожди|погоди|постой|отмена|отмени|отбой|тихо|замолчи|молчи|достаточно|забудь|неважно|нет|джарвис)${R}`,
+    `стоп|хватит|подожди|погоди|постой|отмена|отмени|отбой|тихо|замолчи|молчи|достаточно|забудь|не ?важно|нет|джарвис)${R}`,
   'iu',
 )
 
@@ -41,5 +41,17 @@ const STOP_WORD =
 const STOP_FILLER = '(?:please|sir|ok|okay|пожалуйста|сэр|ну|эй|всё|все|ладно|окей)'
 export const STOP_ONLY = new RegExp(
   `^(?:${STOP_FILLER}[\\s,.!?]+)*${STOP_WORD}(?:[\\s,.!?]+(?:${STOP_WORD}|${STOP_FILLER}))*[\\s,.!?]*$`,
+  'iu',
+)
+
+/**
+ * A stop at the end of what the microphone heard, whatever came before it:
+ * "сегодня в москве солнечно стоп". While he speaks the recogniser hears his
+ * voice and the user's as one phrase, so the stop is rarely alone in it — but
+ * it is the newest thing said, so it is at the end. Only fillers may follow.
+ * Group 1 is the stop itself.
+ */
+export const STOP_TAIL = new RegExp(
+  `${L}(${STOP_WORD}(?:[\\s,.!?]+${STOP_WORD})*)${R}(?:[\\s,.!?]+${STOP_FILLER}${R})*[\\s,.!?]*$`,
   'iu',
 )

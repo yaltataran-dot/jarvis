@@ -46,6 +46,14 @@ const STOP = new Set(
     'есть был была было были будет сэр').split(' '),
 )
 
+/** How much of what was heard is words he has just said: 0 to 1, by the words that mean something. */
+export function echoShare(heard: string, spoken: string): number {
+  const content = norm(heard).split(' ').filter((w) => w && !STOP.has(w))
+  if (!content.length) return 1
+  const mine = new Set(norm(spoken).split(' '))
+  return content.filter((w) => mine.has(w)).length / content.length
+}
+
 /**
  * Is this the microphone hearing the speakers?
  *

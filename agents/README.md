@@ -1,0 +1,7 @@
+# Agents Hub and Courier
+
+The Bridge connects to the Hub through `JARVIS_AGENTS_SOCKET`. Start the Hub with `node agents/hub/server.mjs`, set `HUB_DATA` to a private state directory, and use the same absolute socket path for `HUB_SOCKET` and `JARVIS_AGENTS_SOCKET`. Set `HUB_WEB_ORIGIN` to the exact HTTPS origin of the authenticated proxy when serving the Hub UI. Voice approvals additionally require `JARVIS_OWNER_ORIGIN` and `JARVIS_OWNER_HOST` on the Bridge and a loopback proxy connection.
+
+The Hub routes work to Claude, Codex, GPT, and Dot. Set `CODEX_AGENT_DIR` to a dedicated agent home and `CODEX_AGENT_PATH` to the executable search path, including any deployment-provided wrapper directory. The corresponding authentication state belongs in that agent home and should stay outside Git. Dot requires a private Hub data directory, a callback origin, and a shared token. Set the Gateway OAuth variables on the loopback Gateway process and configure it with the same Hub socket.
+
+The Courier relays completed jobs to the queue over `QUEUE_SOCKET` using the credential read from `QUEUE_TOKEN_FILE`. Start it separately with `node agents/courier/courier.mjs` and point `HUB_SOCKET` at the Hub. Keep the queue credential file outside the repository. The Courier delivers prepared media and returns queue receipts to the Hub. See [banner generation](brand/README.md) for the optional rendering configuration.

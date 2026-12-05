@@ -1,0 +1,229 @@
+import { randomBytes } from 'node:crypto'
+
+/**
+ * Results of background agent jobs, told by voice without being asked.
+ *
+ * JARVIS hands work to the helper agents through the agents hub (agentsHub.mjs) and goes on talking: the turn that started a
+ * job ends at once. When a job of his is over for good — pictures made or stopped, and for Instagram jobs the queue's answer
+ * for each — the hub lists it as pending (`?pending=announce`); this module words it, sends it to every connected page as a
+ * `notice` frame, and the page says it in its next quiet moment (src/lib/notices.ts). When a page says it was spoken in full
+ * (`notice_ack`), the job is marked told in the hub (`announcedAt`) and the other pages are told to drop it (`notice_done`).
+ *
+ * The hub is the only record: nothing is kept here that a restart could lose or double. A page that was away gets what is
+ * still pending when it connects; a job is told once, whoever told it. The jobs go on in the hub whatever happens to the
+ * pages or to this process.
+ */
+
+const AGENT_NAMES = { codex: 'Codex', claude: 'Claude', gpt: 'GPT' }
+
+/** A GPT text task: its spoken summary when done, else what stopped it. */
+function textNotice(j) {
+  const who = AGENT_NAMES[j.agent] ?? j.agent ?? 'Агент'
+  const reason = clip(j.note, 200) || clip(j.items?.[0]?.error, 200)
+  switch (j.status) {
+    case 'done':
+      return `${who} выполнил задачу. ${clip(j.summary, 300) || 'Ответ в хабе агентов.'}`.trim()
+    case 'limit':
+      return `${who} остановился: достигнут лимит подписки ChatGPT Plus. Повторно не запускаю.`
+    case 'unauthorized':
+      return `${who} остановился: вход в ChatGPT отклонён, нужна повторная авторизация.`
+    case 'cancelled':
+      return `Задача ${who} отменена.`
+    case 'interrupted':
+      return `Задача ${who} прервана перезапуском службы и повторно не запускается.`
+    default:
+      return `${who} не справился с задачей${reason ? `: ${reason}` : '.'}`
+  }
+}
+
+/** Russian plural: 1 фотография, 2 фотографии, 5 фотографий. */
+export function plural(n, one, few, many) {
+  const a = Math.abs(n) % 100
+  const b = a % 10
+  if (a > 10 && a < 20) return many
+  if (b === 1) return one
+  if (b >= 2 && b <= 4) return few
+  return many
+}
+const photos = (n) => `${n} ${plural(n, 'фотография', 'фотографии', 'фотографий')}`
+const ready = (n) => plural(n, 'готова', 'готовы', 'готовы')
+const added = (n) => plural(n, 'добавлена', 'добавлены', 'добавлены')
+const clip = (s, n = 160) => (typeof s === 'string' ? s.replace(/\s+/g, ' ').trim().slice(0, n) : '')
+
+/** What he says when a job is over: what was asked, what came out, where it is — and the reason when it failed. */
+export function noticeText(j) {
+  if (j.workflow) {
+    if (j.confirmation) {
+      const { to, subject, effect, app } = j.confirmation
+      if (!to) {
+        const action = { create: 'создание', edit: 'изменение', delete: 'удаление', send: 'отправку' }[effect] ?? 'действие'
+        return `Подготовлено действие в сервисе ${clip(app, 70) || 'подключённого приложения'}: ${action}. Попросите прочитать действие перед подтверждением.`
+      }
+      return `Письмо для ${to}, тема «${subject}». Отправить? Можно попросить прочитать письмо перед отправкой.`
+    }
+    if (j.status === 'done') return clip(j.summary, 300) || 'Поручение выполнено.'
+    return clip(j.note, 300) || 'Поручение не выполнено.'
+  }
+  if (j.research) {
+    if (j.status === 'done') return 'Исследование завершено. ' + (clip(j.summary, 300) || 'Отчёт доступен в хабе.')
+    if (j.status === 'cancelled') return 'Исследование отменено.'
+    return 'Исследование завершилось с ошибкой. Подробности доступны в хабе.'
+  }
+  if (j.type === 'text') return textNotice(j)
+  const who = AGENT_NAMES[j.agent] ?? j.agent ?? 'Агент'
+  const items = Array.isArray(j.items) ? j.items : []
+  const done = items.filter((i) => i.status === 'done').length
+  const total = j.count ?? items.length
+  const q = j.queue
+  const reason = clip(j.note) || clip(items.find((i) => i.error)?.error) || ''
+  /** Where the made pictures are: the Instagram queue (with what it did not take), or the hub. */
+  const where = () => {
+    if (!done) return ''
+    if (!q) return ` ${done === 1 ? 'Она лежит' : 'Они лежат'} в хабе агентов.`
+    const parts = []
+    if (q.added) parts.push(`в очередь Instagram ${added(q.added)} ${q.added}`)
+    if (q.duplicate) parts.push(`${q.duplicate} уже ${q.duplicate === 1 ? 'была' : 'были'} в очереди`)
+    if (q.failed) parts.push(`${q.failed} очередь не приняла`)
+    return parts.length ? ` ${parts.join(', ')}.`.replace(/^ в/, ' В') : ''
+  }
+  const brand = j.reference ? ' по вашему референсу' : ''
+  const made = done === 1 ? `Фотография${brand} готова` : `${photos(done)}${brand} ${ready(done)}`
+  switch (j.status) {
+    case 'done':
+      // the usual end: all made, all in the queue
+      if (q && q.added === done && !q.duplicate && !q.failed) return `${who} завершил работу. ${made} и ${done === 1 ? 'добавлена' : 'добавлены'} в очередь Instagram.`
+      return `${who} завершил работу. ${made}.${where()}`
+    case 'partial':
+      return `${who} завершил работу частично: готово ${done} из ${total}.${where()}${reason ? ` Причина: ${reason}` : ''}`.trim()
+    case 'limit':
+      return `${who} остановился: достигнут лимит подписки ChatGPT Plus. Готово ${done} из ${total}.${where()} Повторно не запускаю.`.replace(/\s+/g, ' ').trim()
+    case 'unauthorized':
+      return `${who} остановился: вход в ChatGPT отклонён, нужна повторная авторизация. Готово ${done} из ${total}.${where()}`.trim()
+    case 'cancelled':
+      return `Задание ${who} отменено. Готово ${done} из ${total}.${where()}`.trim()
+    case 'interrupted':
+      return `Задание ${who} прервано перезапуском службы. Готово ${done} из ${total}.${where()} Повторно оно не запускается.`.trim()
+    default:
+      return `${who} не справился с заданием${reason ? `: ${reason}` : '.'}${done ? ` Готово ${done} из ${total}.${where()}` : ''}`.trim()
+  }
+}
+
+/**
+ * @param {{ hub: { call: Function }, intervalMs?: number, log?: (line: string) => void }} o
+ */
+export function createAgentNotices({ hub, intervalMs = 4000, log = () => {} }) {
+  /** connected page sockets → the notice ids already sent on each */
+  const sockets = new Map()
+  /** id → text of what is pending now, as the hub last said */
+  let pending = new Map()
+  const reviews = new Map()
+  const confirmationNotices = new Set()
+  /** ids a page has spoken but the hub has not yet taken as told (a failed call): asked again on the next look */
+  const toTell = new Set()
+  let timer = null
+  let looking = false
+
+  const sendTo = (socket, frame) => {
+    try {
+      if (socket.readyState === 1) socket.send(JSON.stringify(frame))
+    } catch {}
+  }
+  const flush = (socket) => {
+    const sent = sockets.get(socket)
+    if (!sent) return
+    for (const [id, text] of pending) {
+      if (sent.has(id) || toTell.has(id)) continue
+      sent.add(id)
+      sendTo(socket, { type: 'notice', id, text })
+    }
+  }
+
+  async function tell(id) {
+    const r = await hub.call('POST', `/api/jobs/${id}/announced`, {})
+    if (r.ok || r.status === 409 || r.status === 404) {
+      toTell.delete(id)
+      pending.delete(id)
+      for (const s of sockets.keys()) sendTo(s, { type: 'notice_done', id })
+      log(`[agents] notice ${id}: told${r.ok ? '' : ` (${r.status})`}`)
+      return true
+    }
+    toTell.add(id)
+    return false
+  }
+
+  async function look() {
+    if (looking) return
+    looking = true
+    try {
+      for (const id of [...toTell]) await tell(id)
+      const r = await hub.call('GET', '/api/jobs?pending=announce&limit=50')
+      if (!r.ok || !Array.isArray(r.body?.jobs)) return
+      const next = new Map()
+      confirmationNotices.clear()
+      for (const j of r.body.jobs) {
+        if (!/^j-\d{8}-[0-9a-f]{6}$/.test(j.id)) continue
+        const id = j.id + (j.confirmation ? `-a${j.confirmation.code}` : j.workflowWait ? `-w${j.workflowStep}` : '')
+        next.set(id, noticeText(j))
+        if (j.confirmation?.to) confirmationNotices.add(id)
+      }
+      for (const id of next.keys()) if (!pending.has(id)) log(`[agents] notice ${id}: pending`)
+      for (const id of pending.keys()) if (!next.has(id)) {
+        for (const socket of sockets.keys()) sendTo(socket, { type: 'notice_done', id })
+      }
+      pending = next
+      for (const s of sockets.keys()) flush(s)
+    } catch (e) {
+      log(`[agents] notices: ${e?.message ?? e}`)
+    } finally {
+      looking = false
+    }
+  }
+
+  return {
+    /** A page connected: it gets what is pending now (again, after a reconnect). */
+    attach(socket) {
+      sockets.set(socket, new Set())
+      flush(socket)
+    },
+    detach(socket) {
+      sockets.delete(socket)
+      reviews.delete(socket)
+    },
+    present(socket, text, offer) {
+      if (!sockets.has(socket) || socket.readyState !== 1) return
+      const previous = reviews.get(socket)
+      // Removing a superseded review from the existing client queue prevents an obsolete playback ack.
+      if (previous) sendTo(socket, { type: 'notice_done', id: previous.id })
+      const id = `voice-${randomBytes(12).toString('hex')}`
+      reviews.set(socket, { id, offer })
+      sendTo(socket, { type: 'notice', id, text })
+      return id
+    },
+    async ack(id, socket) {
+      const review = reviews.get(socket)
+      if (review?.id === id) {
+        reviews.delete(socket)
+        sendTo(socket, { type: 'notice_done', id })
+        return review.offer
+      }
+      if (typeof id !== 'string' || !pending.has(id) || (socket && !sockets.get(socket)?.has(id))) return null
+      const confirmation = socket && confirmationNotices.has(id)
+      const acknowledged = await tell(id)
+      if (!acknowledged || !confirmation) return acknowledged
+      const response = await hub.call('POST', '/api/workflows/voice-offer', {})
+      return response?.ok && response.body.noticeId === id ? { ...response.body, reviewed: true } : null
+    },
+    look,
+    pending: () => [...pending.keys()],
+    start() {
+      if (timer) return
+      timer = setInterval(() => void look(), intervalMs)
+      timer.unref?.()
+      void look()
+    },
+    stop() {
+      clearInterval(timer)
+      timer = null
+    },
+  }
+}

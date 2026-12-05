@@ -1,0 +1,9 @@
+{
+  "name": "jarvis-vz-browser",
+  "private": true,
+  "type": "module",
+  "description": "Reads Vse-Zakazy pages through an authorised Chromium of its own profile. Read-only; prepared, not connected to the bridge.",
+  "dependencies": {
+    "playwright-core": "1.56.1"
+  }
+}

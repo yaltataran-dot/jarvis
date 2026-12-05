@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JARVIS — агенты</title>
+<style>
+:root{color-scheme:dark light;--bg:#0b0f14;--card:#121923;--line:#223042;--tx:#e6edf5;--mut:#8da0b5;--ok:#3ecf8e;--warn:#f0b429;--bad:#ef5b5b;--acc:#5aa9ff}
+@media (prefers-color-scheme:light){:root{--bg:#f4f6f9;--card:#fff;--line:#d9e0e8;--tx:#16202b;--mut:#5c6b7b;--ok:#13895a;--warn:#a06b00;--bad:#c23030;--acc:#1c6fd1}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 10px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+.sub{color:var(--mut);font-size:13px}
+.agents{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:var(--mut)}
+.ready .dot,.done .dot{background:var(--ok)}.busy .dot,.running .dot,.queued .dot{background:var(--acc)}
+.limited .dot,.limit .dot,.partial .dot,.interrupted .dot,.unknown .dot{background:var(--warn)}
+.unauthorized .dot,.down .dot,.failed .dot{background:var(--bad)}
+.tag{font-size:12px;color:var(--mut)}
+button{background:transparent;color:var(--acc);border:1px solid var(--line);border-radius:8px;padding:4px 10px;font:inherit;font-size:13px;cursor:pointer}
+button:hover{border-color:var(--acc)}
+.job{margin-bottom:12px}.job .theme{margin:6px 0;color:var(--tx)}.note{color:var(--warn);font-size:13px;margin-top:6px}
+.imgs{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin-top:10px}
+.imgs a{display:block;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg);position:relative;aspect-ratio:4/5}
+.imgs img{width:100%;height:100%;object-fit:cover;display:block}
+.ph{display:flex;align-items:center;justify-content:center;aspect-ratio:4/5;border:1px dashed var(--line);border-radius:8px;color:var(--mut);font-size:12px;text-align:center;padding:6px}
+.meta{font-size:11px;color:var(--mut);margin-top:3px}
+.empty{color:var(--mut)}
+.answer{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:14px;max-height:420px;overflow:auto}
+</style>
+</head>
+<body>
+<main>
+  <h1>Агенты JARVIS</h1>
+  <div class="sub">Claude — основной агент. Остальные выполняют отдельные задания. Обновляется само. Ничего отсюда не публикуется: картинки для Instagram только кладутся в существующую очередь фото Юг-Трансфера.</div>
+  <h2>Состояние</h2><div id="agents" class="agents"><div class="empty">Загрузка…</div></div>
+  <h2>Задания</h2><div id="jobs"><div class="empty">Загрузка…</div></div>
+</main>
+<script>
+const H={'x-jarvis-client':'ui'};
+const T={ready:'готов',busy:'занят',limited:'лимит подписки — пауза',unauthorized:'нужен вход',down:'недоступен',unknown:'неизвестно',queued:'в очереди',running:'идёт',done:'готово',partial:'частично',failed:'ошибка',limit:'остановлено: лимит',cancelled:'отменено',interrupted:'прервано',skipped:'не запускалось',connected:'готов','last-failed':'последний запрос не прошёл'};
+const t=s=>T[s]||s;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const when=s=>s?new Date(s).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+async function api(p,o){const r=await fetch('api/'+p,o);return r.json()}
+async function act(p){await api(p,{method:'POST',headers:H});load()}
+function agentCard(a){
+  const hold=a.hold?`<div class="note">${esc(a.hold.reason)}<br><button onclick="act('agents/${a.id}/clear')">Снять паузу</button></div>`:'';
+  const extra=a.dailyCap?`<div class="tag">сегодня картинок: ${a.imagesToday} из ${a.dailyCap} (предел JARVIS)</div>`:a.tasksCap?`<div class="tag">сегодня заданий: ${a.tasksToday} из ${a.tasksCap} (предел JARVIS) · только чтение · общий лимит Plus с Codex</div>`:'';
+  const job=a.runningJob?`<div class="tag">сейчас: ${esc(a.runningJob)}</div>`:'';
+  const q=a.queued?`<div class="tag">в очереди: ${a.queued}</div>`:'';
+  const d=a.detail||{};const auth=a.id==='dot'?`подписка: ${d.available?'активна':'недоступна'}`:a.id==='claude'?`вход: ${d.loggedIn===false?'нет':d.loggedIn?'есть':'?'}`:`вход через ChatGPT Plus: ${d.loggedIn?'есть':'нет'}, платный API: нет`;
+  return `<div class="card ${a.status}"><div class="row"><b>${esc(a.title)}</b><span><i class="dot"></i>${t(a.status)}</span></div><div class="tag">${a.role==='primary'?'основной агент':'исполнитель'} · ${a.capabilities.join(', ')}</div><div class="tag">${auth}</div>${extra}${job}${q}${hold}</div>`;
+}
+const Q={added:'добавлено в очередь Instagram',duplicate:'уже было в очереди',failed:'очередь не приняла',skipped:'не передавалось',retry:'передача повторится'};
+const qLine=(j,i)=>!j.target||!i.file?'':`<div class="meta">${i.queue?esc(Q[i.queue.state]||i.queue.state)+(i.queue.error?': '+esc(i.queue.error):''):'передаётся в очередь…'}</div>`;
+function textCard(j){
+  const i=j.items[0]||{};const cancel=(j.status==='queued'||j.status==='running')?`<button onclick="act('jobs/${j.id}/cancel')">Отменить</button>`:'';
+  const ans=j.answer?`<div class="answer">${esc(j.answer)}</div><div class="meta">${i.seconds??'?'} с${j.tools&&j.tools.length?' · инструменты: '+esc(j.tools.join(', ')):''}</div>`:i.error?`<div class="note">${esc(i.error)}</div>`:'';
+  return `<div class="card job ${j.status}"><div class="row"><span><i class="dot"></i><b>${esc(j.id)}</b> · ${esc(j.agent)} · ${t(j.status)}</span>${cancel}</div><div class="theme">${esc(j.task||j.theme)}</div><div class="tag">${when(j.createdAt)} · заказал: ${esc(j.by)}</div>${j.note&&!i.error?`<div class="note">${esc(j.note)}</div>`:''}${ans}</div>`;
+}
+function jobCard(j){
+  if(j.type==='text')return textCard(j);
+  const imgs=j.items.map(i=>i.file?`<div><a href="${i.file}" target="_blank" rel="noopener"><img loading="lazy" src="${i.file}" alt="Картинка ${i.n}"></a><div class="meta">${i.width}×${i.height} · ${(i.bytes/1048576).toFixed(2)} МБ · ${i.seconds??'?'} с</div>${qLine(j,i)}</div>`:`<div><div class="ph ${i.status}">${i.n}: ${t(i.status)}${i.error?'<br>'+esc(i.error):''}</div></div>`).join('');
+  const qs=j.queue?`<div class="tag">Очередь фото Instagram: добавлено ${j.queue.added}${j.queue.duplicate?`, уже были ${j.queue.duplicate}`:''}${j.queue.failed?`, не принято ${j.queue.failed}`:''}${j.queue.pending?`, передаётся ${j.queue.pending}`:''}. Публикует существующая автопубликация, по её расписанию и выключателю.</div>`:'';
+  const cancel=(j.status==='queued'||j.status==='running')?`<button onclick="act('jobs/${j.id}/cancel')">Отменить</button>`:'';
+  return `<div class="card job ${j.status}"><div class="row"><span><i class="dot"></i><b>${esc(j.id)}</b> · ${esc(j.agent)} · ${t(j.status)}</span>${cancel}</div><div class="theme">${esc(j.theme||'без особой темы')} — ${j.count} шт.</div><div class="tag">${when(j.createdAt)} · заказал: ${esc(j.by)}</div>${qs}${j.note?`<div class="note">${esc(j.note)}</div>`:''}<div class="imgs">${imgs}</div></div>`;
+}
+let busy=false;
+async function load(){if(busy)return;busy=true;try{
+  const [a,j]=await Promise.all([api('agents'),api('jobs?limit=20')]);
+  document.getElementById('agents').innerHTML=a.agents.map(agentCard).join('');
+  document.getElementById('jobs').innerHTML=j.jobs.length?j.jobs.map(jobCard).join(''):'<div class="empty">Заданий пока нет. Скажите: «Джарвис, сгенерируй пять рекламных фотографий для Юг-Трансфера».</div>';
+}catch(e){document.getElementById('jobs').innerHTML='<div class="empty">Нет связи с хабом агентов.</div>'}finally{busy=false}}
+load();setInterval(load,4000);
+</script>
+</body>
+</html>

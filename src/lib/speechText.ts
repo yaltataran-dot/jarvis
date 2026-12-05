@@ -344,6 +344,28 @@ function speakLatin(t: string): string {
 
 // ---------------------------------------------------------------------------
 
+/** The longest line sent to the voice. Over its limit (250 by default) a line went to another voice, alone, mid-answer. */
+export const VOICE_LINE_MAX = 220
+
+/** A line cut to fit the voice: at a clause where it can be, else at a word. No words lost. */
+export function splitForVoice(text: string, max = VOICE_LINE_MAX): string[] {
+  const out: string[] = []
+  let rest = text.trim()
+  while (rest.length > max) {
+    const head = rest.slice(0, max + 1)
+    let at = -1
+    for (const re of [/[,;:—–](?=\s)/g, /\s/g]) {
+      for (const m of head.matchAll(re)) if (m.index > max * 0.4) at = m.index
+      if (at >= 0) break
+    }
+    if (at < 0) at = max
+    out.push(rest.slice(0, at + 1).trim())
+    rest = rest.slice(at + 1).trim()
+  }
+  if (rest) out.push(rest)
+  return out
+}
+
 export function prepareForSpeech(input: string, lang: 'ru' | 'en'): string {
   let t = input
 
@@ -362,6 +384,8 @@ export function prepareForSpeech(input: string, lang: 'ru' | 'en'): string {
     t = t
       .replace(new RegExp(`${NUM}\\s?%`, 'g'), (_, n) => unit(n, ['процент', 'процента', 'процентов']))
       .replace(new RegExp(`${NUM}\\s?°\\s?[CС]?`, 'g'), (_, n) => unit(n, ['градус', 'градуса', 'градусов']))
+      // A tariff: «30 ₽/км» read out as written was a symbol and a slash.
+      .replace(new RegExp(`${NUM}\\s?(?:₽|руб\\.?|р\\.?)\\s?/\\s?(?:км|километр)\\.?(?=\\s|$|[,.!?])`, 'g'), (_, n) => `${unit(n, ['рубль', 'рубля', 'рублей'])} за километр`)
       .replace(new RegExp(`${NUM}\\s?(?:₽|руб\\.?)(?=\\s|$|[,.!?])`, 'g'), (_, n) => unit(n, ['рубль', 'рубля', 'рублей']))
       .replace(new RegExp(`\\$\\s?${NUM}`, 'g'), (_, n) => unit(n, ['доллар', 'доллара', 'долларов']))
       .replace(new RegExp(`${NUM}\\s?\\$`, 'g'), (_, n) => unit(n, ['доллар', 'доллара', 'долларов']))

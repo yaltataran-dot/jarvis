@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { Blade, Panel } from '../shared/ui'
 
 export type Phase =
   | 'offline'   // waiting for the click that unlocks audio
@@ -10,52 +11,16 @@ export type Phase =
   | 'tooling'   // an MCP tool is running
   | 'speaking'  // reading the answer back
 
-/**
- * A card on the heads-up display.
- *
- * JARVIS authors the markup and picks the treatment — this is a delivery
- * envelope, not a template. The `html` is sanitised before it reaches the DOM.
- */
-export type Panel = {
-  id: string
-  title: string
-  html: string
-  anim: 'materialise' | 'sweep' | 'unfold' | 'stagger' | 'snap'
-  slot: 'right' | 'left' | 'wide'
-  accent: 'default' | 'amber' | 'violet' | 'green' | 'red'
-  hold: 'turn' | 'sticky'
-}
-
-/**
- * A blade — the big surface.
- *
- * A panel is a card you glance at while listening. A blade is the thing you
- * actually look at, and the difference is not decoration: an article you are
- * meant to READ needs a column of a certain width and a height you can scroll,
- * and no amount of styling makes that work inside a 320px card beside the
- * reactor. So blades own their own geometry, stack rather than replace each
- * other, and can be pulled forward or thrown full screen by the user.
- */
-export type Blade = {
-  id: string
-  title: string
-  kind: 'article' | 'image' | 'gallery' | 'video' | 'embed' | 'markup' | 'camera'
-  /** article / image / video / embed. */
-  url?: string
-  /** gallery. */
-  images?: string[]
-  /** markup — sanitised exactly as a panel body is. */
-  html?: string
-  /** article only: the words restyled, or the real page. */
-  mode?: 'reader' | 'live'
-  size: 'compact' | 'tall' | 'wide' | 'full'
-  hold: 'turn' | 'sticky'
-}
+// The panel and blade shapes live with the protocol (shared/ui.ts); re-exported
+// so every module that takes Panel or Blade from the store keeps working.
+export type { Blade, Panel }
 
 export type Turn = {
   id: string
   role: 'user' | 'jarvis'
   text: string
+  /** A line from the system, not from him: shown in the dialog, never spoken. */
+  system?: boolean
   /** Tool names invoked while producing this turn, for the HUD readout. */
   tools?: string[]
 }
@@ -241,6 +206,35 @@ type State = {
   turns: Turn[]
   activeTool: string | null
   error: string | null
+  /**
+   * What kind of trouble `error` is. 'fault' — something of JARVIS's own is
+   * not working (the microphone, a failed start): the core shows it.
+   * 'service' — a cause outside him that passes (the usage limit, the
+   * network, the bridge reconnecting): the message is shown, the core carries
+   * on in its phase, and nothing else stops.
+   */
+  errorKind: 'fault' | 'service'
+  /** Why no model can answer now, as the bridge says it; null while one can. */
+  modelDown: string | null
+  /**
+   * Whether the realtime recogniser is actually hearing (voiceSupervisor.ts).
+   * The status must not say "waiting for his name" while nothing listens.
+   */
+  voiceHealth: 'ok' | 'recovering' | 'down'
+  /**
+   * The connection to the bridge (linkStatus.ts): a drop being mended is
+   * shown quietly, not as an error; only a lasting outage is said plainly.
+   */
+  link: 'ok' | 'reconnecting' | 'down'
+  /** Something worth knowing about the last reconnect, on the same quiet line. */
+  linkNote: string | null
+  /** The Юг-Трансфер page this tab is leaving for (the fade is up); null otherwise. */
+  projectGoing: string | null
+  /**
+   * Another JARVIS — a tab activated later, his own page or the panel's
+   * emblem — has the microphone (micOwner.ts); this one is not listening.
+   */
+  micElsewhere: boolean
   connected: string[]
   /** Name of the speech-synthesis voice in use, shown in the HUD. */
   voice: string
@@ -254,6 +248,9 @@ type State = {
   bootNote: string
   /** The boot screen's checklist — see BootStepState. */
   bootSteps: Record<BootStepId, BootStep>
+  /** Which act of the start-up scene is showing: the splash, or the greeting
+   *  screen it hands over to — see lib/bootTimeline.ts. */
+  bootAct: 'splash' | 'greet'
   /** Cards currently on the display, newest last. */
   panels: Panel[]
   /** Blades currently open, newest last — which is also front-most. */
@@ -271,6 +268,7 @@ type State = {
   setBootNote: (n: string) => void
   setBootStep: (id: BootStepId, state: BootStepState, note?: string) => void
   resetBootSteps: () => void
+  setBootAct: (act: 'splash' | 'greet') => void
   pushPanel: (p: Panel) => void
   clearPanels: () => void
   pushBlade: (b: Blade) => void
@@ -282,7 +280,13 @@ type State = {
   setLevel: (l: number) => void
   setCaption: (c: string) => void
   setActiveTool: (t: string | null) => void
-  setError: (e: string | null) => void
+  setError: (e: string | null, kind?: 'fault' | 'service') => void
+  setModelDown: (why: string | null) => void
+  setVoiceHealth: (h: 'ok' | 'recovering' | 'down') => void
+  setLink: (l: 'ok' | 'reconnecting' | 'down') => void
+  setLinkNote: (n: string | null) => void
+  setProjectGoing: (url: string | null) => void
+  setMicElsewhere: (elsewhere: boolean) => void
   setConnected: (c: string[]) => void
   pushTurn: (t: Turn) => void
   appendToLastTurn: (text: string) => void
@@ -303,6 +307,13 @@ export const useStore = create<State>((set) => ({
   turns: [],
   activeTool: null,
   error: null,
+  errorKind: 'fault',
+  modelDown: null,
+  voiceHealth: 'ok',
+  link: 'ok',
+  linkNote: null,
+  projectGoing: null,
+  micElsewhere: false,
   connected: [],
   voice: '',
   gestures: false,
@@ -313,6 +324,7 @@ export const useStore = create<State>((set) => ({
   expandedBlade: null,
   bootNote: '',
   bootSteps: initialBootSteps(),
+  bootAct: 'splash',
   ui: defaultUi(),
 
   setVoice: (voice) => set({ voice }),
@@ -322,6 +334,7 @@ export const useStore = create<State>((set) => ({
   setBootStep: (id, state, note) =>
     set((s) => ({ bootSteps: { ...s.bootSteps, [id]: { state, note } } })),
   resetBootSteps: () => set({ bootSteps: initialBootSteps() }),
+  setBootAct: (bootAct) => set({ bootAct }),
   // Three is as many as fits around the reactor without crowding it. Sticky
   // panels are exempt from the cull — the tool description promises they stay
   // until replaced, and a plain slice(-3) silently evicted them the moment a
@@ -380,7 +393,13 @@ export const useStore = create<State>((set) => ({
   setLevel: (level) => set({ level }),
   setCaption: (caption) => set({ caption }),
   setActiveTool: (activeTool) => set({ activeTool }),
-  setError: (error) => set({ error }),
+  setError: (error, kind = 'fault') => set({ error, errorKind: kind }),
+  setModelDown: (modelDown) => set({ modelDown }),
+  setVoiceHealth: (voiceHealth) => set({ voiceHealth }),
+  setLink: (link) => set({ link }),
+  setLinkNote: (linkNote) => set({ linkNote }),
+  setProjectGoing: (projectGoing) => set({ projectGoing }),
+  setMicElsewhere: (micElsewhere) => set({ micElsewhere }),
   setConnected: (connected) => set({ connected }),
   pushTurn: (turn) => set((s) => ({ turns: [...s.turns.slice(-40), turn] })),
   appendToLastTurn: (text) =>
