@@ -64,44 +64,87 @@ const THOUSAND = /^тысяч[аи]?$/
 
 /** A text as figures and words: «пятьдесят два ₽/км» and «52 рубля за километр» come out the same. */
 export function factTokens(text) {
-  const key = questionKey(
-    String(text ?? '')
-      .replace(/(\d)[\s\u00a0](?=\d{3}(?!\d))/g, '$1')
-      .replace(/₽|(?<![\p{L}])р\.(?![\p{L}])|(?<![\p{L}])руб\.?(?![\p{L}])/giu, ' рублей ')
-      .replace(/\/\s*км(?![\p{L}])/giu, ' за километр ')
-      .replace(/(?<![\p{L}])км(?![\p{L}])/giu, ' километр '),
-  )
+  // Keep list separators so adjacent spoken prices do not become one number.
+  const chunks = String(text ?? '')
+    .replace(/(\d)[\s\u00a0](?=\d{3}(?!\d))/g, '$1')
+    .replace(/₽|(?<![\p{L}])р\.(?![\p{L}])|(?<![\p{L}])руб\.?(?![\p{L}])/giu, ' рублей ')
+    .replace(/\/\s*км(?![\p{L}])/giu, ' за километр ')
+    .replace(/(?<![\p{L}])км(?![\p{L}])/giu, ' километр ')
+    .split(/[,;:.!?/]+/u)
   const numbers = []
   const words = []
+  const stream = []
   let total = null
   let part = 0
+  const number = (n) => {
+    numbers.push(n)
+    stream.push({ n })
+  }
   const end = () => {
-    if (total !== null) numbers.push(total + part)
+    if (total !== null) number(total + part)
     total = null
     part = 0
   }
-  for (const w of key.split(' ').filter(Boolean)) {
-    if (w in UNITS) {
-      total ??= 0
-      part += UNITS[w]
-    } else if (THOUSAND.test(w) && total !== null) {
-      total += (part || 1) * 1000
-      part = 0
-    } else if (/^\d+$/.test(w)) {
-      end()
-      numbers.push(Number(w))
-    } else {
-      end()
-      words.push(w)
+  for (const chunk of chunks) {
+    for (const w of questionKey(chunk).split(' ').filter(Boolean)) {
+      if (w in UNITS) {
+        total ??= 0
+        part += UNITS[w]
+      } else if (THOUSAND.test(w) && total !== null) {
+        total += (part || 1) * 1000
+        part = 0
+      } else if (/^\d+$/.test(w)) {
+        end()
+        number(Number(w))
+      } else {
+        end()
+        words.push(w)
+        stream.push({ w })
+      }
     }
+    end()
   }
-  end()
-  return { numbers, words }
+  return { numbers, words, stream }
 }
 
 // The words of a fact as they count: not the little ones, except «не», which turns a fact into its opposite.
 const WEIGHTY = (w) => w.length >= 3 || w === 'не' || w === 'ни'
-const said = (w, heard) => heard.some((h) => h === w || (w.length >= 5 && h.slice(0, 4) === w.slice(0, 4)))
+const saidAt = (w, heard) => heard.findIndex((h) => h === w || (w.length >= 5 && h.slice(0, 4) === w.slice(0, 4)))
+const said = (w, heard) => saidAt(w, heard) !== -1
+const contextWord = (w) => WEIGHTY(w) && !/^(?:рубл|километр|тариф|цен|порядк|класс)/u.test(w)
+
+function figureContextMatches(context, heardContext) {
+  if (!context.length) return true
+  const positions = context.map((w) => saidAt(w, heardContext)).filter((position) => position !== -1)
+  return positions.length * 2 > context.length &&
+    positions.every((position, i) => i === 0 || position > positions[i - 1])
+}
+
+/** Match each figure with the words leading up to it, starting just after the previous match. */
+function figuresMatch(fact, heard) {
+  let at = 0
+  let context = []
+  for (const token of fact) {
+    if (token.w !== undefined) {
+      if (contextWord(token.w)) context.push(token.w)
+      continue
+    }
+    const heardContext = []
+    let matched = false
+    while (at < heard.length) {
+      const next = heard[at++]
+      if (next.w !== undefined) {
+        if (contextWord(next.w)) heardContext.push(next.w)
+      } else if (next.n === token.n && figureContextMatches(context, heardContext)) {
+        matched = true
+        break
+      }
+    }
+    if (!matched) return false
+    context = []
+  }
+  return true
+}
 
 /**
  * Has the user heard this fact? Every figure, each as many times, in digits or in words; every word of its subject;
@@ -111,12 +154,8 @@ export function readBack(content, answer, subject = '') {
   const fact = factTokens(content)
   const heard = factTokens(answer)
   if (!fact.numbers.length && !fact.words.length) return false
-  const figures = [...heard.numbers]
-  for (const n of fact.numbers) {
-    const at = figures.indexOf(n)
-    if (at < 0) return false
-    figures.splice(at, 1)
-  }
+  if (fact.numbers.length && heard.numbers.some((n) => !fact.numbers.includes(n))) return false
+  if (!figuresMatch(fact.stream, heard.stream)) return false
   // The subject as the fact itself names it: «Грузия» must be heard, a label like «Тарифы» that the fact never says need not.
   if (!factTokens(subject).words.filter((w) => WEIGHTY(w) && said(w, fact.words)).every((w) => said(w, heard.words))) return false
   const words = fact.words.filter(WEIGHTY)

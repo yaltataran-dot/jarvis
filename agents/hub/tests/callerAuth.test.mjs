@@ -51,6 +51,19 @@ test('with the secret the bridge is served; the page (ui) keeps its own, lesser 
   assert.equal(half.body.reason, 'changed')
 })
 
+test('bridge code requests require direct authenticated access and JARVIS scope', async () => {
+  const bridge = { 'x-jarvis-client': 'bridge', 'x-jarvis-hub-token': token }
+  const body = { type: 'code', scope: 'jarvis', task: 'Проверь проект JARVIS.' }
+  for (const headers of [
+    { 'x-jarvis-client': 'bridge' }, { 'x-jarvis-client': 'ui' },
+    { ...bridge, 'x-forwarded-for': '127.0.0.1' }, { ...bridge, origin: 'https://jarvis.example.invalid' },
+    { ...bridge, 'x-forwarded-for': '' }, { ...bridge, origin: '' },
+  ]) {
+    assert.equal((await call('POST', '/api/jobs', headers, body)).status, 403)
+  }
+  assert.equal((await call('POST', '/api/jobs', bridge, { ...body, scope: 'other' })).status, 400)
+})
+
 // Owner TZ 07.12.2026, §7: a listed or signed-in helper is not «available»; the verdict says what is proven.
 test('every helper carries a verdict from facts (no job ever run → not «responding»)', async () => {
   const r = await call('GET', '/api/agents', { 'x-jarvis-client': 'ui' })

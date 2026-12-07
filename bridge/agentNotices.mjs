@@ -69,6 +69,13 @@ export function noticeText(j) {
     if (j.status === 'cancelled') return 'Исследование отменено.'
     return 'Исследование завершилось с ошибкой. Подробности доступны в хабе.'
   }
+  if (j.type === 'code') {
+    const who = AGENT_NAMES[j.doneBy] ?? AGENT_NAMES[j.agent] ?? AGENT_NAMES.codex
+    if (j.status === 'done') return `${who} завершил проверку. ${clip(j.answer, 600) || 'Отчёт доступен в хабе.'}`
+    if (j.status === 'cancelled') return `Проверка ${who} отменена.`
+    const reason = clip(j.note, 200) || clip(j.error, 200) || clip(j.items?.find((i) => i.error)?.error, 200)
+    return `Проверка ${who} не выполнена${reason ? `: ${reason}` : '.'}`
+  }
   if (j.type === 'text') return textNotice(j)
   const who = AGENT_NAMES[j.agent] ?? j.agent ?? 'Агент'
   const items = Array.isArray(j.items) ? j.items : []
@@ -165,7 +172,12 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
       for (const j of r.body.jobs) {
         if (!/^j-\d{8}-[0-9a-f]{6}$/.test(j.id)) continue
         const id = j.id + (j.confirmation ? `-a${j.confirmation.code}` : j.workflowWait ? `-w${j.workflowStep}` : '')
-        next.set(id, noticeText(j))
+        let noticeJob = j
+        if (j.type === 'code' && j.status === 'done' && typeof j.answer !== 'string' && !pending.has(id) && !toTell.has(id)) {
+          const full = await hub.call('GET', `/api/jobs/${j.id}`)
+          if (full.ok && full.body) noticeJob = { ...j, ...full.body }
+        }
+        next.set(id, pending.has(id) && j.type === 'code' ? pending.get(id) : noticeText(noticeJob))
         if (onFinished && j.status === 'done' && j.type === 'text' && j.memoryRefs?.length && !finishedSeen.has(j.id)) {
           finishedSeen.add(j.id)
           // The list may not carry the answer: read the job once, whole.

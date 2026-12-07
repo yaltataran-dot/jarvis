@@ -30,6 +30,7 @@ import { createDot } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
 import { DEFAULT_COPY, bannerPrompt, checkCopy, copyWords, guardCaption, guardTheme, imagePrompt, parseCopy } from './images.mjs'
 import { holdOver, limitHold } from './agents/limits.mjs'
+import { buildReviewInbox, REVIEW_ROOT, ReviewSnapshotError, validateBridgeCodeBody } from './jarvisReview.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DATA = resolve(process.env.HUB_DATA || './data/hub')
@@ -696,6 +697,9 @@ function codeJobFor(a) {
 }
 
 function codePrompt(job, files, agent) {
+  const review = job.by === 'jarvis'
+    ? 'Проведи только аудит проекта JARVIS по предоставленному снимку. Не меняй файлы и не запускай команды проекта. Кратко ответь по-русски, указав выводы, файлы и открытые вопросы.'
+    : ''
   const before = job.tried.slice(0, -1)
   const handover = before.length
     ? `\nANOTHER HELPER STARTED THIS TASK AND STOPPED (${before.map((t) => `${t.agent}: ${t.result ?? 'stopped'}`).join('; ')}).\n` +
@@ -706,20 +710,23 @@ function codePrompt(job, files, agent) {
   if (agent?.local) {
     const ru = /[а-яё]/i.test(job.task)
     return [
+      review,
       job.task,
       handover,
       job.outFile ? (ru ? `Весь ответ будет сохранён как файл ${job.outFile}: пиши только его содержимое.` : `Your whole answer will be saved as the file ${job.outFile}: write only its content.`) : '',
     ].filter(Boolean).join('\n\n')
   }
   return [
-    'You are a helper engineer on a team led by Claude, the lead developer. Claude gave you one task and only the files it needs.',
+    review || 'You are a helper engineer on a team led by Claude, the lead developer. Claude gave you one task and only the files it needs.',
     'Rules:',
     '- Work only inside the current directory (a copy of the files). Do not look for or change anything outside it.',
     '- Keep changes minimal and in the existing style. Do not reformat, rename or restructure what the task does not need.',
     '- No package installs, no network downloads, no git commits.',
     job.readOnly ? '- READ-ONLY task: change no files.' : '- Edit the files in place; create new files only if the task needs them.',
-    job.verify ? `- Verify with: ${job.verify}` : '- If a test or check can be run here, run it.',
-    '- Finish with a short report in English, at most 20 lines: what you changed (file names), how you verified it and the result, what is left open or uncertain. Do not paste whole files.',
+    ...(review ? [] : [
+      job.verify ? `- Verify with: ${job.verify}` : '- If a test or check can be run here, run it.',
+      '- Finish with a short report in English, at most 20 lines: what you changed (file names), how you verified it and the result, what is left open or uncertain. Do not paste whole files.',
+    ]),
     handover,
     `Kind of task: ${job.kind}`,
     `Files given (${files.length}): ${files.slice(0, 200).join(', ')}${files.length > 200 ? ', …' : ''}`,
@@ -780,8 +787,8 @@ async function runCode(job) {
   job.note = `${res.error} Других доступных помощников нет: задачу выполняет Claude.`
 }
 
-/** Claude's task, its files already put by Claude in team-in/<inbox>/ (work/, manifest.json, task.md). */
-function createCodeJob(body) {
+/** A code task with its files staged in team-in/<inbox>/ (work/, manifest.json, task.md). */
+function createCodeJob(body, by = 'claude') {
   const kind = typeof body.kind === 'string' ? body.kind : 'code'
   if (!kindOrder(kind)) return { error: `Вид задачи: ${Object.keys(CODE_KINDS).join(', ')}.`, code: 400 }
   if (typeof body.inbox !== 'string' || !/^[0-9a-f]{24}$/.test(body.inbox)) return { error: 'Нужна папка задачи (inbox).', code: 400 }
@@ -836,7 +843,8 @@ function createCodeJob(body) {
     tried: [],
     count: 1,
     status: 'queued',
-    by: 'claude',
+    by,
+    ...(by === 'jarvis' ? { notify: true } : {}),
     createdAt: now(),
     items: [{ n: 1, status: 'queued' }],
   }
@@ -1136,10 +1144,30 @@ const server = createServer(async (req, res) => {
       } catch {
         return send(res, 400, { error: 'Нужен JSON.' })
       }
-      // a development task: only Claude on this machine (as root, straight to the socket — never through the site's proxy)
+      // Code tasks come straight to the socket from Claude or the authenticated bridge.
       if (body?.type === 'code') {
-        if (client !== 'claude' || req.headers['x-forwarded-for'] || req.headers.origin) return send(res, 403, { error: 'Нет доступа.' })
-        const r = createCodeJob(body)
+        if ((client !== 'claude' && client !== 'bridge') || req.headers['x-forwarded-for'] || req.headers.origin) return send(res, 403, { error: 'Нет доступа.' })
+        let r
+        if (client === 'bridge') {
+          if ('x-forwarded-for' in req.headers || 'origin' in req.headers) return send(res, 403, { error: 'Нет доступа.' })
+          const review = validateBridgeCodeBody(body)
+          if (!review.ok) return send(res, review.code, { error: review.error })
+          let inbox
+          try {
+            inbox = buildReviewInbox({ root: REVIEW_ROOT, teamIn: TEAM_IN, task: review.task })
+          } catch (error) {
+            if (error instanceof ReviewSnapshotError) return send(res, 422, { error: error.message })
+            console.error('[hub] review snapshot failed:', error.message)
+            return send(res, 500, { error: 'Не удалось подготовить снимок проекта JARVIS.' })
+          }
+          try {
+            r = createCodeJob({ type: 'code', kind: review.kind, readOnly: true, inbox }, 'jarvis')
+          } finally {
+            rmSync(join(TEAM_IN, inbox), { recursive: true, force: true })
+          }
+        } else {
+          r = createCodeJob(body)
+        }
         return r.error ? send(res, r.code, { error: r.error, ...(r.helpers ? { helpers: r.helpers } : {}) }) : send(res, 201, { ...publicJob(r.job), helpers: r.helpers })
       }
       const fromJarvis = client === 'bridge'

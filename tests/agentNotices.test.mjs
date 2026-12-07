@@ -122,3 +122,30 @@ test('the hub away when a page said it: asked again on the next look, the page i
   assert.equal(hub.jobs[0].announcedAt, 'now')
   assert.ok(a.got.some((f) => f.type === 'notice_done'))
 })
+
+test('code review notices name Codex and report the result or reason', () => {
+  const code = { type: 'code', by: 'jarvis' }
+  assert.equal(noticeText({ ...code, doneBy: 'codex', status: 'done', answer: 'Найдена одна ошибка.\nПодробности в отчёте.' }), 'Codex завершил проверку. Найдена одна ошибка. Подробности в отчёте.')
+  assert.equal(noticeText({ ...code, agent: 'codex', status: 'done', answer: 'а'.repeat(650) }), 'Codex завершил проверку. ' + 'а'.repeat(600))
+  assert.equal(noticeText({ ...code, agent: 'codex', status: 'failed', note: 'Помощник недоступен.' }), 'Проверка Codex не выполнена: Помощник недоступен.')
+  assert.equal(noticeText({ ...code, status: 'failed', error: 'Ошибка хаба.' }), 'Проверка Codex не выполнена: Ошибка хаба.')
+  assert.equal(noticeText({ ...code, status: 'cancelled' }), 'Проверка Codex отменена.')
+})
+
+test('the pending list can omit the code report and the bridge reads it by job id', async () => {
+  const id = 'j-20261207-abcdef'
+  const code = { id, type: 'code', by: 'jarvis', status: 'done' }
+  const hub = {
+    call: async (method, path) => {
+      assert.equal(method, 'GET')
+      if (path === '/api/jobs?pending=announce&limit=50') return { ok: true, body: { jobs: [code] } }
+      assert.equal(path, `/api/jobs/${id}`)
+      return { ok: true, body: { ...code, doneBy: 'codex', answer: 'Проверка прошла успешно.' } }
+    },
+  }
+  const notices = createAgentNotices({ hub })
+  const socket = sock()
+  notices.attach(socket)
+  await notices.look()
+  assert.deepEqual(socket.got, [{ type: 'notice', id, text: 'Codex завершил проверку. Проверка прошла успешно.' }])
+})
