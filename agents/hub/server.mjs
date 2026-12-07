@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url'
 import { AGENTS, LOCAL_MODELS, byId, registerAgent } from './agents/index.mjs'
 import { statusOf } from './agentState.mjs'
 import { memoryPackOf, memoryRefsOf } from './jobMemory.mjs'
+import { createMailFiles } from './mailFiles.mjs'
 import { composeTool, createWorkflows, selectTool } from './workflows.mjs'
 import { createDot } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
@@ -476,6 +477,8 @@ async function workflowInventory(wanted) {
 
 const workflows = createWorkflows({
   state, save, inventory: workflowInventory,
+  // the letters' files, kept by their SHA-256 apart from the job state (owner TZ 07.12.2026, item 4)
+  files: createMailFiles(join(DATA, 'mail-files')),
   spawnResearch(agentId, task, parent) {
     const agent = byId(agentId)
     return createTextJob(agent, { task, by: 'jarvis', notify: false, research: agent.callbackJobs === true, parent }).job
@@ -941,7 +944,8 @@ const server = createServer(async (req, res) => {
       let size = 0
       for await (const chunk of req) {
         size += chunk.length
-        if (size > 65536) return send(res, 413, { error: 'Слишком длинный запрос.' })
+        // a new letter may carry its files (base64, at most 10 MB of files); every other workflow request stays small
+        if (size > (path === '/api/workflows' ? 15 * 1024 * 1024 : 65536)) return send(res, 413, { error: 'Слишком длинный запрос.' })
         parts.push(chunk)
       }
       try {

@@ -58,6 +58,8 @@ for (const [what, change] of [
   ['subject', (a) => { a.subject = 'Другая тема' }],
   ['text', (a) => { a.payload.body.content = 'Подменённый текст' }],
   ['attachments', (a) => { a.attachments = [{ name: 'x.pdf' }] }],
+  ['a copy added', (a) => { a.cc = 'other@example.invalid' }],
+  ['a hidden copy added', (a) => { a.bcc = 'other@example.invalid' }],
 ]) {
   test(`a letter changed after the approval (${what}) is not sent; the approval is void`, async () => {
     const s = stand()
@@ -122,20 +124,21 @@ test('an approval without a fingerprint (legacy) is not trusted; a voided approv
   assert.equal(s.wf.sendPending(undefined, { id: offer.id, token: offer.token }).reason, 'changed')
 })
 
-// Owner TZ 07.12.2026 §4: a file or a copy the connector path cannot carry is never dropped silently.
+// Owner TZ 07.12.2026: a file given in any other form than the hub's own references is refused, never dropped silently;
+// without a file store (this stand) any attachment is refused too. The real files are tested in mailAttachments.test.mjs.
 for (const [what, extra, said] of [
-  ['an attachment', { attachments: [{ name: 'tz.md', content: 'x' }] }, /Вложения .* не поддерживаются: письмо не отправлено/],
-  ['a file', { file: '/tmp/x.pdf' }, /Вложения/],
-  ['a copy', { cc: 'boss@example.invalid' }, /Копии .* не поддерживаются/],
+  ['an attachment while files are unavailable', { attachments: [{ name: 'tz.md', content: 'x' }] }, /Вложения сейчас недоступны: письмо не отправлено/],
+  ['a file under another key', { file: '/tmp/x.pdf' }, /Вложение передано в неверном виде: письмо не отправлено/],
+  ['files under another key', { files: ['x.pdf'] }, /Вложение передано в неверном виде/],
+  ['a copy with a bad address', { cc: 'boss@' }, /некорректный адрес: письмо не отправлено/],
 ]) {
-  test(`a letter with ${what} is not sent without it, and the owner is told why`, async () => {
+  test(`a letter with ${what} is refused at once, and the owner is told why`, async () => {
     const s = stand()
-    const job = s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
-      args: { to: 'test@example.invalid', subject: 'С файлом', body: 'Текст', ...extra } }], { sendNow: true })
+    assert.throws(() => s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
+      args: { to: 'test@example.invalid', subject: 'С файлом', body: 'Текст', ...extra } }], { sendNow: true }), said)
     await s.settle()
     assert.equal(s.calls.length, 0, 'nothing reached Gmail')
-    assert.notEqual(job.status, 'done')
-    assert.match(JSON.stringify(job), said)
+    assert.equal(s.state.jobs.length, 0)
   })
 }
 test('an empty attachments list is not a file: the letter goes as before', async () => {

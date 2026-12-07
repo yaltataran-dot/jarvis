@@ -2723,7 +2723,7 @@ wss.on('connection', (socket, req) => {
             // Instagram of «Юг-Трансфер», read only (queue, history, statistics), through the orchestrator's socket; built only when it is given.
             ...(IG_ORCH ? { jarvis_instagram: instagramServer(IG_ORCH) } : {}),
             // Helper agents (Codex pictures): through the agents hub's socket; built only when it is given.
-            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY }) } : {}),
+            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY, docsDir: join(knowledgeDir(), 'docs') }) } : {}),
             // Vse-Zakazy statistics: the ten approved aggregates; built only when its socket is given.
             ...(VZ_ORCH ? { jarvis_vse_zakazy: vseZakazyServer(VZ_ORCH) } : {}),
             // The dispatcher's permanent store (cards, comments, clients, drivers); built only when its reader is given.

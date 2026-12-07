@@ -18,7 +18,7 @@ import { resolve, join } from 'node:path'
 import { acquireProfileLock } from './profileLock.mjs'
 import { profileAllows, readInstalledApps, waitForConnectorTools } from './connectorReadiness.mjs'
 import { classifyTool, readGrants, writeReceipt } from './connectorGrants.mjs'
-import { connectorReceipt, listConnectorTools, withConnectorRpc } from './connectorRpc.mjs'
+import { connectorReceipt, connectorPayload, listConnectorTools, withConnectorRpc } from './connectorRpc.mjs'
 
 const HOME = resolve(process.env.CODEX_AGENT_DIR || './data/codex')
 const CODEX_HOME = join(HOME, 'home')
@@ -173,7 +173,19 @@ async function invokeTool({ id, effect, policy, args, beforeCall }) {
     const result = await rpc('mcpServer/tool/call', { threadId, server: tool.server, tool: tool.name, arguments: args }, 45_000)
     if (effect !== 'read') {
       const receipt = tool.grant.mailSent ? connectorReceipt(result) : writeReceipt(result, tool.grant)
-      return receipt ? { ok: true, text: receipt } : { ok: false, error: 'Сервис не вернул подтверждение действия.' }
+      if (!receipt) return { ok: false, error: 'Сервис не вернул подтверждение действия.' }
+      if (!tool.grant.mailSent) return { ok: true, text: receipt }
+      let sentPayload = connectorPayload(result)
+      // Gmail's send answer carries no MIME structure: for a letter with files the sent message is read back (read-only
+      // tool, same session), so the report can say whether every file arrived under its name and size. Never fatal:
+      // the letter is already sent; without the structure the report says it could not be checked.
+      if (!sentPayload && args.payload?.mime_type === 'multipart/mixed') {
+        const reader = (await connectorTools(rpc, threadId)).find(t => /(?:^|[._/])read_email$/.test(t.id) && t.effect === 'read' && t.permission === 'allowed')
+        if (reader) {
+          try { sentPayload = connectorPayload(await rpc('mcpServer/tool/call', { threadId, server: reader.server, tool: reader.name, arguments: { message_id: receipt } }, 30_000)) } catch {}
+        }
+      }
+      return { ok: true, text: receipt, sentPayload }
     }
     if (result?.isError || !result) return { ok: false, error: 'Сервис отклонил запрос. Проверьте подключение и разрешения.' }
     return { ok: true, text: JSON.stringify(result.structuredContent ?? result.content).slice(0, 40_000) }

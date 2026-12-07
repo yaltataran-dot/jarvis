@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { WRITE_EFFECTS } from './agents/connectorGrants.mjs'
+import { attachmentsMatch, extrasKey, recipientsOf, sentAttachments } from './mailFiles.mjs'
 
 const ID = /^[a-z][a-z0-9_-]{0,31}$/
 const TOOL = /^[\w./-]{1,410}$/
@@ -45,24 +46,33 @@ function validate(steps) {
 }
 
 /**
- * What a JARVIS letter cannot carry yet. Without this a file or a copy asked for was dropped silently and the letter
- * went out without it, reported as sent (owner TZ 07.12.2026 §4). Now nothing is sent and the owner is told why.
+ * A JARVIS letter: one explicit recipient, optional copies (cc, bcc), a subject, plain text and optional files
+ * (owner TZ 07.12.2026, item 4). The files arrive here already as references to bytes the hub keeps (mailFiles.mjs):
+ * the approval is bound to those exact bytes. A file given any other way is refused, never dropped silently.
  */
-const MAIL_UNSUPPORTED = [
-  [['attachments', 'attachment', 'files', 'file'], 'Вложения в письмах JARVIS пока не поддерживаются: письмо не отправлено. Можно отправить текст со ссылкой на файл.'],
-  [['cc', 'bcc'], 'Копии письма (cc, bcc) пока не поддерживаются: письмо не отправлено. Можно отправить отдельное письмо каждому адресату.'],
-]
+const MAIL_MISPLACED = ['attachment', 'files', 'file']
 const present = (v) => v != null && v !== '' && !(Array.isArray(v) && !v.length) && !(typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)
+const FILE_REF = (f) => f && typeof f === 'object' && /^[a-f0-9]{64}$/.test(f.sha256 ?? '') && typeof f.filename === 'string'
+  && typeof f.mime_type === 'string' && Number.isInteger(f.size) && f.size > 0 && f.base64 === undefined
 
 function gmailArgs(args) {
-  for (const [keys, why] of MAIL_UNSUPPORTED) if (keys.some((k) => present(args?.[k]))) throw new Error(why)
+  if (MAIL_MISPLACED.some((k) => present(args?.[k]))) throw new Error('Вложение передано в неверном виде: письмо не отправлено.')
   const { to, subject, body } = args
   if (typeof to !== 'string' || to.length > 254 || !EMAIL.test(to)
       || typeof subject !== 'string' || !subject.trim() || subject.length > 200 || /[\r\n\x00-\x1f]/.test(subject)
       || typeof body !== 'string' || !body.trim() || body.length > 40_000)
     throw new Error('Для письма нужны один адрес, тема и текст в допустимом формате.')
-  return { to, subject, payload: { mime_type: 'text/plain', body: { content: body } },
-    response_fields: ['id', 'label_ids'] }
+  const cc = recipientsOf(args.cc)
+  const bcc = recipientsOf(args.bcc)
+  if (cc.length + bcc.length > 20) throw new Error('В копии письма больше 20 адресов: письмо не отправлено.')
+  const attachments = present(args.attachments) ? args.attachments : []
+  if (!Array.isArray(attachments) || attachments.length > 5 || !attachments.every(FILE_REF))
+    throw new Error('Вложение передано в неверном виде: письмо не отправлено.')
+  return { to, ...(cc.length ? { cc: cc.join(', ') } : {}), ...(bcc.length ? { bcc: bcc.join(', ') } : {}), subject,
+    payload: { mime_type: 'text/plain', body: { content: body } },
+    ...(attachments.length ? { attachments: attachments.map(({ filename, mime_type, sha256, size }) => ({ filename, mime_type, sha256, size })) } : {}),
+    // with files Gmail is asked for the sent structure too: the report says whether every file arrived (integrity)
+    response_fields: attachments.length ? ['id', 'label_ids', 'payload'] : ['id', 'label_ids'] }
 }
 
 function matchesTool(tool, step) {
@@ -84,7 +94,8 @@ function mailDraft(job) {
   const frozen = plan.confirmation?.mail ? plan.confirmation.args : null
   return { to: frozen?.to ?? plan.completedMail?.to ?? step.args.to,
     subject: frozen?.subject ?? plan.completedMail?.subject ?? step.args.subject,
-    body: frozen?.payload?.body?.content ?? step.args.body, bodyFingerprint: plan.completedMail?.bodyFingerprint }
+    body: frozen?.payload?.body?.content ?? step.args.body, bodyFingerprint: plan.completedMail?.bodyFingerprint,
+    extras: frozen ? extrasKey(frozen) : plan.completedMail?.extras ?? extrasKey(step.args) }
 }
 
 function stableJson(value) {
@@ -102,7 +113,7 @@ function writeKey(action) {
 
 function sameMail(draft, args) {
   return draft && typeof args.subject === 'string' && typeof args.body === 'string'
-    && draft.subject === args.subject
+    && draft.subject === args.subject && draft.extras === extrasKey(args)
     && (draft.body === args.body || draft.bodyFingerprint === createHash('sha256').update(args.body).digest('hex'))
 }
 
@@ -116,7 +127,9 @@ export function selectTool(agents, step) {
     || (a.tool.priority ?? 0) - (b.tool.priority ?? 0) || a.agent.queued - b.agent.queued)
 }
 
-export function createWorkflows({ state, save, inventory, spawnResearch, invoke, cancelChild = () => {} }) {
+const NO_FILES = { store(list) { if (present(list)) throw new Error('Вложения сейчас недоступны: письмо не отправлено.'); return [] }, wire: (args) => args }
+
+export function createWorkflows({ state, save, inventory, spawnResearch, invoke, cancelChild = () => {}, files = NO_FILES }) {
   const active = new Set()
   const writes = state.workflowWrites ??= {}
   const now = () => new Date().toISOString()
@@ -151,6 +164,15 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (typeof task !== 'string' || !task.trim() || task.length > 2000) throw new Error('Нужен текст поручения.')
     const plan = validate(steps)
     const mail = plan.find(mailStep)
+    if (mail) {
+      // checked before anything is kept: a bad copy address or file refuses the letter at once, with the reason
+      recipientsOf(mail.args.cc)
+      recipientsOf(mail.args.bcc)
+      if (MAIL_MISPLACED.some((k) => present(mail.args[k]))) throw new Error('Вложение передано в неверном виде: письмо не отправлено.')
+      const refs = files.store(mail.args.attachments)
+      if (refs.length) mail.args = { ...mail.args, attachments: refs }
+      else delete mail.args.attachments
+    }
     const immediate = sendNowEligible(plan, sendNow)
     if (mail && typeof mail.args.to === 'string') {
       const recipient = mail.args.to.trim().toLowerCase()
@@ -206,6 +228,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     return createHash('sha256').update(JSON.stringify([
       job.id, action.revision ?? 0, a.to ?? null, a.subject ?? null, a.payload?.body?.content ?? a.body ?? null,
       a.attachments ?? a.payload?.attachments ?? null, action.tool, action.agent,
+      // the copies too: an address added to cc or bcc after the approval is another letter (owner TZ 07.12.2026)
+      ...(a.cc || a.bcc ? [a.cc ?? null, a.bcc ?? null] : []),
     ])).digest('hex')
   }
 
@@ -241,7 +265,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
 
   function completedMailMatch(action) {
     if (!action.mail) return false
-    const args = { subject: action.args.subject, body: action.args.payload?.body?.content }
+    const args = { ...action.args, body: action.args.payload?.body?.content }
     return state.jobs.some(other => other.workflow?.completedMail
       && String(other.workflow.completedMail.to).toLowerCase() === String(action.args.to).toLowerCase()
       && sameMail(mailDraft(other), args))
@@ -324,7 +348,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     return job.id
   }
 
-  function advance(job, step, result) {
+  function advance(job, step, result, reply = {}) {
     const plan = job.workflow
     plan.outputs[step.id] = result
     plan.next++
@@ -338,10 +362,20 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     }
     delete plan.dispatched
     let sentTo = null
+    let filesNote = ''
     if (plan.confirmation?.mail) {
-      const { to, subject, payload } = plan.confirmation.args
-      plan.completedMail = { to, subject, bodyFingerprint: createHash('sha256').update(payload.body.content).digest('hex') }
+      const { to, subject, payload, attachments, cc, bcc } = plan.confirmation.args
+      plan.completedMail = { to, subject, bodyFingerprint: createHash('sha256').update(payload.body.content).digest('hex'), extras: extrasKey(plan.confirmation.args) }
       sentTo = to
+      const copies = [cc, bcc].filter(Boolean).join(', ').split(', ').filter(Boolean).length
+      const copiesNote = copies ? ` Копии: ${copies}.` : ''
+      if (attachments?.length) {
+        // what Gmail itself reports about the sent letter: every approved file under its name and size, or say so
+        const match = attachmentsMatch(attachments, sentAttachments(reply.sentPayload))
+        filesNote = (match === true ? ` Вложения (${attachments.length}) Gmail подтвердил: имена и размеры совпадают.`
+          : match === false ? ` Внимание: Gmail сообщает другой состав вложений, чем был разрешён. Проверьте письмо в «Отправленных».`
+          : ` Вложений: ${attachments.length}; их состав Gmail не вернул, проверьте письмо в «Отправленных».`) + copiesNote
+      } else filesNote = copiesNote
     }
     delete plan.confirmation
     if (plan.next !== plan.steps.length) {
@@ -352,7 +386,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     job.items[0].text = step.effect === 'send' ? `Сервис подтвердил отправку. Идентификатор: ${result}.`
       : step.effect === 'read' ? result : `Сервис подтвердил действие. Ссылка или идентификатор: ${result}.`
     job.items[0].summary = step.effect === 'send'
-      ? (sentTo ? `Письмо для ${sentTo} отправлено. Gmail подтвердил отправку.` : 'Сервис подтвердил отправку.')
+      ? (sentTo ? `Письмо для ${sentTo} отправлено. Gmail подтвердил отправку.${filesNote}` : 'Сервис подтвердил отправку.')
       : step.effect === 'read' ? 'Поручение выполнено. Результат доступен в хабе.' : 'Сервис подтвердил изменение. Результат доступен в хабе.'
     finish(job, 'done', null)
   }
@@ -460,8 +494,10 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       finish(job, 'cancelled', 'Такое действие уже было передано сервису. Повторный вызов не выполнен.')
       return
     }
+    // the letter as Gmail gets it: the approved files read again and checked byte for byte (throws: nothing is sent)
+    const sendArgs = plan.confirmation?.mail ? files.wire(args) : args
     try {
-      const result = await invoke(route.agent.id, { id: route.tool.id, effect: step.effect, policy: plan.confirmation?.policy, args, beforeCall() {
+      const result = await invoke(route.agent.id, { id: route.tool.id, effect: step.effect, policy: plan.confirmation?.policy, args: sendArgs, beforeCall() {
         if (job.status !== 'queued' || (plan.confirmation && plan.confirmation.until <= Date.now())) return false
         if (step.effect !== 'read') {
           if (plan.dispatched || !plan.confirmation?.approved) return false
@@ -479,7 +515,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
         return true
       } })
       if (job.status !== 'queued') return
-      if (result?.ok && typeof result.text === 'string') return advance(job, step, result.text)
+      if (result?.ok && typeof result.text === 'string') return advance(job, step, result.text, result)
       if (result?.unavailable && !plan.dispatched) return
       if (step.effect === 'read') {
         plan.excluded = [...new Set([...(plan.excluded ?? []), route.agent.id])]
@@ -522,7 +558,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (job?.status !== 'waiting-confirmation' || job.workflow.confirmation.until <= Date.now()) return null
     const { args, until, mail, app, tool, effect } = job.workflow.confirmation
     const expiresAt = new Date(until).toISOString()
-    return mail ? { to: args.to, subject: args.subject, body: args.payload.body.content, expiresAt }
+    return mail ? { to: args.to, ...(args.cc ? { cc: args.cc } : {}), ...(args.bcc ? { bcc: args.bcc } : {}), subject: args.subject, body: args.payload.body.content,
+      ...(args.attachments ? { attachments: args.attachments.map(({ filename, size }) => ({ filename, size })) } : {}), expiresAt }
       : { app, tool, effect, args, expiresAt }
   }
 
