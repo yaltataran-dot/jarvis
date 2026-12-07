@@ -14,12 +14,12 @@ import { attachmentsMatch, createMailFiles, recipientsOf, sentAttachments } from
 const tool = { id: 'gmail.send_email', aliases: ['gmail.send_email'], effect: 'send', permission: 'confirmation-required',
   grant: { mailSent: true }, policy: 'p1', app: 'gmail' }
 const b64 = (t) => Buffer.from(t).toString('base64')
-function stand({ reply } = {}) {
+function stand({ reply, save = () => {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mailfiles-'))
   const state = { jobs: [] }
   const calls = []
   const wf = createWorkflows({
-    state, save() {}, spawnResearch() {}, files: createMailFiles(dir),
+    state, save, spawnResearch() {}, files: createMailFiles(dir),
     inventory: async () => [{ id: 'codex', status: 'ready', underCap: true, queued: 0, tools: [tool] }],
     invoke: async (_agent, call) => {
       if (!call.beforeCall()) return { unavailable: true }
@@ -168,17 +168,36 @@ test('Gmail receives only approved fields and rebuilt MIME parts', () => {
       content_disposition: 'attachment', body: { base64_url_content: Buffer.from(report.base64, 'base64').toString('base64url') } }] } })
 })
 
-test('all mail steps store only attachment references in workflow state', () => {
-  const s = stand()
+test('a workflow with two mail steps is refused before saving jobs or files', () => {
+  const s = stand({ save() { assert.fail('a rejected workflow must not be saved') } })
   const second = { ...report, filename: 'second.md', base64: b64('second attachment') }
-  const job = s.wf.create('два письма', [report, second].map((file, i) => ({
+  const steps = [report, second].map((file, i) => ({
     id: `m${i}`, tool: 'gmail.send', effect: 'send',
     args: { to: 'owner@example.invalid', subject: `Письмо ${i}`, body: 'Текст', attachments: [file] },
-  })))
-  assert.deepEqual(job.workflow.steps.map(({ args }) => args.attachments[0].filename), [report.filename, second.filename])
-  assert.ok(job.workflow.steps.every(({ args }) => /^[a-f0-9]{64}$/.test(args.attachments[0].sha256)))
+  }))
+  assert.throws(() => s.wf.create('два письма', steps),
+    { message: 'В одном поручении можно отправить только одно письмо: письмо не отправлено.' })
+  assert.deepEqual(s.state.jobs, [])
+  assert.deepEqual(readdirSync(s.dir), [])
+})
+
+test('a mail step saves only approved fields and attachment references', () => {
+  const s = stand()
+  const hidden = b64('unexpected payload bytes')
+  const copies = { cc: 'a@example.invalid', bcc: 'b@example.invalid' }
+  const job = s.send({ ...copies, attachments: [report], from: 'other@example.invalid', thread_id: 'other',
+    response_fields: ['payload'], payload: { parts: [{ body: { base64_url_content: hidden } }] } })
+  const { attachments } = job.workflow.steps[0].args
+  assert.equal(attachments.length, 1)
+  assert.match(attachments[0].sha256, /^[a-f0-9]{64}$/)
+  assert.deepEqual(job.workflow.steps[0].args, {
+    to: 'owner@example.invalid', subject: 'С вложением', body: 'Текст письма', ...copies,
+    attachments: [{ filename: report.filename, mime_type: report.mime_type, sha256: attachments[0].sha256,
+      size: Buffer.from(report.base64, 'base64').length }],
+  })
+  assert.ok(!JSON.stringify(s.state).includes(hidden))
   assert.ok(!JSON.stringify(s.state).includes('base64'))
-  assert.equal(readdirSync(s.dir).length, 2)
+  assert.equal(readdirSync(s.dir).length, 1)
 })
 
 test('a rejected attachment list leaves no new files on disk', () => {

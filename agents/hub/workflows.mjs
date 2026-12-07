@@ -164,16 +164,17 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (typeof task !== 'string' || !task.trim() || task.length > 2000) throw new Error('Нужен текст поручения.')
     const plan = validate(steps)
     const mails = plan.filter(mailStep)
-    for (const mail of mails) {
+    if (mails.length > 1) throw new Error('В одном поручении можно отправить только одно письмо: письмо не отправлено.')
+    const [mail] = mails
+    if (mail) {
       // checked before anything is kept: a bad copy address or file refuses the letter at once, with the reason
       recipientsOf(mail.args.cc)
       recipientsOf(mail.args.bcc)
       if (MAIL_MISPLACED.some((k) => present(mail.args[k]))) throw new Error('Вложение передано в неверном виде: письмо не отправлено.')
       const refs = files.store(mail.args.attachments)
-      if (refs.length) mail.args = { ...mail.args, attachments: refs }
-      else delete mail.args.attachments
+      mail.args = Object.fromEntries(Object.entries(mail.args).filter(([key]) => ['to', 'subject', 'body', 'cc', 'bcc'].includes(key)))
+      if (refs.length) mail.args.attachments = refs
     }
-    const [mail] = mails
     const immediate = sendNowEligible(plan, sendNow)
     if (mail && typeof mail.args.to === 'string') {
       const recipient = mail.args.to.trim().toLowerCase()
