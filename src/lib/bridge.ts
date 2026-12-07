@@ -158,6 +158,16 @@ export function watchCapture(fn: (req: CaptureRequest) => Promise<CaptureResult>
   onCapture = fn
 }
 
+/**
+ * The model's panel tool (the bridge's controlPanel.mjs): steps for the control
+ * panel over his core, answered with what the panel actually did.
+ */
+export type PanelControlRequest = { steps: Array<{ action: string; section?: string; tab?: string }> }
+let onPanelControl: ((req: PanelControlRequest) => Promise<Record<string, unknown>>) | null = null
+export function watchPanelControl(fn: (req: PanelControlRequest) => Promise<Record<string, unknown>>) {
+  onPanelControl = fn
+}
+
 /** Blades arrive the same way panels do — pushed mid-turn, so the article is
  *  already open as he starts the sentence about it. */
 let onBlade: ((blade: Blade) => void) | null = null
@@ -325,6 +335,21 @@ function dispatch(ws: WebSocket) {
           .then(reply)
           .catch((err) => reply({ error: String(err?.message ?? err) }))
       }
+    } else if (msg.type === 'panel_control' && typeof msg.id === 'string') {
+      const id = msg.id
+      const reply = (payload: Record<string, unknown>) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'reply', id, ...payload }))
+      }
+      // Always answers, as the camera does: the bridge holds the model's tool call open for it.
+      const steps = Array.isArray(msg.steps)
+        ? (msg.steps as unknown[]).filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === 'object').map((x) => ({
+            action: String(x.action ?? ''),
+            ...(typeof x.section === 'string' ? { section: x.section.slice(0, 80) } : {}),
+            ...(typeof x.tab === 'string' ? { tab: x.tab.slice(0, 40) } : {}),
+          }))
+        : []
+      if (!onPanelControl) reply({ ok: false, error: 'На этой странице нет панели управления.' })
+      else onPanelControl({ steps }).then(reply).catch((err) => reply({ ok: false, error: String(err?.message ?? err) }))
     } else if (msg.type === 'ui' && msg.op) {
       // A `ui` frame with no args is normal — reset and clear take none — so an
       // absent args object is an empty one, not a reason to drop the command.

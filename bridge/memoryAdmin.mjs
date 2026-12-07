@@ -446,7 +446,10 @@ export async function runMemory(argv, { mem, kb = mem?.kb ?? null, io }) {
       case 'prune': {
         const days = Number(values.days) || 180
         if (!yes(await ask(`Удалить эпизоды старше ${days} дней? да/нет: `))) return io.out('Не удалено.'), 1
-        io.out(`Удалено эпизодов: ${mem.episodes.prune({ days })}`)
+        const report = mem.episodes.prune({ days })
+        io.out(`Удалено эпизодов: ${report.deleted}`)
+        io.out(`Сохранено: без анализа ${report.kept.unanalysed}, со ссылками ${report.kept.referenced}, по анализу ${report.kept.analyzer}`)
+        if (report.pending.length) io.out(`Ожидают анализа: ${report.pending.join(', ')}`)
         return 0
       }
       default:

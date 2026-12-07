@@ -469,7 +469,7 @@ const THIS_ONE = /^(?:это|этот\s+факт|эту\s+запись|это\s+
  * `last` is what the previous answer was made from (ids), for «забудь этот факт».
  * @returns {null | { action: 'forgotten' | 'ambiguous' | 'none' | 'refused', ... }}
  */
-export function forget(deps, text, { last = [], project = null } = {}) {
+export function forget(deps, text, { last = [], project = null, confirm = false } = {}) {
   const m = FORGET.exec(String(text ?? '').normalize('NFC').trim())
   if (!m) return null
   const what = tidy(m[1])
@@ -495,6 +495,9 @@ export function forget(deps, text, { last = [], project = null } = {}) {
       return { action: 'ambiguous', options: ids.slice(0, 4).map((id) => ({ id, text: tidy(kb.get(id)?.answer).slice(0, 80) })) }
     }
     const rec = kb.get(ids[0])
+    // With confirm, one clear record is only PROPOSED for the archive: the owner hears its number and text and says «да»
+    // (owner TZ 06.12.2026: no archiving by «забудь» without its own confirmation). Nothing changes here.
+    if (confirm) return { action: 'propose', id: rec.id, text: tidy(rec.answer).slice(0, 160), project: rec.project }
     kb.retire(rec.id, 'забыто по просьбе пользователя')
     const back = kb.get(rec.id)
     if (back?.status === 'active') throw new KnowledgeError('not-saved', 'the record is still active')
@@ -511,6 +514,11 @@ export function forgetNote(r, lang = 'ru') {
   switch (r.action) {
     case 'forgotten':
       return say(`Служебно. Запись убрана из памяти по просьбе пользователя: «${r.text}». Связанные записи не тронуты. Коротко подтверди.`, `System note. Record removed from use at the user's request: "${r.text}". Related records untouched. Confirm briefly.`)
+    case 'propose':
+      return r.readBack
+        ? say(`Служебно. НИЧЕГО ещё не убрано. Произнеси дословно: «${r.readBack}», затем текст записи: «${r.text}», и спроси: «Отправить в архив? Да или нет?». Запись уйдёт в архив только после его «да»; из архива её можно вернуть.`,
+          `System note. NOTHING removed yet. Say exactly: "${r.readBack}", then the record: "${r.text}", and ask yes or no. It is archived only on his yes and can be restored.`)
+        : say('Служебно. Архивировать записи голосом можно только с сайта JARVIS. Ничего не убрано. Скажи об этом коротко.', 'System note. Archiving by voice works only on the JARVIS site. Nothing removed. Say so briefly.')
     case 'ambiguous':
       return say(
         `Служебно. Под слова пользователя подходит несколько записей: ${r.options.map((o) => `«${o.text}»`).join('; ')}. НИЧЕГО не удалено. Перечисли их коротко и спроси, какую именно забыть.`,

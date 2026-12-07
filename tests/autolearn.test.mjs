@@ -62,8 +62,9 @@ test('a candidate is stored unconfirmed, with its source, and is not a fact unti
   assert.ok(rec.createdAt)
   assert.equal(kb.search('диспетчерская', { verifiedOnly: true }).length, 0, 'not a fact')
   const seen = recall(mem, 'до скольки диспетчерская принимает заказы', { project: 'yug-transfer' })
-  assert.match(formatRecall(seen), /не подтверждено/)
-  assert.match(formatRecall(seen), /с 8 до 20/)
+  // Stage 3 C keeps unconfirmed automatic learning out of the prompt.
+  assert.deepEqual(seen.knowledge, [])
+  assert.equal(formatRecall(seen), null)
   assert.equal(a.status().candidates, 1)
 })
 
@@ -114,6 +115,43 @@ test('a write that fails is retried and then kept; the history is untouched', as
   assert.ok(a.status().retries >= 1)
   assert.ok(lines.some((l) => /retry/.test(l)), 'told in the log')
   assert.equal(mem.episodes.recent({ kind: 'request' }).length, 1, 'the history stays')
+})
+
+test('a queued exchange stays in flight while waiting for a retry', async () => {
+  const x = { project: 'yug-transfer', text: 'Диспетчерская принимает заказы с 8 до 20 по Москве' }
+  mem.episodes.add({ project: x.project, kind: 'request', summary: x.text })
+  const realAdd = kb.add.bind(kb)
+  kb.add = () => { throw new Error('database is locked') }
+  let schedule
+  const scheduled = new Promise((resolve) => { schedule = resolve })
+  const a = learner({ later: schedule })
+  assert.equal(a.enqueue(x), true)
+  const retry = await scheduled
+  assert.equal(a.status().pending, 1)
+  assert.equal(a.enqueue(x), false)
+  assert.equal(a.recover(), 0)
+  kb.add = realAdd
+  retry()
+  await a.drain()
+  assert.equal(a.status().pending, 0)
+  assert.equal(a.status().done, 1)
+})
+
+test('recover reads only unmarked requests within its time window', async () => {
+  const now = Date.now()
+  let at = now - 7 * 3600_000
+  mem = createMemory(kb, { now: () => new Date(at) })
+  const project = 'yug-transfer'
+  mem.episodes.add({ project, kind: 'request', summary: 'Диспетчерская принимает заказы с 8 до 20 по Москве' })
+  at = now - 5 * 3600_000
+  mem.episodes.add({ project, kind: 'request', summary: 'Мы всегда подтверждаем поездку водителю за час до выезда' })
+
+  const a = learner()
+  assert.equal(a.recover(), 1)
+  await a.drain()
+  const records = live()
+  assert.equal(records.length, 1)
+  assert.match(records[0].answer, /подтверждаем поездку/)
 })
 
 test('a write that keeps failing is given up loudly; nothing is lost from the history, nothing is said to be saved', async () => {
@@ -180,8 +218,12 @@ test('a rule told in passing is found in a new dialog after a restart, once', ()
   `)
   assert.equal(second.n, 0, 'already marked')
   assert.equal(second.count, 1, 'one candidate')
-  assert.match(second.text, /подтверждаем поездку водителю за час/)
-  assert.match(second.text, /не подтверждено/)
+  // Stage 3 C: the candidate is not given as knowledge after a restart. The owner's own past words may still come
+  // back as history (stage 1 past-exchange recall), labelled so — never as a fact to rely on.
+  const lines = second.text.split('\n').slice(1)
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /^— Раньше спрашивал \(история\)/)
+  assert.doesNotMatch(second.text, /подтверждено пользователем|не подтверждено, может быть неверно/)
 })
 
 test('a crash before the learner ran: the next process finds the request and reads it, once', () => {

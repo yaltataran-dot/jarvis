@@ -38,7 +38,7 @@ export const OVERRIDE = new RegExp(
 const STOP_WORD =
   '(?:stop|enough|cancel|quiet|shut up|wait|hold on|never ?mind|forget it|' +
   'стоп|хватит|отмена|отмени|тихо|замолчи|молчи|достаточно|подожди|погоди|постой|забудь|неважно|не важно|отбой)'
-const STOP_FILLER = '(?:please|sir|ok|okay|пожалуйста|сэр|ну|эй|всё|все|ладно|окей)'
+const STOP_FILLER = '(?:please|sir|ok|okay|thanks|thank you|пожалуйста|спасибо|благодарю|сэр|ну|эй|всё|все|ладно|окей)'
 export const STOP_ONLY = new RegExp(
   `^(?:${STOP_FILLER}[\\s,.!?]+)*${STOP_WORD}(?:[\\s,.!?]+(?:${STOP_WORD}|${STOP_FILLER}))*[\\s,.!?]*$`,
   'iu',
@@ -55,3 +55,9 @@ export const STOP_TAIL = new RegExp(
   `${L}(${STOP_WORD}(?:[\\s,.!?]+${STOP_WORD})*)${R}(?:[\\s,.!?]+${STOP_FILLER}${R})*[\\s,.!?]*$`,
   'iu',
 )
+
+/**
+ * Of the stops, the ones that cancel the task itself, not only the voice (owner TZ 06.12.2026): «Стоп», «Замолчи»,
+ * «Хватит», «Тихо» end the speech and the work goes on; «Отмена», «Отмени», «Отбой» cancel what he is doing.
+ */
+export const CANCEL_WORD = new RegExp(`${L}(?:отмена|отмени|отменить|отбой|cancel)${R}`, 'iu')

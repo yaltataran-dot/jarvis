@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
+import { PANEL_BASE, PanelOpenButton } from './PanelOverlay'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { useStore, accentFor, type Phase, type Turn } from '../store'
 import { CoreState } from './CoreState'
@@ -439,6 +440,8 @@ export function Hud() {
       <Corner at="tr" />
       <Corner at="bl" />
       <Corner at="br" />
+      {/* The control panel, put up over the core: a small button inside the top-right corner mark. */}
+      {PANEL_BASE && <PanelOpenButton ru={ru} />}
 
       {/* Before the log, the blades and the effects, so all of them paint over
           it: it is the resting centre of the screen, never in the way. */}

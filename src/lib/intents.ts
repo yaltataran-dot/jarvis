@@ -174,3 +174,235 @@ export function parseCommand(said: string): Command | null {
   }
   return null
 }
+
+// -- the control panel ---------------------------------------------------------
+
+/**
+ * What a phrase asks of the control panel, shown over his core (PanelOverlay):
+ * open it, close it and come back to the core, say what is in it, or open one
+ * of its sections — and a tab inside one.
+ *
+ * The sections are not listed here. Their names come from the panel's own
+ * registry (panelRegistry.ts, the panel's `registry.json`): the title, the
+ * short label and the names it is also called. A section the panel adds is
+ * understood the day it is published, with no row here.
+ */
+export type PanelCommand =
+  | { kind: 'open' }
+  | { kind: 'close' }
+  | { kind: 'list' }
+  | { kind: 'section'; path: string; title: string; tab: string | null; tabTitle: string | null }
+
+/** The registry as the parser needs it: what panelRegistry.ts reads, structurally. */
+export type PanelNames = {
+  sections: ReadonlyArray<{ path: string; title: string; short: string | null; aliases: readonly string[]; tabs: ReadonlyArray<{ id: string; title: string; aliases: readonly string[] }> }>
+}
+
+const PANEL = '(?:панель управления|панель|панели управления|панели)'
+/** The verbs of «open» the panel: the open-project verbs plus «верни панель». */
+// «Открой панель Юг-Трансфер», «открой панель управления проекта Юг-Трансфер»: the project's name may follow.
+const OPEN_PANEL = new RegExp(`^(?:${VERBS['open-project'].join('|')}|верни(?:те)?)(?: мне)? ${PANEL}(?: проекта)?(?: ${nameOf('yug-transfer')})?$`)
+const CLOSE_VERB = '(?:закрой(?:те)?|скрой(?:те)?|убери(?:те)?|сверни(?:те)?|спрячь(?:те)?|выйди(?:те)? из)'
+/** «Закрой панель», «убери проект»; the bare «закрой» only while the panel is up. */
+const CLOSE_PANEL = new RegExp(`^${CLOSE_VERB}(?: мне)?(?: (?:эту |эту )?(?:${PANEL}|проект|платформу|${'(?:юг ?трансфер[а-я]*)'}))+$`)
+const CLOSE_BARE = new RegExp(`^${CLOSE_VERB}(?: (?:ее|его|это|все))?$`)
+/** «Вернись к ядру», «назад к ядру», «покажи ядро». */
+const BACK_TO_CORE = /^(?:(?:вернись|вернуться|верни|назад|обратно|возврат)(?: (?:назад|обратно))?(?: (?:к|на|в))? (?:ядр[уоа]|главный экран|главному экрану|главн[уо]ю|джарвис[уа]?)|покажи ядро)$/
+/** «Какие разделы есть в панели», «что есть в панели управления». */
+const LIST = new RegExp(`^(?:какие (?:есть )?(?:разделы|вкладки)(?: есть)?(?: (?:в|у) ${PANEL})?(?: управления)?|что (?:есть|находится) (?:в|на) ${PANEL}|(?:перечисли|назови)(?: мне)? разделы(?: ${PANEL})?)$`)
+
+/** The verbs that open a section. «Покажи» only with what it shows named («покажи раздел …»): «покажи заказы» stays a question. */
+const SECTION_VERB = /^(?:открой(?:те)?|перейди(?:те)?(?: (?:в|во|на))?|зайди(?:те)?(?: (?:в|во|на))?|переключись(?: (?:в|во|на))?|покажи(?:те)?|проверь(?:те)?|посмотри(?:те)?)(?: мне)?(?: пожалуйста)? /
+/** «Покажи», «проверь», «посмотри» open a section only when it is asked for as one, or with the panel up: «проверь заказы» alone stays a question. */
+const LOOK_VERB = /^(?:покажи|проверь|посмотри)/
+const NOUN = new Set(['раздел', 'раздела', 'разделе', 'вкладку', 'вкладка', 'вкладке', 'страницу', 'страница', 'секцию', 'экран'])
+/** Words that may stand around a section's name without changing it: where it is, and the project's name. */
+const AROUND = new Set([
+  'в', 'во', 'на', 'из', 'к', 'панели', 'панель', 'управления', 'проекта', 'проект', 'платформы', 'юг', 'трансфер', 'трансфера', 'трансфере', 'югтрансфер', 'югтрансфере',
+])
+
+const words = (s: string): string[] => s.toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9 ]+/g, ' ').split(' ').filter(Boolean)
+
+/** Two words are one when they are the same word in another case: a long shared beginning («инстаграм», «инстаграме»). */
+function sameWord(a: string, b: string): boolean {
+  if (a === b) return true
+  const short = Math.min(a.length, b.length)
+  if (short < 4) return false
+  let i = 0
+  while (i < short && a[i] === b[i]) i++
+  return i >= Math.max(4, short - 2)
+}
+
+/** Where a name (its words) is in the phrase's words: the index of its first word, or -1. */
+function find(heard: string[], name: string[], taken: Set<number>): number {
+  for (let i = 0; i + name.length <= heard.length; i++) {
+    if (name.every((w, k) => !taken.has(i + k) && sameWord(heard[i + k], w))) return i
+  }
+  return -1
+}
+
+type Hit = { at: number; len: number }
+/** The longest of a thing's names found in the phrase. */
+function best(heard: string[], names: readonly string[], taken: Set<number>): Hit | null {
+  let hit: Hit | null = null
+  for (const n of names) {
+    const w = words(n)
+    if (!w.length) continue
+    const at = find(heard, w, taken)
+    if (at >= 0 && (!hit || w.length > hit.len)) hit = { at, len: w.length }
+  }
+  return hit
+}
+
+/**
+ * What a phrase asks of the panel, or null. `open` says whether the panel is
+ * up now: the bare «закрой» and a tab named alone («открой статистику») are
+ * the panel's only then.
+ */
+export function parsePanelCommand(said: string, reg: PanelNames | null, o: { open: boolean }): PanelCommand | null {
+  const heard = asHeard(said).replace(ADDRESS, '')
+  const n = normalise(heard)
+  if (BACK_TO_CORE.test(n) || CLOSE_PANEL.test(n) || (o.open && CLOSE_BARE.test(n))) return { kind: 'close' }
+  if (OPEN_PANEL.test(n)) return { kind: 'open' }
+  if (LIST.test(n)) return { kind: 'list' }
+  if (!reg) return null
+  const verb = SECTION_VERB.exec(n)
+  if (!verb) return null
+  const rest = words(n.slice(verb[0].length))
+  if (!rest.length) return null
+  const shows = LOOK_VERB.test(verb[0])
+  const named = rest.some((w) => NOUN.has(w))
+  if (shows && !named && !o.open) return null
+
+  // The section, by the longest of its names; then a tab, of that section or, alone, of one section only.
+  const taken = new Set<number>()
+  let section: (typeof reg.sections)[number] | null = null
+  let sHit: Hit | null = null
+  for (const s of reg.sections) {
+    const h = best(rest, [s.title, ...(s.short ? [s.short] : []), ...s.aliases], taken)
+    if (h && (!sHit || h.len > sHit.len)) {
+      section = s
+      sHit = h
+    }
+  }
+  if (sHit) for (let k = 0; k < sHit.len; k++) taken.add(sHit.at + k)
+  let tab: { id: string; title: string } | null = null
+  const tabOwners = section ? [section] : reg.sections
+  const tabHits: Array<{ s: (typeof reg.sections)[number]; t: { id: string; title: string }; h: Hit }> = []
+  for (const s of tabOwners) {
+    for (const t of s.tabs) {
+      const h = best(rest, [t.title, ...t.aliases], taken)
+      if (h) tabHits.push({ s, t, h })
+    }
+  }
+  if (tabHits.length) {
+    tabHits.sort((a, b) => b.h.len - a.h.len)
+    const top = tabHits[0]
+    // A tab named without its section must be one section's only, and asked for as a tab or with the panel up.
+    if (!section && (tabHits.some((x) => x.s !== top.s) || !(named || o.open))) return null
+    section = top.s
+    tab = top.t
+    for (let k = 0; k < top.h.len; k++) taken.add(top.h.at + k)
+  }
+  if (!section) return null
+  // Everything else said must be only where it is («в панели», «раздел», the project's name): «открой задачи на завтра» is not the section.
+  if (rest.some((w, i) => !taken.has(i) && !NOUN.has(w) && !AROUND.has(w))) return null
+  return { kind: 'section', path: section.path, title: section.title, tab: tab?.id ?? null, tabTitle: tab?.title ?? null }
+}
+
+// -- several panel steps in one phrase -----------------------------------------
+
+/** Words that only join the steps of one request: «и», «потом», «затем», «а потом», «после этого». */
+const JOINERS = new Set(['и', 'а', 'потом', 'затем', 'далее', 'после', 'этого', 'чего', 'тогда', 'сначала', 'еще', 'также', 'заодно'])
+/** A word a step of the panel can begin with: its verbs, and the first word of «назад к ядру», «какие разделы…». */
+const STEP_START = /^(?:открой|открыть|покажи|перейди|зайди|переключись|проверь|посмотри|закрой|скрой|убери|сверни|спрячь|выйди|вернись|вернуться|верни|назад|обратно|возврат|запусти|какие|перечисли|назови)(?:те)?$/
+
+/** One step of the panel: a command of parsePanelCommand, or «открой проект Юг-Трансфер», which also puts it up. */
+function panelStep(said: string, reg: PanelNames | null, open: boolean): PanelCommand | null {
+  return parsePanelCommand(said, reg, { open }) ?? (parseCommand(said)?.intent === 'open-project' ? { kind: 'open' } : null)
+}
+
+/**
+ * The steps a phrase asks of the panel, in order, or null when any part of it
+ * is not the panel's: «открой панель Юг-Трансфер, проверь статистику инстаграм
+ * и вернись к ядру» is open → Instagram/Статистика → close. A phrase of one
+ * step is that step alone, as parsePanelCommand reads it.
+ *
+ * The phrase is cut where a step can begin (a verb, a joining word) and read
+ * left to right, the longest part that is a step first; each step is read with
+ * the panel as the steps before it leave it, so «проверь статистику» after
+ * «открой панель» is the panel's even though the panel is still down now.
+ */
+export function parsePanelSequence(said: string, reg: PanelNames | null, o: { open: boolean }): PanelCommand[] | null {
+  const heard = normalise(asHeard(said).replace(ADDRESS, ''))
+  const w = heard.split(' ').filter(Boolean)
+  if (!w.length) return null
+  const cut = (i: number) => i === w.length || STEP_START.test(w[i]) || JOINERS.has(w[i]) || JOINERS.has(w[i - 1])
+  const steps: PanelCommand[] = []
+  let open = o.open
+  let at = 0
+  while (at < w.length) {
+    while (at < w.length && JOINERS.has(w[at])) at++
+    if (at >= w.length) break
+    let found: { c: PanelCommand; end: number } | null = null
+    for (let end = w.length; end > at; end--) {
+      if (!cut(end)) continue
+      let e = end
+      while (e > at && JOINERS.has(w[e - 1])) e--
+      if (e === at) continue
+      const part = w.slice(at, e).join(' ')
+      // After a step, a part without a verb is that kind of step again: «…, затем настройки», «а потом вкладку фото».
+      const c = panelStep(part, reg, open) ?? (steps.length && !STEP_START.test(w[at]) ? panelStep(`открой ${part}`, reg, open) : null)
+      if (c) {
+        found = { c, end }
+        break
+      }
+    }
+    if (!found) return null
+    steps.push(found.c)
+    if (found.c.kind === 'open' || found.c.kind === 'section') open = true
+    else if (found.c.kind === 'close') open = false
+    at = found.end
+    if (steps.length > 6) return null
+  }
+  return steps.length ? steps : null
+}
+
+/**
+ * A section of the registry named in words or by its address — what the model
+ * passes to the panel tool — and a tab of it, or null. The same names the
+ * voice uses (title, short label, aliases), in any case.
+ */
+export function resolvePanelSection(
+  reg: PanelNames,
+  section: string | null | undefined,
+  tab: string | null | undefined,
+): { path: string; title: string; tab: string | null; tabTitle: string | null } | null {
+  const pick = <T extends { title: string; aliases: readonly string[] }>(list: readonly T[], name: string, extra: (x: T) => string[] = () => []): T | null => {
+    const heard = words(name)
+    if (!heard.length) return null
+    let top: T | null = null
+    let len = 0
+    for (const x of list) {
+      const h = best(heard, [x.title, ...extra(x), ...x.aliases], new Set())
+      if (h && h.len > len) {
+        top = x
+        len = h.len
+      }
+    }
+    return top
+  }
+  let s: PanelNames['sections'][number] | null = null
+  const name = (section ?? '').trim()
+  if (name) s = reg.sections.find((x) => x.path === name) ?? pick(reg.sections, name, (x) => [...(x.short ? [x.short] : []), x.path.replace(/\//g, ' ')])
+  const tabName = (tab ?? '').trim()
+  if (!s && tabName) {
+    // A tab alone: of one section only.
+    const owners = reg.sections.filter((x) => x.tabs.some((t) => t.id === tabName) || pick(x.tabs, tabName))
+    if (owners.length === 1) s = owners[0]
+  }
+  if (!s) return null
+  if (!tabName) return { path: s.path, title: s.title, tab: null, tabTitle: null }
+  const t = s.tabs.find((x) => x.id === tabName) ?? pick(s.tabs, tabName)
+  return t ? { path: s.path, title: s.title, tab: t.id, tabTitle: t.title } : null
+}

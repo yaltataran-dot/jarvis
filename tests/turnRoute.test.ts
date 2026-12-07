@@ -5,7 +5,6 @@ import { createCalendarFlow, type CalApi, type CalEvent } from '../src/lib/calen
 import { parseMusicCommand, type MusicIntent } from '../src/lib/musicIntent.ts'
 import { createFloor, type FloorSpeaker } from '../src/lib/floor.ts'
 import { localAnswer } from '../src/lib/localAnswer.ts'
-import { isOpenProject } from '../src/lib/projectOpen.ts'
 
 /**
  * A phrase through App.respond's routing, with the real calendar flow on a
@@ -45,7 +44,6 @@ function rig(o: { readBackHeard?: boolean; known?: (said: string) => Promise<str
   const asked: string[] = []
   const replies: string[] = []
   const music: MusicIntent[] = []
-  const opened: string[] = []
   let listened = 0
 
   /** App.respond, from floor.begin to the model, in the same order. */
@@ -64,9 +62,6 @@ function rig(o: { readBackHeard?: boolean; known?: (said: string) => Promise<str
       music: (p) => parseMusicCommand(p, { inMusic: true }),
       playMusic: async (c) => void music.push(c),
       stale: t.stale,
-      // As App.respond: the real recognition; opening only recorded.
-      project: isOpenProject,
-      openProject: async () => void opened.push(said),
       local: (p) => localAnswer(p, { now: new Date(2026, 9, 14, 15, 36), voice: 'Руслан (Piper)', connected: true }),
       sayLocal: async (a) => void replies.push(a),
       // Only when a test gives it one: every other test runs with no knowledge base at all.
@@ -81,7 +76,7 @@ function rig(o: { readBackHeard?: boolean; known?: (said: string) => Promise<str
     return route
   }
   const asks = () => floor.events().filter((e) => e.step === 'ask:start').length
-  return { say, flow, writes, asked, replies, music, opened, asks, listened: () => listened }
+  return { say, flow, writes, asked, replies, music, asks, listened: () => listened }
 }
 
 /** The four questions the calendar asks, each set up as the page would. */
@@ -336,71 +331,4 @@ test('with no base wired in, routing is exactly as before', async () => {
   const r = rig()
   assert.equal(await r.say('Какой у меня любимый кофе'), 'model')
   assert.equal(await r.say('Хватит'), 'stop')
-})
-
-test('«открой проект Юг-Трансфер»: the page opens it — no model, no knowledge base, no music, no calendar', async () => {
-  for (const said of [
-    'Джарвис, открой проект Юг-Трансфер',
-    'Открой платформу Юг-Трансфер',
-    'открой юг трансфер',
-    'Юг-Трансфер, открой проект',
-    // As the recogniser heard it on jarvis.example.invalid: the phrase the model answered in words.
-    'открой проект ю в трансфер',
-    'ю в трансфер, открой проект',
-    'Запусти проект Юг-Трансфер',
-    // As heard on jarvis.example.invalid at 08:29 and 08:27: both were answered by the model in words.
-    'джарлиз открой проект юх трансфер',
-    'открой проект youthtransfer',
-  ]) {
-    const consulted: string[] = []
-    const r = rig({ known: async (p) => (consulted.push(p), 'из базы') })
-    assert.equal(await r.say(said), 'project', said)
-    assert.deepEqual(r.opened, [said])
-    assert.equal(r.asks(), 0, 'no ask:start')
-    assert.deepEqual(r.asked, [], 'not sent to the model')
-    assert.deepEqual(consulted, [], 'the knowledge base was not asked')
-    assert.deepEqual(r.music, [])
-    assert.deepEqual(r.writes, [])
-    assert.deepEqual(r.replies, [], 'no other handler answered')
-  }
-})
-
-test('a calendar question waiting still hears its answer first', async () => {
-  const r = rig()
-  await r.say('Измени место встречи с Батони')
-  assert.equal(r.flow.waiting(), true)
-  // Whatever is said now is the answer to the question — as for any phrase.
-  assert.equal(await r.say('Открой проект Юг-Трансфер'), 'calendar')
-  assert.deepEqual(r.opened, [])
-  assert.deepEqual(r.asked, [])
-})
-
-test('the other voice commands go where they went before', async () => {
-  const cases: Array<[string, string]> = [
-    ['Который час?', 'local'],
-    ['Юг-Трансфер, который час?', 'local'],
-    ['Как тебя зовут?', 'local'],
-    ['Включи музыку', 'music'],
-    ['Пауза', 'music'],
-    ['Запиши встречу завтра в 15:00', 'calendar'],
-    ['Хватит', 'stop'],
-    ['Открой проект', 'model'],
-    ['Открой блокнот', 'model'],
-    ['Открой проводник', 'model'],
-    ['Какая погода в Сочи?', 'model'],
-    // Questions about the platform are questions, for the model as before.
-    ['Что такое проект Юг-Трансфер?', 'model'],
-    ['Что такое проект ю в трансфер?', 'model'],
-    ['Запусти проект', 'model'],
-    ['Джарлиз, открой проект', 'model'],
-    ['Джарлиз, что такое проект юх трансфер?', 'model'],
-    ['Расскажи про платформу Юг-Трансфер', 'model'],
-    ['Юг-Трансфер, как дела?', 'model'],
-    ['Стоп', 'stop'],
-  ]
-  for (const [said, route] of cases) {
-    const r = rig()
-    assert.equal(await r.say(said), route, said)
-    assert.deepEqual(r.opened, [], `${said}: the platform was not opened`)
-  }
 })

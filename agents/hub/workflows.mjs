@@ -130,10 +130,17 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (job.workflow.dispatched) uncertain(job)
   }
 
-  function create(task, steps) {
+  // The owner's explicit «Отправь письмо» is the approval for one Gmail send (owner policy 2026-12-06).
+  // Only a single-step workflow that is exactly one mail send qualifies; every other write still needs confirmation.
+  function sendNowEligible(plan, sendNow) {
+    return sendNow === true && plan.length === 1 && mailStep(plan[0])
+  }
+
+  function create(task, steps, { sendNow = false } = {}) {
     if (typeof task !== 'string' || !task.trim() || task.length > 2000) throw new Error('Нужен текст поручения.')
     const plan = validate(steps)
     const mail = plan.find(mailStep)
+    const immediate = sendNowEligible(plan, sendNow)
     if (mail && typeof mail.args.to === 'string') {
       const recipient = mail.args.to.trim().toLowerCase()
       const related = state.jobs.filter(job => {
@@ -142,10 +149,16 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       })
       const existing = related.find(job => job.workflow.dispatched || (!FINAL.has(job.status) && !canRenew(job)))
         ?? related.find(job => job.status === 'done' && sameMail(mailDraft(job), mail.args))
+      if (existing && immediate && existing.status === 'waiting-confirmation' && !existing.workflow.dispatched
+          && existing.workflow.confirmation?.mail && sameMail(mailDraft(existing), mail.args))
+        approve(existing.workflow.confirmation.code, 'send', true)
       if (existing) return existing
       // An expired draft can be reused only when the requested letter is exactly the same.
       const expired = related.find(job => canRenew(job) && sameMail(mailDraft(job), mail.args))
-      if (expired && !activeOffers().some(job => job.id !== expired.id) && renewOffer(expired, false)) return expired
+      if (expired && !activeOffers().some(job => job.id !== expired.id) && renewOffer(expired, false)) {
+        if (immediate) approve(expired.workflow.confirmation.code, 'send', true)
+        return expired
+      }
       if (expired && (completedMailMatch(expired.workflow.confirmation) || otherDispatch(expired, expired.workflow.confirmation)))
         throw new Error('Проверьте результат предыдущей отправки этого письма.')
     }
@@ -154,7 +167,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       id: `j-${now().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex')}`,
       agent: 'jarvis', by: 'jarvis', type: 'text', count: 1, task, theme: task.slice(0, 300),
       createdAt: now(), status: 'queued', notify: true, items: [{ n: 1, status: 'queued' }],
-      workflow: { steps: plan, next: 0, outputs: {} },
+      workflow: { steps: plan, next: 0, outputs: {}, ...(immediate ? { sendNow: true } : {}) },
     }
     state.jobs.push(job)
     save()
@@ -169,6 +182,37 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     ]
     if (action.revision !== undefined) binding.push(action.revision)
     return createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+  }
+
+  /**
+   * What an approval to send is bound to (owner TZ 06.12.2026): the draft id, its revision, the recipient, the subject,
+   * the text and the attachments. Any change after the approval means a different letter: the approval no longer holds.
+   */
+  function fingerprintOf(job) {
+    const action = job.workflow?.confirmation
+    if (!action) return null
+    const a = action.args ?? {}
+    return createHash('sha256').update(JSON.stringify([
+      job.id, action.revision ?? 0, a.to ?? null, a.subject ?? null, a.payload?.body?.content ?? a.body ?? null,
+      a.attachments ?? a.payload?.attachments ?? null, action.tool, action.agent,
+    ])).digest('hex')
+  }
+
+  /** False (and the approval withdrawn) when the frozen letter is no longer the one approved. */
+  function stillApproved(job) {
+    const action = job.workflow.confirmation
+    if (!action?.approved) return false
+    // An approval without its fingerprint (given before this check existed) is not trusted either (codex audit).
+    if (action.approvedFingerprint && fingerprintOf(job) === action.approvedFingerprint) return true
+    action.approved = false
+    delete action.approvedFingerprint
+    // A new revision: a token or an approval issued for the letter as it was can never apply again.
+    action.revision = (action.revision ?? 0) + 1
+    job.status = 'waiting-confirmation'
+    job.note = 'Письмо изменилось после разрешения. Прежнее разрешение аннулировано, нужно новое.'
+    job.notify = true
+    save()
+    return false
   }
 
   function activeOffers() {
@@ -236,7 +280,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     const action = job.workflow.confirmation
     if ((effect && action.effect !== effect) || (subject && (!action.mail
         || action.args.subject.trim().toLowerCase() !== subject.trim().toLowerCase()))) return { reason: 'different-action' }
-    return { id: job.id, token: tokenFor(job), effect: action.effect, alreadyAnnounced: Boolean(job.announcedAt), noticeId: `${job.id}-a${action.code}`, ...preview(job.id) }
+    return { id: job.id, token: tokenFor(job), fingerprint: fingerprintOf(job), revision: action.revision ?? 0, effect: action.effect, alreadyAnnounced: Boolean(job.announcedAt), noticeId: `${job.id}-a${action.code}`, ...preview(job.id) }
   }
 
   function voiceDecision({ id, token, decision }) {
@@ -249,17 +293,21 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (activeOffers().length !== 1) return { reason: 'ambiguous' }
     if (decision === 'reject') return cancel(id) ? { id } : { reason: 'changed' }
     if (decision !== 'approve') return { reason: 'changed' }
-    const approved = approve(action.code, action.effect === 'send' ? 'send' : 'write')
+    const approved = approve(action.code, action.effect === 'send' ? 'send' : 'write', false, { id, token })
     return approved ? { id: approved } : { reason: 'changed' }
   }
 
-  function approve(code, kind) {
+  function approve(code, kind, ownerRequest = false, expect = null) {
     const job = state.jobs.find(j => j.status === 'waiting-confirmation' && j.workflow?.confirmation?.code === code)
     if (!job || job.workflow.confirmation.until <= Date.now()) return null
     if (kind && kind !== (job.workflow.steps[job.workflow.next].effect === 'send' ? 'send' : 'write')) return null
+    // An approval given for a letter the owner heard holds only for exactly that letter.
+    if (expect && (expect.id !== job.id || expect.token !== tokenFor(job))) return null
     job.workflow.confirmation.approved = true
+    job.workflow.confirmation.approvedFingerprint = fingerprintOf(job)
     job.status = 'queued'
-    job.notify = false
+    // An owner-requested send reports its real result by voice; a spoken approval keeps the old silent path.
+    job.notify = ownerRequest
     job.announcedAt = null
     save()
     return job.id
@@ -278,9 +326,11 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       if (record?.jobId === job.id) record.status = 'done'
     }
     delete plan.dispatched
+    let sentTo = null
     if (plan.confirmation?.mail) {
       const { to, subject, payload } = plan.confirmation.args
       plan.completedMail = { to, subject, bodyFingerprint: createHash('sha256').update(payload.body.content).digest('hex') }
+      sentTo = to
     }
     delete plan.confirmation
     if (plan.next !== plan.steps.length) {
@@ -290,7 +340,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     job.notify = true
     job.items[0].text = step.effect === 'send' ? `Сервис подтвердил отправку. Идентификатор: ${result}.`
       : step.effect === 'read' ? result : `Сервис подтвердил действие. Ссылка или идентификатор: ${result}.`
-    job.items[0].summary = step.effect === 'send' ? 'Сервис подтвердил отправку.'
+    job.items[0].summary = step.effect === 'send'
+      ? (sentTo ? `Письмо для ${sentTo} отправлено. Gmail подтвердил отправку.` : 'Сервис подтвердил отправку.')
       : step.effect === 'read' ? 'Поручение выполнено. Результат доступен в хабе.' : 'Сервис подтвердил изменение. Результат доступен в хабе.'
     finish(job, 'done', null)
   }
@@ -360,15 +411,27 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
         plan.usedCodes = [...(plan.usedCodes ?? []), code]
         plan.confirmation = { code, args, agent: route.agent.id, tool: route.tool.id,
           effect: step.effect, policy: route.tool.policy, mail: route.tool.grant?.mailSent === true, app: route.tool.app, until: Date.now() + 15 * 60_000 }
-        job.status = 'waiting-confirmation'
-        delete job.workflowWait
-        job.notify = true
-        job.note = null
-        job.announcedAt = null
-        save()
-        return
+        if (plan.sendNow && plan.confirmation.mail && step.effect === 'send') {
+          // Frozen exactly as a confirmed letter would be and dispatched on this same run;
+          // the duplicate ledger and the «dispatched» guard below still apply.
+          plan.confirmation.approved = true
+          plan.confirmation.approvedFingerprint = fingerprintOf(job)
+          plan.confirmation.ownerRequest = true
+          delete job.workflowWait
+          job.note = null
+          save()
+        } else {
+          job.status = 'waiting-confirmation'
+          delete job.workflowWait
+          job.notify = true
+          job.note = null
+          job.announcedAt = null
+          save()
+          return
+        }
       }
       if (!plan.confirmation.approved || route.agent.id !== plan.confirmation.agent) return
+      if (!stillApproved(job)) return
       if (plan.confirmation.policy !== route.tool.policy)
         throw new Error('После подтверждения изменились условия подключения. Запросите действие заново.')
       args = plan.confirmation.args
@@ -391,6 +454,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
         if (job.status !== 'queued' || (plan.confirmation && plan.confirmation.until <= Date.now())) return false
         if (step.effect !== 'read') {
           if (plan.dispatched || !plan.confirmation?.approved) return false
+          // Checked again at the very moment of the call: nothing about the letter may differ from what was approved.
+          if (!stillApproved(job)) return false
           if (preventDuplicate()) {
             job.notify = true
             finish(job, 'cancelled', 'Такое действие уже было передано сервису. Повторный вызов не выполнен.')
@@ -472,5 +537,17 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     return state
   }
 
-  return { create, approve, tick, cancel, preview, inspect, resume, voiceOffer, voiceDecision }
+  /** «Отправь письмо» about a saved letter: send the one pending (or same-day expired) draft without another question. */
+  function sendPending(subject, heard = null) {
+    const offer = voiceOffer(true, 'send', subject)
+    if (!offer.id) return offer
+    const job = get(offer.id)
+    if (!job.workflow.confirmation.mail) return { reason: 'different-action' }
+    // When the bridge presented a letter, «Отправь» is about THAT letter: same id and same token, or no send.
+    if (heard?.id && (heard.id !== offer.id || heard.token !== offer.token)) return { reason: 'changed' }
+    const id = approve(job.workflow.confirmation.code, 'send', true, heard?.id ? { id: offer.id, token: offer.token } : null)
+    return id ? { id, to: offer.to, subject: offer.subject } : { reason: 'changed' }
+  }
+
+  return { create, approve, tick, cancel, preview, inspect, resume, voiceOffer, voiceDecision, sendPending, fingerprintOf }
 }

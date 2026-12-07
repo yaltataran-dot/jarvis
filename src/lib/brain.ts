@@ -97,6 +97,11 @@ export function watchCapture(
   if (usingBridge) bridge.watchCapture(fn)
 }
 
+/** The model's panel tool asks the page too, and waits for what the panel did (App.tsx panelControl). Bridge-only, as the camera. */
+export function watchPanelControl(fn: (req: bridge.PanelControlRequest) => Promise<Record<string, unknown>>): void {
+  if (usingBridge) bridge.watchPanelControl(fn)
+}
+
 /**
  * Barge-in. Stops the answer on both paths and settles whatever `ask()` call
  * is outstanding, so the caller's await always returns — on the bridge by

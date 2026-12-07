@@ -3,13 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { cleanInfo, recordTrace } from '../bridge/turnLog.mjs'
 
-/**
- * A page's `trace` frame on the bridge (recordTrace, bridge/turnLog.mjs),
- * moved from server.mjs's frame dispatch unchanged. The running bridge's
- * `[trace]` line is checked in tests/bridgeSocket.test.mjs, before and after
- * the move.
- */
-
+/** A page's `trace` frame is cleaned and recorded by the bridge. */
 const sink = () => {
   const added = []
   return { added, add: (step, info, at) => added.push({ step, info, at }) }
@@ -52,8 +46,5 @@ test('no time from the page: now; no turn log: printed only', (t) => {
 
 test('server.mjs hands every trace frame here, with its switches, and answers nothing', () => {
   const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  // The page's frames are read in pageFrames.mjs, with the bridge's switches passed in.
-  const frames = readFileSync(new URL('../bridge/pageFrames.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(frames, /if \(msg\.type === 'trace'\) \{\n {6}recordTrace\(msg, \{ on: trace, dialog: dialogLog, turnLog \}\)\n {6}return\n {4}\}/)
-  assert.match(server, /createPageFrames\(\{[^}]*\n {6}trace: TRACE,\n {6}dialogLog: DIALOG_LOG,\n {6}turnLog: TURN_LOG,\n/)
+  assert.match(server, /if \(msg\.type === 'trace'\) \{\n {6}recordTrace\(msg, \{ on: TRACE, dialog: DIALOG_LOG, turnLog: TURN_LOG \}\)\n {6}return\n {4}\}/)
 })

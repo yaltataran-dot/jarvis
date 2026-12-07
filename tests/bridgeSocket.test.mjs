@@ -57,7 +57,7 @@ before(async () => {
   const port = await freePort()
   const child = spawn(process.execPath, ['bridge/server.mjs'], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0' },
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0', JARVIS_WS_PING_MS: '300' },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   child.stdout.on('data', (d) => (log += d))
@@ -201,6 +201,18 @@ test('ping is answered with pong, and only pong', async () => {
   const pong = await p.next((f) => f.type === 'pong')
   assert.deepEqual(pong, { type: 'pong' })
   await p.close()
+})
+
+test('the bridge pings the page itself (a protocol ping, not a frame), so an idle socket stays alive on the way', async () => {
+  // Seen live 06.12.2026: a page in a background tab sends no checks, and its socket was cut every 600 s (1006).
+  const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/`, { headers: { Host: 'localhost', Origin: ORIGIN } })
+  const pings = []
+  ws.on('ping', () => pings.push(Date.now()))
+  await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+  await new Promise((r) => setTimeout(r, 1000))
+  assert.ok(pings.length >= 2, `pinged ${pings.length} times in 1 s at a 300 ms period`)
+  ws.close()
+  await new Promise((r) => ws.once('close', r))
 })
 
 test('DRY: a question gets the fixed reply as "text" then "done", tagged with its id, after a pause', async () => {

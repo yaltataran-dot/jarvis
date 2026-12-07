@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { DB, KnowledgeError, migrateKnowledge, openKnowledge, restoreKnowledge } from '../bridge/knowledge.mjs'
+import { DB, KnowledgeError, SCHEMA_VERSION, migrateKnowledge, openKnowledge, restoreKnowledge } from '../bridge/knowledge.mjs'
 import { CANDIDATE_TTL_MS, CONFIRM_MS, CONTRACT, INTENTS, LIMITS, PENDING_MAX, RESERVED_WORDS, SUPPORTED, checkIntent, createVoiceAliases, keyOf } from '../bridge/voiceAlias.mjs'
 import { VOICE_ALIAS_PATHS, handleVoiceAlias } from '../bridge/voiceAliasRoute.mjs'
 import { createMemory, runMemory } from '../bridge/memoryAdmin.mjs'
@@ -470,12 +470,12 @@ test('migrating a COPY of a schema-1 file: the aliases table is there, every rec
     assert.equal(keep.length, 3)
 
     const r = migrateKnowledge({ dir: work, now: tick })
-    assert.deepEqual({ status: r.status, from: r.from, to: r.to, records: r.records }, { status: 'migrated', from: 1, to: 2, records: 3 })
+    assert.deepEqual({ status: r.status, from: r.from, to: r.to, records: r.records }, { status: 'migrated', from: 1, to: SCHEMA_VERSION, records: 3 })
     assert.ok(r.backup && existsSync(r.backup), 'a checked backup is written first')
 
     const d = new DatabaseSync(join(work, 'knowledge.db'), { readOnly: true })
     try {
-      assert.equal(d.prepare('PRAGMA user_version').get().user_version, 2)
+      assert.equal(d.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION)
       assert.equal(d.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
       assert.ok(d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'voice_aliases'").get(), 'the aliases table')
       assert.ok(d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'voice_aliases_live'").get(), 'its one-live-meaning index')

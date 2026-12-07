@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { KnowledgeError, ftsQuery, knowledgeDir, openKnowledge, questionKey, restrictFiles } from '../bridge/knowledge.mjs'
+import { DatabaseSync } from 'node:sqlite'
+import { createMemory } from '../bridge/memory.mjs'
+import { DB, migrateKnowledge, KnowledgeError, ftsQuery, knowledgeDir, openKnowledge, questionKey, restrictFiles } from '../bridge/knowledge.mjs'
 
 let dir, kb
 let clock
@@ -308,4 +310,89 @@ test('counting a use or confirming does not re-index the text (and search still 
   kb.update(e.id, { answer: 'Эспрессо' })
   assert.equal(kb.search('капучино').length, 0)
   assert.equal(kb.search('эспрессо').length, 1)
+})
+
+
+test('schema 2 migrates with all project tables, rowids and FTS hits intact', () => {
+  const old = mkdtempSync(join(dir, 'v2-'))
+  const file = join(old, 'knowledge.db')
+  const fixture = new DatabaseSync(file)
+  fixture.exec(readFileSync(new URL('./fixtures/knowledge-v2.sql', import.meta.url), 'utf8'))
+  fixture.close()
+
+  const previous = openKnowledge({ dir: old, now: tick })
+  const mem = createMemory(previous, { now: tick })
+  const tables = ['knowledge', 'tasks', 'episodes', 'skills', 'lessons', 'voice_aliases']
+  const indexes = ['knowledge', 'episodes', 'skills', 'lessons']
+  const ftsHits = (db, table) =>
+    db.prepare(`SELECT rowid FROM ${table}_fts WHERE ${table}_fts MATCH 'sentinel' ORDER BY rowid`).all()
+  const snapshots = new Map()
+  const hits = new Map()
+  try {
+    assert.equal(previous.schemaVersion, 2)
+    for (const project of ['jarvis', 'yug-transfer', 'shared']) {
+      previous.add({ project, question: 'sentinel', answer: project, provenance: 'user-explicit' })
+      mem.tasks.start({ project, goal: 'check migration' })
+      mem.episodes.add({ project, kind: 'request', summary: 'sentinel' })
+      mem.skills.add({ project, name: 'sentinel', appliesWhen: 'on migration', steps: ['check data'], provenance: 'seed' })
+      mem.lessons.record({ project, problem: 'sentinel' })
+      previous[DB].prepare(`INSERT INTO voice_aliases
+        (project, heard, pkey, intent, provenance, created_at, updated_at) VALUES (?, ?, ?, 'test', 'seed', ?, ?)`)
+        .run(project, 'sentinel', project, tick().toISOString(), tick().toISOString())
+    }
+    for (const table of tables) snapshots.set(table, previous[DB].prepare(`SELECT * FROM ${table} ORDER BY id`).all())
+    for (const table of indexes) hits.set(table, ftsHits(previous[DB], table))
+    assert.ok([...hits.values()].every((rows) => rows.length === 3))
+    assert.throws(() => previous[DB].exec("UPDATE knowledge SET project = 'tech'"), /CHECK constraint/)
+  } finally {
+    previous.close()
+  }
+
+  const result = migrateKnowledge({ dir: old, now: tick })
+  assert.deepEqual([result.from, result.to, result.records], [2, 3, 3])
+  const backup = new DatabaseSync(result.backup, { readOnly: true })
+  const current = openKnowledge({ dir: old, now: tick })
+  try {
+    assert.equal(backup.prepare('PRAGMA user_version').get().user_version, 2)
+    assert.equal(current.schemaVersion, 3)
+    const db = current[DB]
+    for (const [table, rows] of snapshots) {
+      const columns = Object.keys(rows[0]).join(', ')
+      const select = `SELECT ${columns} FROM ${table} ORDER BY id`
+      assert.deepEqual(backup.prepare(select).all(), rows, table)
+      assert.deepEqual(db.prepare(select).all(), rows, table)
+      const update = db.prepare(`UPDATE ${table} SET project = ? WHERE id = ?`)
+      update.run('tech', rows[0].id)
+      update.run('helpers', rows[1].id)
+      assert.throws(() => update.run('unknown', rows[2].id), /CHECK constraint/, table)
+    }
+    for (const [table, rows] of hits) assert.deepEqual(ftsHits(db, table), rows, table)
+    const fresh = current.add({ project: 'tech', answer: 'sentinel', provenance: 'user-explicit' })
+    assert.ok(ftsHits(db, 'knowledge').some(({ rowid }) => rowid === fresh.id), 'FTS triggers still index writes')
+    assert.deepEqual(migrateKnowledge({ dir: old, now: tick }), { status: 'already', from: 3, to: 3, records: 4, backup: null })
+  } finally {
+    current.close()
+    backup.close()
+  }
+})
+
+test('a v2 FTS integrity failure rolls back the migration after taking the backup', () => {
+  const old = mkdtempSync(join(dir, 'v2-damaged-'))
+  const db = new DatabaseSync(join(old, 'knowledge.db'))
+  try {
+    db.exec(readFileSync(new URL('./fixtures/knowledge-v2.sql', import.meta.url), 'utf8'))
+    db.exec(`
+      INSERT INTO knowledge (id, kind, answer, provenance, confidence, created_at, updated_at)
+        VALUES (7, 'fact', 'sentinel', 'seed', 'unverified', '', '');
+      INSERT INTO knowledge_fts (knowledge_fts, rowid, question, answer, topic)
+        VALUES ('delete', 7, '', 'sentinel', '');
+    `)
+    assert.throws(() => migrateKnowledge({ dir: old, now: tick }), { code: 'migration-failed' })
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2)
+    assert.equal(db.prepare('SELECT answer FROM knowledge WHERE id = 7').get().answer, 'sentinel')
+    assert.throws(() => db.exec("UPDATE knowledge SET project = 'tech'"), /CHECK constraint/)
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'memory_audit'").get().n, 0)
+  } finally {
+    db.close()
+  }
 })

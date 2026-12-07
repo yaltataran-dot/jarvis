@@ -40,7 +40,10 @@ test('vzPrivacy: transcripts off only while the browser reads people; dispatcher
 test('server.mjs is wired to it: one persistSession in the session options, and the memory block keeps nothing of such a turn', () => {
   const src = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   assert.match(src, /import \{ persistSessions, trialRun, vzTurnKeep, VZ_SAID \} from '\.\/vzPrivacy\.mjs'/)
-  const open = src.slice(src.indexOf('const openSession = (resume) => query({'), src.indexOf('const startSession'))
+  // openSession is a block now (it picks the profile's options first), still with one query() in it
+  const open = src.slice(src.indexOf('const openSession = (resume) => {'), src.indexOf('const startSession'))
+  // the options are built as `request` and handed to the one query(request)
+  assert.equal((open.match(/\bquery\(request\)/g) ?? []).length, 1, 'one query() in openSession')
   assert.equal((open.match(/persistSession: persistSessions\(\),/g) ?? []).length, 1, 'in the options of the one query()')
   assert.equal((src.match(/persistSession:/g) ?? []).length, 1, 'set in one place only')
   assert.match(src, /const keep = vzTurnKeep\(turnTools, \{ sticky: vzSession \}\)/)
@@ -139,7 +142,10 @@ test('journals: a failed turn is logged by codes and lengths, never by its words
   assert.match(line, /chars, not logged/)
   const src = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   assert.match(src, /console\.log\(`\[jarvis\] tool \$\{toolName\} -> \$\{ok \? 'allow' : 'deny'\}`\)/, 'a tool is logged by name and decision')
-  assert.match(src, /`\[jarvis\] turn ok in \$\{turnSeconds\(\)\} s` \+\n\s+\(turnTools\.length \? ` · tools: \$\{turnTools\.join\(', '\)\}` : ''\)/)
+  // the end of a turn is logged in turnResult.mjs (moved out of server.mjs), still by seconds and tool names only
+  const result = readFileSync(new URL('../bridge/turnResult.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+  assert.match(result, /`\[jarvis\] turn ok in \$\{seconds\(\)\} s` \+\n\s+\(tools\.length \? ` · tools: \$\{tools\.join\(', '\)\}` : ''\)/)
+  assert.match(src, /outcomeOf\(msg, \{[\s\S]{0,200}seconds: turnSeconds, tools: turnTools,/, 'server.mjs hands it the seconds and the tool names')
 })
 
 // ── a follow-up in the same session: the details are in the model's context though the tool is not called again ──

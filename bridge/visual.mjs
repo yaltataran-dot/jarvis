@@ -30,9 +30,22 @@ const SEE = new RegExp(
   'iu',
 )
 
-/** True if the question asks for something to be shown. */
+/**
+ * A written result asked for (owner TZ 06.12.2026): a text, a spec, a prompt, a document or code, to be given in
+ * writing, ready to copy — so a markup blade with it is allowed. Both a verb of handing over and the thing are needed:
+ * «напиши ТЗ», «пришли промпт», «скинь код», «дай текст письменно».
+ */
+const WRITE_VERB = /(?:^|[^\p{L}])(?:пришли|присылай|прислать|напиши|написать|скинь|скинуть|дай|дайте|выдай|отправь|отправить|подготовь|составь|сформируй|сгенерируй|покажи)(?![\p{L}])/iu
+const WRITE_THING = /(?:текст|тз(?![\p{L}])|техническ\p{L}* задани|задани\p{L}*|промпт|документ|код(?![\p{L}])|кода|скрипт|конфиг|инструкци|письменно|целиком)/iu
+
+export function asksForWriting(text) {
+  const t = String(text ?? '')
+  return WRITE_VERB.test(t) && WRITE_THING.test(t)
+}
+
+/** True if the question asks for something to be shown — or for a written result to copy. */
 export function asksToSee(text) {
-  return SEE.test(String(text ?? ''))
+  return SEE.test(String(text ?? '')) || asksForWriting(text)
 }
 
 /** Handed back to the model when it tries to show something nobody asked to see. */

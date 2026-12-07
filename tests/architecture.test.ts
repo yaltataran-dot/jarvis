@@ -19,14 +19,14 @@ type Module = 'config' | 'state' | 'contracts' | 'lang' | 'platform' | 'voice' |
 
 const LIB: Record<string, Module> = {
   stopWords: 'lang', echo: 'lang',
-  capabilities: 'platform', faultLog: 'platform', trace: 'platform',
+  capabilities: 'platform', faultLog: 'platform', domGuard: 'platform', renderPace: 'platform', trace: 'platform',
   voice: 'voice', voiceCore: 'voice', voiceSupervisor: 'voice', voiceSlot: 'voice', scribeVoice: 'voice',
   deepgramVoice: 'voice', browserVoice: 'voice', pcm: 'voice', pcmCapture: 'voice', audio: 'voice',
   audioStart: 'voice', vad: 'voice', bargeIn: 'voice', ledger: 'voice', micErrors: 'voice', lifecycle: 'voice',
-  tts: 'voice', kokoro: 'voice', speechText: 'voice', sentences: 'voice', screenWake: 'voice', sfx: 'voice',
+  tts: 'voice', voiceLine: 'voice', kokoro: 'voice', speechText: 'voice', sentences: 'voice', screenWake: 'voice', sfx: 'voice',
   clap: 'voice', voiceWaves: 'voice', voiceSpectrum: 'voice', fillers: 'voice', micOwner: 'voice',
   brain: 'core', bridge: 'core', anthropic: 'core', redial: 'core', resume: 'core', linkStatus: 'core',
-  floor: 'core', turnRoute: 'core', turnLog: 'core', aside: 'core', localAnswer: 'core', projectOpen: 'core', intents: 'core', teach: 'core', voiceAlias: 'core', userFact: 'core',
+  floor: 'core', turnRoute: 'core', turnLog: 'core', aside: 'core', localAnswer: 'core', projectOpen: 'core', notices: 'core', panelDrive: 'core', panelRegistry: 'core', intents: 'core', teach: 'core', voiceAlias: 'core', userFact: 'core',
   calendarFlow: 'integrations', calendarIntent: 'integrations', calendarTime: 'integrations',
   calendarCheck: 'integrations', calendarClient: 'integrations', music: 'integrations', musicIntent: 'integrations',
   yandexMusic: 'integrations', knowledgeClient: 'integrations', knownFetch: 'integrations', camera: 'integrations',

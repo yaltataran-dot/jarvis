@@ -25,10 +25,12 @@
  * any right. Credentials are refused (skills, lessons) or blanked (episodes,
  * tasks, which record what happened and must not lose the event).
  */
-import { DB, DEFAULT_PROJECT, KnowledgeError, PROJECTS, PROVENANCE, questionKey } from './knowledge.mjs'
+import { DB, DEFAULT_PROJECT, KnowledgeError, LIMITS, PROJECTS, PROVENANCE, questionKey } from './knowledge.mjs'
+import { autolearnSignature } from './autolearn.mjs'
 import { redact } from './computer.mjs'
 import { overlap, signatureOf, stemQuery, stems } from './memoryText.mjs'
 
+const isAutolearnMark = (e) => e.kind === 'status' && e.signature.startsWith('autolearn:') && e.outcome === 'ok'
 const USER = new Set(['user-explicit', 'user-confirmed'])
 
 export const TASK_STATUSES = ['active', 'paused', 'interrupted', 'failed', 'done', 'cleared']
@@ -36,8 +38,13 @@ export const TASK_STATUSES = ['active', 'paused', 'interrupted', 'failed', 'done
 const OPEN = ['active', 'paused', 'interrupted']
 export const EPISODE_KINDS = ['request', 'context', 'action', 'result', 'error', 'fix', 'feedback', 'status']
 
-/** Per project: older episodes beyond this are dropped, oldest first. */
-export const EPISODES_MAX = 5000
+/** Per project: eligible episodes beyond this are dropped, oldest first. */
+// A safety net only: the owner's policy (06.12.2026) keeps history 180 days and retention() prunes it with
+// analysis first. ~30 turns a day plus autolearn marks is ~8 000 rows in 180 days; 5 000 would have cut history
+// short — and blindly. 20 000 rows is about 10 MB.
+export const EPISODES_MAX = 20_000
+const RETENTION_DAYS = 180
+const capWarningDays = new WeakMap()
 /** The same event again within this long is not a new episode. */
 export const REPEAT_MS = 60_000
 /** Working memory keeps only the last few messages, each cut short. */
@@ -131,6 +138,17 @@ const toLesson = (r) =>
     skillId: r.skill_id, firstSeen: r.first_seen, lastSeen: r.last_seen, fixedAt: r.fixed_at, updatedAt: r.updated_at,
   } : null
 
+/** Queue old requests before pruning. Autolearn can finish after this pass. */
+// One window for everything that drops history: the one the memory was created with (codex review j-20261206-c040d3).
+export function retention(mem, { days = mem.retentionDays ?? RETENTION_DAYS, autolearn, log = () => {} } = {}) {
+  for (const e of mem.episodes.pendingRequests({ days })) {
+    autolearn?.enqueue({ project: e.project, text: e.summary }, { recheck: true })
+  }
+  const report = mem.episodes.prune({ days })
+  log(`[retention] deleted ${report.deleted}, pending ${report.pending.length}`)
+  return report
+}
+
 /**
  * The memory over an open knowledge base (openKnowledge). Shares its
  * connection and its clock.
@@ -138,8 +156,9 @@ const toLesson = (r) =>
  * @param {object} [o]
  * @param {() => Date} [o.now]
  * @param {number} [o.episodesMax]
+ * @param {number} [o.retentionDays]
  */
-export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODES_MAX } = {}) {
+export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODES_MAX, retentionDays = RETENTION_DAYS } = {}) {
   const db = kb?.[DB]
   if (!db) throw new KnowledgeError('no-db', 'createMemory needs a knowledge base from openKnowledge')
   // Its tables exist only in schema 2, and opening never migrates.
@@ -197,15 +216,15 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
   }
 
   /** Candidates by any stem, then kept only if enough of the stems really are there. */
-  const similar = (table, text, project, { limit = 5, min = 0.5, fields, extra = '' } = {}) => {
+  const similar = (table, text, project, { limit = 5, min = 0.5, fields, extra = '', params = [], exactProject = false } = {}) => {
     const want = stems(text)
     const match = stemQuery(want)
     if (!match) return []
-    const scope = scopeList(projectOf(project))
+    const scope = exactProject ? [projectOf(project)] : scopeList(projectOf(project))
     const rows = all(
       `SELECT t.*, bm25(${table}_fts) AS rank FROM ${table}_fts JOIN ${table} t ON t.id = ${table}_fts.rowid
         WHERE ${table}_fts MATCH ? AND t.project IN (${marks(scope.length)})${extra} ORDER BY rank LIMIT ?`,
-      match, ...scope, cap(limit * 4, 80),
+      match, ...scope, ...params, cap(limit * 4, 80),
     )
     return rows
       .map((r) => ({ row: r, score: overlap(want, fields(r)) }))
@@ -220,7 +239,7 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
    * Record an event, inside the caller's transaction. The same kind and
    * summary for the same task within REPEAT_MS is the same event and is not
    * written again (the existing one is returned). Beyond episodesMax per
-   * project, the oldest go.
+   * project, the oldest eligible episodes go.
    */
   const insertEpisode = ({ project, taskId = null, kind, summary, detail = '', signature = null, outcome = null }) => {
     const p = projectOf(project)
@@ -230,18 +249,116 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
     const d = blank(detail, LONG)
     const sig = signature == null ? signatureOf(s) : blank(signature, 120)
     const since = new Date(now().getTime() - REPEAT_MS).toISOString()
+    const mark = isAutolearnMark({ kind, signature: sig, outcome }) ? sig : null
     const same = one(
-      'SELECT * FROM episodes WHERE project = ? AND kind = ? AND summary = ? AND task_id IS ? AND created_at >= ? ORDER BY id DESC LIMIT 1',
+      'SELECT * FROM episodes WHERE project = ? AND kind = ? AND summary = ? AND task_id IS ? AND created_at >= ? AND (? IS NULL OR signature = ?) ORDER BY id DESC LIMIT 1',
       p, kind, s, taskId, since,
+      mark, mark,
     )
     if (same) return toEpisode(same)
     const info = run(
       'INSERT INTO episodes (project, task_id, kind, summary, detail, signature, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       p, taskId, kind, s, d, sig, outcome == null ? null : blank(outcome, 40), stamp(),
     )
-    const over = one('SELECT COUNT(*) AS n FROM episodes WHERE project = ?', p).n - episodesMax
-    if (over > 0) run('DELETE FROM episodes WHERE id IN (SELECT id FROM episodes WHERE project = ? ORDER BY id LIMIT ?)', p, over)
+    const count = one('SELECT COUNT(*) AS n FROM episodes WHERE project = ?', p).n
+    const over = count - episodesMax
+    if (over > 0) {
+      const { deleted } = pruneEpisodes(retentionDays, { project: p, limit: over })
+      if (deleted < over) {
+        const day = stamp().slice(0, 10)
+        if (capWarningDays.get(db) !== day) {
+          capWarningDays.set(db, day)
+          console.warn(`[memory] episodes over cap ${count - deleted}, kept for the ${retentionDays}-day policy`)
+        }
+      }
+    }
     return toEpisode(one('SELECT * FROM episodes WHERE id = ?', Number(info.lastInsertRowid)))
+  }
+
+  const cutoff = (days) => new Date(now().getTime() - days * 86_400_000).toISOString()
+  const markKey = (e) => `${e.project}:${e.signature}`
+  const requestMarkKey = (e) => `${e.project}:${autolearnSignature(e.project, e.summary)}`
+  const autolearnMarks = () => new Set(all(
+    "SELECT project, signature FROM episodes WHERE kind = 'status' AND outcome = 'ok' AND signature GLOB 'autolearn:*'",
+  ).map(markKey))
+
+  const pruneEpisodes = (days, { project, limit = Infinity, analyze }) => {
+    const report = { deleted: 0, kept: { unanalysed: 0, referenced: 0, analyzer: 0 }, pending: [] }
+    const old = all(
+      `SELECT e.*, EXISTS (SELECT 1 FROM tasks t WHERE t.id = e.task_id)
+                 OR EXISTS (SELECT 1 FROM lessons l WHERE l.project = e.project AND l.signature = e.signature)
+                 AS referenced
+         FROM episodes e WHERE created_at < ? ${project === undefined ? '' : 'AND e.project = ?'}
+         ORDER BY ${project === undefined ? 'e.id' : 'e.created_at, e.id'}`,
+      cutoff(days), ...(project === undefined ? [] : [project]),
+    )
+    if (!old.length) return report
+    const marked = autolearnMarks()
+    const consider = (e, hasSurvivingRequest) => {
+      if (e.kind === 'request' && !marked.has(requestMarkKey(e))) {
+        report.pending.push(e.id)
+        report.kept.unanalysed++
+      // learn.mjs logs a knowledge id on candidate/conflict feedback. The knowledge
+      // related_id itself points to another knowledge row, never to an episode.
+      } else if (e.referenced || hasSurvivingRequest || (e.kind === 'feedback' && ['candidate', 'conflict'].includes(e.outcome))) {
+        report.kept.referenced++
+      } else if (analyze?.(toEpisode(e)) === 'keep') {
+        report.kept.analyzer++
+      } else {
+        report.deleted += run('DELETE FROM episodes WHERE id = ?', e.id).changes
+      }
+    }
+    const requests = () => all(
+      `SELECT project, summary FROM episodes WHERE kind = 'request' ${project === undefined ? '' : 'AND project = ?'}`,
+      ...(project === undefined ? [] : [project]),
+    )
+    // When enforcing the cap, consider already orphaned marks in order with other history.
+    const requestCounts = new Map()
+    if (project !== undefined && old.some(isAutolearnMark)) {
+      for (const e of requests()) {
+        const key = requestMarkKey(e)
+        requestCounts.set(key, (requestCounts.get(key) ?? 0) + 1)
+      }
+    }
+    const deferred = []
+    const marksByRequest = new Map()
+    for (const e of old) {
+      if (report.deleted >= limit) return report
+      if (isAutolearnMark(e)) {
+        if (project === undefined) {
+          deferred.push(e)
+          continue
+        }
+        const key = markKey(e)
+        if (requestCounts.get(key) > 0) {
+          if (!marksByRequest.has(key)) marksByRequest.set(key, [])
+          marksByRequest.get(key).push(e)
+          continue
+        }
+      }
+      const deleted = report.deleted
+      consider(e, false)
+      if (report.deleted > deleted && e.kind === 'request' && requestCounts.size) {
+        const key = requestMarkKey(e)
+        const remaining = requestCounts.get(key) - 1
+        requestCounts.set(key, remaining)
+        if (remaining === 0) {
+          for (const mark of marksByRequest.get(key) ?? []) {
+            if (report.deleted >= limit) return report
+            consider(mark, false)
+          }
+        }
+      }
+    }
+    // Keep completion evidence for any request that survives this pass.
+    if (deferred.length && report.deleted < limit) {
+      const surviving = new Set(requests().map(requestMarkKey))
+      for (const e of deferred) {
+        if (report.deleted >= limit) break
+        consider(e, surviving.has(markKey(e)))
+      }
+    }
+    return report
   }
 
   const episodes = {
@@ -263,12 +380,31 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
     },
 
     /** Past events like this text, in this project (and shared), best first. */
-    similar(text, { project = DEFAULT_PROJECT, limit = 5, kind = null } = {}) {
+    similar(text, { project = DEFAULT_PROJECT, limit = 5, kind = null, since = null, exactProject = false } = {}) {
       return similar('episodes', text, project, {
         limit,
         fields: (r) => `${r.summary} ${r.detail}`,
-        extra: kind && EPISODE_KINDS.includes(kind) ? ` AND t.kind = '${kind}'` : '',
+        exactProject,
+        extra: (kind && EPISODE_KINDS.includes(kind) ? ` AND t.kind = '${kind}'` : '') +
+          (since ? ' AND t.created_at >= ?' : ''),
+        params: since ? [since] : [],
       }).map((x) => ({ ...toEpisode(x.row), score: x.score }))
+    },
+
+    /** First outcome of this request, stopping at the next request in the same stream. */
+    outcomeFor(request) {
+      // Task outcomes carry the task ID. Unlinked turn episodes only have order
+      // to go by: look ahead at most 12 episodes and 10 minutes.
+      const linked = request.taskId != null
+      const window = linked ? '' : ' AND id <= ? AND created_at <= ?'
+      const bounds = linked ? [] : [request.id + 12, new Date(Date.parse(request.createdAt) + 600_000).toISOString()]
+      const row = one(
+        `SELECT * FROM episodes WHERE project = ? AND id > ?
+           AND (task_id IS ?${linked ? '' : " OR kind = 'request'"})${window}
+           AND kind IN ('request', 'result', 'error', 'feedback') ORDER BY id LIMIT 1`,
+        request.project, request.id, request.taskId, ...bounds,
+      )
+      return row?.kind === 'request' ? null : toEpisode(row)
     },
 
     /** How often a signature of this kind came up since `since`. */
@@ -289,10 +425,16 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
       )
     },
 
-    /** Drop episodes older than `days` (and beyond the cap). Returns how many went. Only on request. */
-    prune({ days = 180 } = {}) {
-      const before = new Date(now().getTime() - days * 86_400_000).toISOString()
-      return run('DELETE FROM episodes WHERE created_at < ?', before).changes
+    pendingRequests({ days = retentionDays } = {}) {
+      const before = cutoff(days)
+      const marked = autolearnMarks()
+      return all("SELECT * FROM episodes WHERE kind = 'request' AND created_at < ? ORDER BY id", before)
+        .filter((e) => !marked.has(requestMarkKey(e))).map(toEpisode)
+    },
+
+    /** Purge old history after checking extraction and the links used by schema 2. */
+    prune({ days = retentionDays, analyze } = {}) {
+      return tx(() => pruneEpisodes(days, { analyze }))
     },
 
     remove(id) {
@@ -500,11 +642,12 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
     },
 
     /** Skills whose conditions read like this text, in this project and shared, not retired. */
-    match(text, { project = DEFAULT_PROJECT, limit = 3 } = {}) {
+    match(text, { project = DEFAULT_PROJECT, limit = 3, confirmedOnly = false } = {}) {
       return similar('skills', text, project, {
         limit,
         fields: (r) => `${r.name} ${r.applies_when}`,
-        extra: " AND t.status <> 'retired'",
+        // A helper's unreviewed skill (memoryApi.mjs, source agent:/lead:) waits for review before the dialog sees it.
+        extra: confirmedOnly ? " AND t.status = 'verified'" : " AND t.status <> 'retired'" + (kb.schemaVersion >= 3 ? " AND (t.status = 'verified' OR (t.source NOT LIKE 'agent:%' AND t.source NOT LIKE 'lead:%'))" : ''),
       }).map((x) => ({ ...toSkill(x.row), score: x.score }))
     },
   }
@@ -516,7 +659,7 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
      * An error happened. The same signature in the same project is the same
      * lesson: it is counted again, not duplicated. Returns the lesson.
      */
-    record({ project, problem, conditions = '', signature = null, at = null }) {
+    record({ project, problem, conditions = '', signature = null, at = null, cause = '', fix = '', source = '', taskRef = '' }) {
       const p = projectOf(project)
       const pr = strict(problem, FIELD, 'problem', { required: true })
       const sig = signature == null ? signatureOf(pr) : tidy(signature).slice(0, 120)
@@ -526,13 +669,25 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
         const same = one('SELECT * FROM lessons WHERE project = ? AND signature = ?', p, sig)
         if (same) {
           run('UPDATE lessons SET occurrences = occurrences + 1, last_seen = ?, updated_at = ? WHERE id = ?', when, when, same.id)
+          if (taskRef && kb.schemaVersion >= 3) run('UPDATE lessons SET task_ref = ? WHERE id = ?', taskRef, same.id)
           return toLesson(one('SELECT * FROM lessons WHERE id = ?', same.id))
         }
         const info = run(
           'INSERT INTO lessons (project, signature, problem, conditions, first_seen, last_seen, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
           p, sig, pr, strict(conditions, FIELD, 'conditions'), when, when, when,
         )
-        return toLesson(one('SELECT * FROM lessons WHERE id = ?', Number(info.lastInsertRowid)))
+        const id = Number(info.lastInsertRowid)
+        if (cause || fix) {
+          run(
+            'UPDATE lessons SET cause = ?, cause_status = ?, fix = ?, fix_status = ? WHERE id = ?',
+            strict(cause, FIELD, 'cause'), cause ? 'hypothesis' : 'none',
+            strict(fix, LIMITS.answer + 'Правильно: '.length, 'fix'), fix ? 'hypothesis' : 'none', id,
+          )
+        }
+        if (source && kb.schemaVersion >= 3) {
+          run('UPDATE lessons SET source = ?, task_ref = ? WHERE id = ?', strict(source, FIELD, 'source'), taskRef, id)
+        }
+        return toLesson(one('SELECT * FROM lessons WHERE id = ?', id))
       })
     },
 
@@ -565,12 +720,13 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
      */
     setFix(id, fix, { provenance, verification = '', regressionTest = '' }) {
       const pv = provenanceOf(provenance)
-      const f = strict(fix, FIELD, 'fix', { required: true })
       const how = strict(verification, FIELD, 'verification')
       const verified = USER.has(pv) && Boolean(how)
       const at = stamp()
       return tx(() => {
-        needLesson(id)
+        const lesson = needLesson(id)
+        // An existing owner correction can be as long as a knowledge answer.
+        const f = strict(fix, fix === lesson.fix ? Math.max(FIELD, lesson.fix.length) : FIELD, 'fix', { required: true })
         run(
           'UPDATE lessons SET fix = ?, fix_status = ?, verification = ?, regression_test = ?, fixed_at = ?, updated_at = ? WHERE id = ?',
           f, verified ? 'verified' : 'hypothesis', how, strict(regressionTest, FIELD, 'regressionTest'), verified ? at : null, at, id,
@@ -599,13 +755,18 @@ export function createMemory(kb, { now = () => new Date(), episodesMax = EPISODE
     },
 
     /** Lessons about a problem like this text, in this project and shared. */
-    match(text, { project = DEFAULT_PROJECT, limit = 3 } = {}) {
+    match(text, { project = DEFAULT_PROJECT, limit = 3, confirmedOnly = false, includeAgentCandidates = false } = {}) {
       return similar('lessons', text, project, {
         limit,
+        // Retired lessons, and a helper's lesson whose fix nobody has verified yet, stay out of the dialog.
+        // The owner's review (memoryOwner.mjs «почему ты повторил ошибку») also sees helper candidates.
+        extra: (confirmedOnly ? " AND (t.fix_status = 'verified' OR t.fix = '')" : '') +
+          (kb.schemaVersion < 3 ? '' : includeAgentCandidates ? ' AND t.retired = 0'
+            : " AND t.retired = 0 AND (t.fix_status = 'verified' OR (t.source NOT LIKE 'agent:%' AND t.source NOT LIKE 'lead:%'))"),
         fields: (r) => `${r.problem} ${r.conditions}`,
       }).map((x) => ({ ...toLesson(x.row), score: x.score }))
     },
   }
 
-  return { kb, tasks, episodes, skills, lessons, now }
+  return { kb, tasks, episodes, skills, lessons, now, transaction: tx, retentionDays }
 }

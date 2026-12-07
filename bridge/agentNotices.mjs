@@ -111,7 +111,9 @@ export function noticeText(j) {
 /**
  * @param {{ hub: { call: Function }, intervalMs?: number, log?: (line: string) => void }} o
  */
-export function createAgentNotices({ hub, intervalMs = 4000, log = () => {} }) {
+export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onFinished = null }) {
+  /** jobs already handed to onFinished (a finished text task that carried memory refs) */
+  const finishedSeen = new Set()
   /** connected page sockets → the notice ids already sent on each */
   const sockets = new Map()
   /** id → text of what is pending now, as the hub last said */
@@ -164,6 +166,12 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {} }) {
         if (!/^j-\d{8}-[0-9a-f]{6}$/.test(j.id)) continue
         const id = j.id + (j.confirmation ? `-a${j.confirmation.code}` : j.workflowWait ? `-w${j.workflowStep}` : '')
         next.set(id, noticeText(j))
+        if (onFinished && j.status === 'done' && j.type === 'text' && j.memoryRefs?.length && !finishedSeen.has(j.id)) {
+          finishedSeen.add(j.id)
+          // The list may not carry the answer: read the job once, whole.
+          const full = typeof j.answer === 'string' ? j : (await hub.call('GET', `/api/jobs/${j.id}`)).body
+          if (full) onFinished(full)
+        }
         if (j.confirmation?.to) confirmationNotices.add(id)
       }
       for (const id of next.keys()) if (!pending.has(id)) log(`[agents] notice ${id}: pending`)

@@ -224,16 +224,35 @@ const Body = memo(function Body({ blade }: { blade: Blade }) {
   if (blade.kind === 'markup' && blade.html) {
     // Model-authored markup gets exactly the treatment panel markup gets.
     // There is one sanitiser, and this is it.
-    return (
-      <div
-        className="bl-markup p-body"
-        dangerouslySetInnerHTML={{ __html: sanitisePanelHtml(blade.html) }}
-      />
-    )
+    return <MarkupBody html={blade.html} />
   }
 
   return <p className="bl-note">Nothing to show.</p>
 })
+
+/**
+ * A written answer the owner asked for (a text, a spec, a prompt, code) comes as <pre class="hud-copy">: selectable,
+ * with one button that copies it whole (owner TZ 06.12.2026: written results ready to copy, never only spoken).
+ */
+function MarkupBody({ html }: { html: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [copied, setCopied] = useState(false)
+  const safe = useMemo(() => sanitisePanelHtml(html), [html])
+  const copyable = /class="[^"]*\bhud-copy\b/.test(safe)
+  const copy = useCallback(() => {
+    const blocks = [...(ref.current?.querySelectorAll('.hud-copy') ?? [])].map((el) => el.textContent ?? '')
+    void navigator.clipboard?.writeText(blocks.join('\n\n')).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    })
+  }, [])
+  return (
+    <>
+      {copyable && <button type="button" className="bl-copy" onClick={copy}>{copied ? 'Скопировано' : 'Копировать'}</button>}
+      <div ref={ref} className="bl-markup p-body" dangerouslySetInnerHTML={{ __html: safe }} />
+    </>
+  )
+}
 
 /* -------------------------------------------------------------------- card */
 

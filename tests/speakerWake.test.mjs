@@ -83,7 +83,13 @@ before(async () => {
     saved[k] = g[k]
   }
   // Vite itself needs the real timers while it starts.
-  server = await createServer({ configFile: false, root: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), logLevel: 'silent', server: { middlewareMode: true, hmr: false }, appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] } })
+  // The bridge path never falls back to speechSynthesis, even without TTS.
+  server = await createServer({ configFile: false, root: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), logLevel: 'silent', server: { middlewareMode: true, hmr: false }, appType: 'custom', optimizeDeps: { noDiscovery: true, include: [] },
+    define: {
+      'import.meta.env.VITE_BACKEND': JSON.stringify('direct'),
+      'import.meta.env.VITE_TTS_ENGINE': JSON.stringify('system'),
+    },
+  })
 
   g.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
   g.document = doc
@@ -225,10 +231,14 @@ test('a sentence whose end never fires is let go after the cap, not held for goo
   await reset()
   engine.hang = true
   const spk = tts.createSpeaker()
-  spk.push('Это предложение никогда не закончится. ')
-  await advance(QUIET - 1000)
-  assert.equal(held(), true)
   await advance(2000)
+  const started = tts.diag.started
+  spk.push('Это предложение никогда не закончится. ')
+  await advance(10) // the mock fires onstart
+  assert.equal(tts.diag.started, started + 1, 'sound started')
+  await advance(QUIET - 1)
+  assert.equal(held(), true)
+  await advance(1)
   assert.equal(held(), false)
   spk.cancel()
 })

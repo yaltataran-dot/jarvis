@@ -2766,3 +2766,116 @@ kbd {
   pointer-events: none;
 }
 .core-state--compact { --cs: 24.5%; }
+
+/* -- the control panel over the core (PanelOverlay.tsx) ---------------------- */
+
+/* The small button that puts it up: inside the top-right corner mark, clear of
+   the status line (which starts 92px in). The systems chip's metal and edge. */
+.panel-open {
+  position: absolute;
+  top: 34px;
+  right: 34px;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  pointer-events: auto;
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 3px;
+  background: linear-gradient(160deg, var(--metal-hi), var(--metal-lo));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 0 14px -6px var(--accent);
+  cursor: pointer;
+  transition: border-color 200ms ease, box-shadow 200ms ease;
+}
+.panel-open svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.4;
+}
+.panel-open:hover,
+.panel-open[aria-expanded='true'] {
+  border-color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 0 20px -4px var(--accent);
+}
+.panel-open:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+/* Narrower (the header's side padding drops to 46px at 900px): the status line reaches into the corner mark,
+   so the button sits on the corner itself, above it. */
+@media (max-width: 900px) {
+  .panel-open { top: 10px; right: 10px; width: 26px; height: 26px; }
+}
+
+/* The panel itself, over everything of his but the fault screen and the hands.
+   It comes up as a fade with a slight settle and goes the same way; once down
+   it is hidden (not removed), so it keeps its place for the next time. */
+.panel-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: #050a16;
+  opacity: 0;
+  transform: scale(0.985);
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 320ms ease,
+    transform 320ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    visibility 0s linear 320ms;
+}
+.panel-overlay[data-open='1'] {
+  opacity: 1;
+  transform: none;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    opacity 320ms ease,
+    transform 320ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    visibility 0s;
+}
+.panel-overlay__frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  .panel-overlay,
+  .panel-overlay[data-open='1'] { transform: none; transition: opacity 120ms linear, visibility 0s linear 120ms; }
+  .panel-overlay[data-open='1'] { transition: opacity 120ms linear, visibility 0s; }
+}
+
+/* A written answer to copy (owner TZ 06.12.2026): whole, selectable, with its own copy button. */
+.hud-copy {
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 0.75rem;
+  margin: 0;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 122, 0, 0.25);
+  border-radius: 6px;
+}
+.bl-copy {
+  position: sticky;
+  top: 0.4rem;
+  float: right;
+  z-index: 2;
+  margin: 0.4rem;
+  padding: 0.25rem 0.7rem;
+  font: inherit;
+  font-size: 12px;
+  color: #ffb066;
+  background: rgba(0, 0, 0, 0.6);
+  border: 1px solid rgba(255, 122, 0, 0.45);
+  border-radius: 4px;
+  cursor: pointer;
+}

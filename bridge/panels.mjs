@@ -44,6 +44,7 @@ styling and the row lands as unformatted text.
   .hud-video           a <video> player, full width of the panel
   .hud-embed           16:9 wrapper for an <iframe>; put the iframe inside it
   .hud-figure          an image or video with its .hud-caption grouped beneath
+  .hud-copy            on a <pre>: a written answer to copy whole (text, spec, prompt, code); a copy button appears
 
 PICTURES AND VIDEO — these work. Use them.
   - Images from the web render. Image-search results, article thumbnails,
@@ -316,6 +317,9 @@ the bytes — it does not know whether the user asked to read this or merely to
 see it, what is already on screen, or whether the point was the picture or the
 argument. You know those things. Overrule it whenever you have reason to.`
 
+/** Markup that carries a written result to copy (a <pre class="hud-copy">). */
+export const writtenResult = (html) => /class\s*=\s*["'][^"']*\bhud-copy(?![\w-])/i.test(String(html ?? ''))
+
 /**
  * @param {(panel: object) => void} emit - pushes the panel to the browser
  * @param {(blade: object) => void} emitBlade - pushes a blade to the browser
@@ -386,8 +390,8 @@ export function displayServer(emit, emitBlade, { mayShow = () => true, onRefused
           title: String(args.title ?? '').trim() || 'DISPLAY',
           kind: 'markup',
           html: args.html,
-          size: args.slot === 'wide' ? 'wide' : 'compact',
-          hold: args.hold ?? 'turn',
+          size: writtenResult(args.html) ? 'tall' : args.slot === 'wide' ? 'wide' : 'compact',
+          hold: writtenResult(args.html) ? 'sticky' : args.hold ?? 'turn',
         })
         return { content: [{ type: 'text', text: 'On screen.' }] }
       }),
@@ -426,8 +430,10 @@ export function displayServer(emit, emitBlade, { mayShow = () => true, onRefused
           // A reading column for anything meant to be read, a broad frame for
           // anything meant to be looked at. Getting this wrong is the difference
           // between an article you can follow and one in a letterbox.
-          size: args.size ?? (kind === 'article' ? 'tall' : 'wide'),
-          hold: args.hold ?? 'turn',
+          size: args.size ?? (kind === 'article' || writtenResult(args.html) ? 'tall' : 'wide'),
+          // A written result (hud-copy) stays until replaced or closed: the owner's next word — «спасибо», «стоп» —
+          // took the whole ТЗ off the screen at the live check, 07.12.2026.
+          hold: kind === 'markup' && writtenResult(args.html) ? 'sticky' : args.hold ?? 'turn',
         }
         emitBlade(blade)
         return { content: [{ type: 'text', text: `Open on the blades as "${blade.title}".` }] }

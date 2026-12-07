@@ -231,6 +231,23 @@ type State = {
   /** The Юг-Трансфер page this tab is leaving for (the fade is up); null otherwise. */
   projectGoing: string | null
   /**
+   * The control panel over his core (PanelOverlay): whether it is up, whether
+   * its frame exists yet (it is made on the first open and kept, so the panel
+   * keeps its place and its sign-in), the section asked for last (a new `seq`
+   * each time, so the same section asked twice is sent twice) and the section
+   * the panel says it is on.
+   */
+  panel: {
+    open: boolean
+    made: boolean
+    target: { path: string; tab: string | null; seq: number } | null
+    at: { path: string; tab: string | null } | null
+    /** The panel's frame said it is up (its `ready`): commands reach it from now on. */
+    ready: boolean
+    /** Whether the panel is signed in, as its last `route` said; null before it said. */
+    signedIn: boolean | null
+  }
+  /**
    * Another JARVIS — a tab activated later, his own page or the panel's
    * emblem — has the microphone (micOwner.ts); this one is not listening.
    */
@@ -286,6 +303,13 @@ type State = {
   setLink: (l: 'ok' | 'reconnecting' | 'down') => void
   setLinkNote: (n: string | null) => void
   setProjectGoing: (url: string | null) => void
+  /** Puts the panel up, at a section (and a tab of it) when one is named. */
+  openPanel: (to?: { path: string; tab: string | null }) => void
+  closePanel: () => void
+  /** Where the panel says it is, from its own messages. */
+  setPanelAt: (at: { path: string; tab: string | null } | null, signedIn?: boolean | null) => void
+  /** The panel's frame said it is up. */
+  setPanelReady: () => void
   setMicElsewhere: (elsewhere: boolean) => void
   setConnected: (c: string[]) => void
   pushTurn: (t: Turn) => void
@@ -313,6 +337,7 @@ export const useStore = create<State>((set) => ({
   link: 'ok',
   linkNote: null,
   projectGoing: null,
+  panel: { open: false, made: false, target: null, at: null, ready: false, signedIn: null },
   micElsewhere: false,
   connected: [],
   voice: '',
@@ -399,6 +424,18 @@ export const useStore = create<State>((set) => ({
   setLink: (link) => set({ link }),
   setLinkNote: (linkNote) => set({ linkNote }),
   setProjectGoing: (projectGoing) => set({ projectGoing }),
+  openPanel: (to) =>
+    set((s) => ({
+      panel: {
+        ...s.panel,
+        open: true,
+        made: true,
+        target: to ? { path: to.path, tab: to.tab, seq: (s.panel.target?.seq ?? 0) + 1 } : s.panel.target,
+      },
+    })),
+  closePanel: () => set((s) => (s.panel.open ? { panel: { ...s.panel, open: false } } : {})),
+  setPanelAt: (at, signedIn) => set((s) => ({ panel: { ...s.panel, at, ...(signedIn === undefined ? {} : { signedIn }) } })),
+  setPanelReady: () => set((s) => (s.panel.ready ? {} : { panel: { ...s.panel, ready: true } })),
   setMicElsewhere: (micElsewhere) => set({ micElsewhere }),
   setConnected: (connected) => set({ connected }),
   pushTurn: (turn) => set((s) => ({ turns: [...s.turns.slice(-40), turn] })),

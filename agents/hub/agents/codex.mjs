@@ -12,12 +12,15 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, copyFileSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { acquireProfileLock } from './profileLock.mjs'
+import { AUTH_RE as CODE_AUTH_RE, LIMIT_RE as CODE_LIMIT_RE } from './limits.mjs'
 
 const HOME = resolve(process.env.CODEX_AGENT_DIR || './data/codex')
 const CODEX_HOME = join(HOME, 'home')
 const WORK = join(HOME, 'work')
 const BIN = process.env.CODEX_BIN || 'codex'
 const TIMEOUT_MS = Number(process.env.CODEX_TASK_TIMEOUT_MS || 300_000)
+/** A development task takes longer than a picture. */
+const CODE_TIMEOUT_MS = Number(process.env.CODEX_CODE_TIMEOUT_MS || 1_200_000)
 
 const LIMIT_RE = /usage limit|rate.?limit|too many requests|\b429\b|quota|try again (in|at|after)|limit (reached|exceeded)/i
 const AUTH_RE = /\b401\b|\b403\b|unauthori[sz]ed|not logged in|log ?in again|sign in again|token.*(expired|invalid|revoked)|refresh token/i
@@ -73,8 +76,10 @@ export const codex = {
   id: 'codex',
   title: 'Codex (ChatGPT Plus)',
   role: 'executor',
-  capabilities: ['images'],
-  delegation: ['images'],
+  capabilities: ['images', 'code'],
+  delegation: ['images', 'code'],
+  /** Without asking Codex: is there a sign-in at all (a refused one puts it on hold in the hub). */
+  canRun: () => existsSync(join(CODEX_HOME, 'auth.json')),
   async status() {
     const loggedIn = existsSync(join(CODEX_HOME, 'auth.json')) ? await loginStatus() : false
     return { loggedIn, auth: 'chatgpt-plus', apiKey: false }
@@ -156,6 +161,80 @@ export const codex = {
             text = readFileSync(last, 'utf8').slice(0, 20_000)
             unlinkSync(last)
           } catch {}
+          resolve({ ok: true, seconds, usage, text })
+        })
+      })
+    } finally {
+      lock.release()
+    }
+  },
+  /**
+   * A task of the lead developer (Claude): code, a fix, a test run, a review or research, in the job's own folder — a copy of
+   * only the files Claude gave. Codex's sandbox: workspace-write (its folder only, no network for commands) or read-only.
+   * @param {{prompt: string, work: string, last: string, readOnly?: boolean}} task
+   * @returns {Promise<{ok: true, seconds: number, usage: any, text: string} | {ok: false, kind: string, error: string, detail?: string}>}
+   */
+  async code(task, ctx = {}) {
+    const lock = acquireProfileLock(HOME)
+    if (!lock) return { ok: false, kind: 'busy', error: 'Codex уже занят другим процессом.' }
+    try {
+      const started = Date.now()
+      return await new Promise((resolve) => {
+        const child = spawn(
+          BIN,
+          ['exec', '--json', '--ephemeral', '-s', task.readOnly ? 'read-only' : 'workspace-write', '--skip-git-repo-check', '-C', task.work, '-o', task.last, '-'],
+          { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true, cwd: task.work },
+        )
+        const killTree = (sig) => {
+          try {
+            process.kill(-child.pid, sig)
+          } catch {
+            try {
+              child.kill(sig)
+            } catch {}
+          }
+        }
+        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
+        let events = ''
+        let err = ''
+        child.stdout.on('data', (d) => {
+          if (events.length < 4_000_000) events += d
+        })
+        child.stderr.on('data', (d) => {
+          if (err.length < 200_000) err += d
+        })
+        child.stdin.end(task.prompt)
+        let timedOut = false
+        const limitMs = task.timeoutMs ?? CODE_TIMEOUT_MS
+        const timer = setTimeout(() => {
+          timedOut = true
+          killTree('SIGKILL')
+        }, limitMs)
+        child.on('error', (e) => {
+          clearTimeout(timer)
+          resolve({ ok: false, kind: 'failed', error: `Не удалось запустить Codex: ${e.message}` })
+        })
+        child.on('close', (code, sig) => {
+          clearTimeout(timer)
+          const seconds = Math.round((Date.now() - started) / 100) / 10
+          let failures = ''
+          let usage = null
+          for (const line of events.split('\n')) {
+            try {
+              const j = JSON.parse(line)
+              if (j.type === 'error' || j.type === 'turn.failed') failures += ` ${JSON.stringify(j.error ?? j.message ?? j)}`
+              if (j.type === 'turn.completed') usage = j.usage ?? null
+            } catch {}
+          }
+          const bad = `${failures} ${code === 0 ? '' : err}`.slice(-4000)
+          let text = ''
+          try {
+            text = readFileSync(task.last, 'utf8').slice(0, 60_000)
+          } catch {}
+          if (timedOut) return resolve({ ok: false, kind: 'timeout', error: `Codex не уложился в ${Math.round(limitMs / 60000)} мин, задача остановлена.`, text })
+          if (CODE_LIMIT_RE.test(bad)) return resolve({ ok: false, kind: 'limit', error: 'Codex: достигнут лимит подписки ChatGPT Plus.', detail: bad, text })
+          if (CODE_AUTH_RE.test(bad)) return resolve({ ok: false, kind: 'unauthorized', error: 'Вход Codex в ChatGPT отклонён: нужна повторная авторизация.', detail: bad })
+          if (code !== 0) return resolve({ ok: false, kind: 'failed', error: `Codex завершился с кодом ${code ?? sig}. ${bad.trim().slice(-300)}`, text })
           resolve({ ok: true, seconds, usage, text })
         })
       })

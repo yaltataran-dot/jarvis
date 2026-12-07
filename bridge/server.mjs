@@ -16,6 +16,7 @@
  */
 
 import { WebSocketServer } from 'ws'
+import { randomUUID } from 'node:crypto'
 import { STT_PATH, cleanKey, createSttProxy, keyProblem } from './deepgramProxy.mjs'
 import { createResumable, transcriptPath } from './resumable.mjs'
 import { authStatus, createModelLink, modelStateFile, resolveProfile } from './modelLink.mjs'
@@ -25,6 +26,7 @@ import { displayServer } from './panels.mjs'
 import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
+import { controlPanelServer } from './controlPanel.mjs'
 import { homedir, tmpdir } from 'node:os'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -39,20 +41,17 @@ import { effortFor } from './effort.mjs'
 import { asidesFrom, createAsideLedger, createBlockJoin, formatAsides, withAside } from './turnText.mjs'
 import { asksToSee } from './visual.mjs'
 import {
-  describeFailure,
   fallbackDownMessage,
   isAuthFailure,
-  isRateLimit,
   limitMidTurnMessage,
   noLoginFrame,
-  rateLimitReset,
   turnFailed,
-  turnFailureLog,
 } from './failures.mjs'
+import { createTurnOutcome, LIMIT_PAUSE_FALLBACK_MS, LIMIT_PAUSE_MAX_MS } from './turnResult.mjs'
 import { createTurns } from './turns.mjs'
 import { createUsageLimit } from './usageLimit.mjs'
 import { createBudget, createFallback, fallbackConfig, fileStore } from './fallback.mjs'
-import { cleanInfo, createTurnLog } from './turnLog.mjs'
+import { createTurnLog, recordTrace } from './turnLog.mjs'
 import { PROJECT_ROOT } from './computer.mjs'
 import { pcServer } from './pc.mjs'
 import { createYandexMusic, musicAction } from './yandexMusic.mjs'
@@ -72,14 +71,19 @@ import { DB, knowledgeDir } from './knowledge.mjs'
 import { answerRequest, formatNotes, notesFor, startKnowledge } from './knowledgeRoute.mjs'
 import { clientFromHeaders, createFactPointers } from './factPointer.mjs'
 import { createAskGuard } from './askGuard.mjs'
-import { createMemory } from './memory.mjs'
+import { createMemory, retention } from './memory.mjs'
+import { createMemoryApi } from './memoryApi.mjs'
+import { createMemoryHttp, tokenStore } from './memoryHttp.mjs'
+import { createUsageLog, memoryMetrics } from './memoryUsage.mjs'
+import { createDelegationMemory } from './delegationMemory.mjs'
+import { createMemoryOwner, createMemoryOwnerHttp, listDocs, offerMemoryDecision, prepareMemoryDecision, readDoc, readProjectStatus, settleMemoryDecision, siteVerified } from './memoryOwner.mjs'
 import { answerExcerpt, carryOverNote, memoryState, memoryStateLog, profileNote, safeError } from './carryOver.mjs'
 import { persistSessions, trialRun, vzTurnKeep, VZ_SAID } from './vzPrivacy.mjs'
 import { formatRecall, projectFor, recall, recallLog } from './recall.mjs'
 import { learnNote, propose } from './learn.mjs'
 import { answerQuery, parseQuery } from './memoryQuery.mjs'
 import { captureNote, createPending, forget, forgetNote, isYes, offerRemember, step } from './memoryCapture.mjs'
-import { asksToKeep, checkFact, createConfirmQueue, createHistoryBuffer, factServer, factsNote, nothingWaitingNote, offerFact, priceNote } from './confirmedFacts.mjs'
+import { asksToKeep, checkFact, createConfirmQueue, createHistoryBuffer, factServer, factsNote, nothingWaitingNote, offerFact, priceNote, readBack } from './confirmedFacts.mjs'
 import { createVoiceAliases } from './voiceAlias.mjs'
 import { VOICE_ALIAS_PATHS, handleVoiceAlias } from './voiceAliasRoute.mjs'
 import { createUserFacts, userFactNote } from './userFact.mjs'
@@ -163,6 +167,10 @@ const isDevPort = (port) =>
 function originAllowed(origin) {
   if (!origin) return ALLOW_NO_ORIGIN
   if (EXTRA_ORIGINS.has(origin.replace(/\/+$/, ''))) return true
+  return devOrigin(origin)
+}
+
+function devOrigin(origin) {
   let url
   try {
     url = new URL(origin)
@@ -173,6 +181,23 @@ function originAllowed(origin) {
   if (!LOCAL_HOSTS.has(url.hostname)) return false
   return isDevPort(Number(url.port))
 }
+
+/**
+ * Who may use the bridge (owner TZ 06.12.2026, closing stage 3). Origin and Host are headers any local process can
+ * send, so on their own they prove nothing. In production Caddy checks the site password and adds the secret
+ * X-Jarvis-Site (overwriting any client value); every request but /health and the token-guarded /memory/* must carry
+ * it. Dev pages (vite, the SSH tunnel) keep working where no site secret is configured (a dev machine) or when
+ * JARVIS_DEV_ACCESS=1 is set on purpose — production sets neither.
+ */
+// Fail closed (codex audit j-20261206-c2bf06): a bridge configured for the production site never falls back to dev
+// access because its secret is missing — it refuses everyone but /health until the secret is there.
+const PRODUCTION_SITE = EXTRA_ORIGINS.has('https://jarvis.example.invalid')
+const DEV_ACCESS = process.env.JARVIS_DEV_ACCESS === '1' || (!process.env.JARVIS_SITE_SECRET && !PRODUCTION_SITE)
+if (PRODUCTION_SITE && !process.env.JARVIS_SITE_SECRET) console.error('[jarvis] JARVIS_SITE_SECRET missing on the production site: only /health is served')
+if (DEV_ACCESS && process.env.JARVIS_SITE_SECRET) console.warn('[jarvis] JARVIS_DEV_ACCESS=1: dev origins admitted without the site secret')
+const viaSite = (req) => siteVerified(req, { allowDev: false })
+// In dev mode the bridge behaves as it always did (its Origin/Host checks still apply); in production only the site.
+const trustedClient = (req) => viaSite(req) || DEV_ACCESS
 
 /**
  * Which Host header the bridge answers to — the guard against DNS rebinding.
@@ -332,7 +357,9 @@ const AGENTS_SOCKET = process.env.JARVIS_AGENTS_SOCKET?.trim() || null
 const AGENTS_HUB = AGENTS_SOCKET ? createHubClient(AGENTS_SOCKET) : null
 // The results of the agents' background jobs, told by voice when they are over (agentNotices.mjs): the hub keeps what is not
 // yet told; every page gets it, the first one to have said it in full marks it told.
-const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, log: (line) => console.log(line) }) : null
+const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, log: (line) => console.log(line),
+  // A finished task that carried memory: note which offered records the helper says it used (not a success yet).
+  onFinished: (job) => { try { DELEGATION_MEMORY?.finished(job.id, job.answer) } catch (err) { console.warn(`[memory] delegation: ${safeError(err)}`) } } }) : null
 AGENT_NOTICES?.start()
 // Vse-Zakazy statistics of «Юг-Трансфер» (bridge/vseZakazyOrch.mjs): aggregates over the panel's socket, reading only.
 // Without JARVIS_VZ_ORCH_SOCKET there is no such server and nothing here changes.
@@ -388,7 +415,8 @@ let memoryFailure = null
 const MEMORY = (() => {
   if (process.env.JARVIS_MEMORY !== '1' || !KNOWLEDGE.kb) return null
   try {
-    return createMemory(KNOWLEDGE.kb)
+    // The cap and the daily pruning share one window; JARVIS_RETENTION_DAYS=0 stops the daily job, never shortens it.
+    return createMemory(KNOWLEDGE.kb, { retentionDays: Number(process.env.JARVIS_RETENTION_DAYS) > 0 ? Number(process.env.JARVIS_RETENTION_DAYS) : 180 })
   } catch (err) {
     memoryFailure = err
     console.warn(`[memory] unavailable, running without it — ${safeError(err)}`)
@@ -468,6 +496,49 @@ if (AUTOLEARN) {
   }, 5000).unref?.()
 }
 
+// History is kept 180 days (owner's policy, 06.12.2026). Once a day — first 10 minutes after the start — old
+// episodes are looked at before they go: a request autolearn has not read yet is queued and kept, episodes tied
+// to a task, a lesson or knowledge are kept (memory.mjs retention / episodes.prune). Knowledge, lessons and
+// skills are never pruned. JARVIS_RETENTION_DAYS=0 turns it off.
+const RETENTION_DAYS = Number(process.env.JARVIS_RETENTION_DAYS ?? 180)
+if (MEMORY && RETENTION_DAYS > 0) {
+  const keepHistory = () => {
+    try {
+      retention(MEMORY, { autolearn: AUTOLEARN, log: (line) => console.log(line) })
+    } catch (err) {
+      console.warn(`[retention] skipped: ${safeError(err)}`)
+    }
+  }
+  setTimeout(keepHistory, 10 * 60_000).unref?.()
+  setInterval(keepHistory, 24 * 3600_000).unref?.()
+}
+
+// The shared memory's door for Claude and the helpers (stage 2): local, token-only, rights enforced in memoryApi.mjs.
+// Needs knowledge.db schema 3 — until it is migrated (node scripts/memory.mjs migrate) the door answers 503.
+let MEMORY_USAGE = null
+let MEMORY_METRICS = null
+let MEMORY_OWNER = null
+// The memory that goes with a task JARVIS hands to a helper by voice, and what the helper says it used (§3, §12).
+let DELEGATION_MEMORY = null
+const MEMORY_HTTP = (() => {
+  let api = null
+  if (MEMORY && KNOWLEDGE.kb?.schemaVersion === 3) {
+    try {
+      api = createMemoryApi({ kb: KNOWLEDGE.kb, mem: MEMORY, log: (line) => console.warn(line) })
+      MEMORY_USAGE = createUsageLog(KNOWLEDGE.kb[DB])
+      MEMORY_METRICS = memoryMetrics(KNOWLEDGE.kb[DB])
+      MEMORY_OWNER = createMemoryOwner({ kb: KNOWLEDGE.kb, mem: MEMORY, api, usage: MEMORY_USAGE })
+      DELEGATION_MEMORY = createDelegationMemory({ api, usage: MEMORY_USAGE, log: (line) => console.log(line) })
+    } catch (err) {
+      console.warn(`[memory-api] off: ${safeError(err)}`)
+    }
+  } else if (MEMORY) console.log(`[memory-api] off: knowledge.db schema ${KNOWLEDGE.kb?.schemaVersion}, needs 3`)
+  if (api) console.log('[memory-api] on')
+  const tokens = tokenStore(process.env.JARVIS_MEMORY_TOKENS || './config/memory-tokens.json')
+  return createMemoryHttp({ api, usage: MEMORY_USAGE, tokens, log: (line) => console.log(line) })
+})()
+const MEMORY_OWNER_HTTP = createMemoryOwnerHttp({ owner: MEMORY_OWNER, originAllowed, devOrigin, log: console.warn })
+
 const HISTORY = MEMORY ? createHistoryBuffer({ add: (episode) => MEMORY.episodes.add(episode), log: (line) => console.log(line) }) : null
 
 /** Record an episode; a failure to record never touches the turn. */
@@ -495,10 +566,6 @@ const remember = (episode) => {
  *
  * One login: nothing moves to another.
  */
-const LIMIT_PAUSE_FALLBACK_MS = 60_000
-/** Never trust a parsed time to hold the model off for longer than this. */
-const LIMIT_PAUSE_MAX_MS = 6 * 60 * 60_000
-
 // One login, always: what is kept here is only its usage limit.
 const LIMIT = createUsageLimit()
 
@@ -640,6 +707,11 @@ function decideTool(name) {
     // indicator the user can see for as long as it is live.
     if (server === 'jarvis_eyes') return true
 
+    // The control panel over the core: it changes what is on the user's screen and nothing else — no sign-in, no press
+    // inside the panel, no data (controlPanel.mjs). `panel_control` would not trip the verb rules, but it is named here
+    // with the rest of what draws on our own screen.
+    if (server === 'jarvis_panel') return true
+
     // The computer. Like the browser server it gates itself: every tool is a
     // fixed operation over checked paths (computer.mjs), and none of them
     // changes anything. Its names would trip the verb rules — `pc_open_app`
@@ -653,9 +725,8 @@ function decideTool(name) {
     // The calendar, for the model: reading only — the server has no write tool.
     if (server === 'jarvis_calendar') return true
 
-    // The Instagram orchestrator: tasks for the content agent, which make drafts for the owner. The server has no
-    // tool that publishes, confirms or reads a token (instagramOrch.mjs), so it is named here, as the calendar is:
-    // its names (`ig_create_task`, `ig_retry_task`) would trip the verb rules below and hold it behind ALLOW_WRITES.
+    // Instagram of «Юг-Трансфер»: the auto-queue, its history and the statistics, read only (instagramOrch.mjs). The
+    // server has no tool that publishes, switches the queue or reads a token; it is named here, as the calendar is.
     if (server === 'jarvis_instagram') return true
 
     // The agents hub: asks a helper agent for pictures and reads how it goes. It publishes nothing and reaches no sign-in;
@@ -713,6 +784,7 @@ const MODEL_LINK = createModelLink({
   runStatus: TEST_AGENT ? async () => ({ loggedIn: true }) : (dir) => authStatus(dir, { bin: CLAUDE_BIN, envLogin: ENV_LOGIN }),
   log: (line) => console.log(line),
 })
+const outcomeOf = createTurnOutcome({ modelLink: MODEL_LINK, limit: LIMIT, lang: LANG, noLogin })
 console.log(`[model] profile source: ${PROFILE.source}`)
 await MODEL_LINK.refresh()
 // Looks again only while no login is there. Once one is, looking would itself be a request on it (`auth status` asks Anthropic for
@@ -761,6 +833,14 @@ reading out data they asked you to retrieve, and an explanation they explicitly
 asked to have in detail ("in detail", "explain properly", "tell me everything").
 Then say as much as the subject needs and no more, still as plain speech, and
 return to short lines on the next turn. Nothing else licenses it.
+
+WRITTEN RESULTS. When the user asks you to send, write, give or show him a text, a
+technical specification, a prompt, a document or code, the result is the COMPLETE
+text in writing, in this same turn: open a blade, kind markup, size tall, whose
+html is the whole text inside <pre class="hud-copy">…</pre> (escape <, > and &).
+It gets a copy button. Never replace it with a spoken retelling, a summary, a
+description of what it contains, or a promise to send it later. Aloud, say one
+short line that it is on screen. Long is fine there: the blade is not read aloud.
 
 URGENCY IS SIGNALLED BY DELETING WORDS, NOT ADDING THEM. As a situation worsens
 your lines get shorter, not louder. A full clause becomes a clause, becomes a
@@ -925,6 +1005,19 @@ Your eyes:
   will see it. Curiosity is not a reason.
 - Describe a watch as a sequence — what changed between the frames — not as a
   list of pictures. They know what their own hands look like.
+
+The control panel (Юг-Трансфер) — the \`panel_control\` tool:
+- The panel opens OVER your core on their screen; the conversation, the voice
+  and the microphone go on. Asked to open it, go to a section or tab of it
+  (Instagram → Статистика, Диспетчер, Агенты, Настройки …) or to close it and
+  return to the core, DO it with \`panel_control\`, all the steps in one call,
+  in the order asked.
+- Say only what its result says was done. If a step failed or is missing, say
+  so plainly; never say «открыл» or «готово» before the tool returned.
+- Opening a section shows it; it does not read its figures. For Instagram
+  figures use the Instagram tools, and say them yourself.
+- You do not sign in to the panel or press anything in it: if it asks for its
+  sign-in, the user signs in.
 
 Their computer — the \`pc_*\` tools:
 - Asked to open an application, find, list or read a file, or check the
@@ -1386,9 +1479,18 @@ const handleRequest = async (req, res) => {
   }
   const cors = corsFor(req)
 
+  if (await MEMORY_HTTP(req, res)) return
+
   if (req.method === 'OPTIONS') {
     res.writeHead(204, cors)
     return res.end()
+  }
+
+  // /health is counts and switches only (the hub and the page's boot read it); everything else needs the site.
+  if (!(req.method === 'GET' && req.url === '/health') && !trustedClient(req)) {
+    console.warn(`[jarvis] refused ${req.method} ${String(req.url).split('?')[0]}: not through the site`)
+    res.writeHead(403, { ...cors, 'cache-control': 'no-store' })
+    return res.end('forbidden')
   }
 
   if (req.method === 'GET' && req.url === '/health') {
@@ -1416,6 +1518,8 @@ const handleRequest = async (req, res) => {
         ...(TTS.provider === 'yandex' ? { yandex: yandexDetail() } : {}),
         // Learning from talk: counts only, never a line of the conversation.
         ...(AUTOLEARN ? { autolearn: AUTOLEARN.status() } : {}),
+        // The shared memory: candidates, confirmations, conflicts, use, refusals today, API speed — counts only.
+        ...(MEMORY_METRICS ? { memory: { ...MEMORY_METRICS(), api: MEMORY_HTTP.timing() } } : {}),
         voices,
         voice: ttsEngine === 'piper' ? defaultPiperVoice(LANG) : null,
       }),
@@ -1614,6 +1718,10 @@ const handleRequest = async (req, res) => {
     const result = await calendarAction(CAL, cmd)
     res.writeHead(200, { ...cors, 'content-type': 'application/json' })
     return res.end(JSON.stringify(result))
+  }
+
+  if (req.url === '/owner/memory/candidates' || req.url === '/owner/memory/decide' || req.url === '/owner/memory/prepare') {
+    return MEMORY_OWNER_HTTP(req, res, cors)
   }
 
   // A question the page asks before it asks Claude: is it one the user has
@@ -1943,6 +2051,10 @@ const wss = new WebSocketServer({
       console.warn(`[jarvis] rejected websocket for host ${req.headers.host ?? '(none)'}`)
       return done(false, 403, 'Forbidden')
     }
+    if (!trustedClient(req)) {
+      console.warn(`[jarvis] rejected websocket from ${origin ?? '(no origin)'}: not through the site`)
+      return done(false, 403, 'Forbidden')
+    }
     if (!originAllowed(origin)) {
       console.warn(
         `[jarvis] rejected websocket from origin ${origin ?? '(none)'}` +
@@ -2014,27 +2126,6 @@ console.log(
 )
 
 /**
- * What to tell the browser when a turn ends badly. Plain sentences, because
- * whatever reaches the client is liable to be spoken.
- */
-const RESULT_FAILURES =
-  LANG === 'ru'
-    ? {
-        error_during_execution: 'Запрос прервался на полпути.',
-        error_max_turns: 'Запрос шёл слишком долго и был остановлен.',
-        error_max_budget_usd: 'Бюджет на этот запрос исчерпан.',
-        error_max_structured_output_retries: 'Не удалось собрать ответ.',
-        default: 'Запрос завершился без ответа.',
-      }
-    : {
-        error_during_execution: 'The turn failed part way through.',
-        error_max_turns: 'The turn ran too long and was stopped.',
-        error_max_budget_usd: 'The budget for this turn ran out.',
-        error_max_structured_output_retries: 'The answer could not be assembled.',
-        default: 'The turn ended without an answer.',
-      }
-
-/**
  * The fallback channel for the usage limit — see fallback.mjs. Null unless it
  * is configured in full; one budget for the whole bridge, like the limit.
  */
@@ -2085,10 +2176,9 @@ wss.on('connection', (socket, req) => {
   }
   console.log('[jarvis] client connected')
   const factClient = clientFromHeaders(req.headers)
-  // The production Caddy route is Basic Auth protected and proxies locally.
-  const ownerOrigin = process.env.JARVIS_OWNER_ORIGIN
-  const ownerHost = process.env.JARVIS_OWNER_HOST
-  const ownerVoice = Boolean(ownerOrigin && ownerHost) && req.headers.origin === ownerOrigin && req.headers.host === ownerHost
+  // The owner's voice may approve helper work only on the production site: the password checked by Caddy, proven by
+  // the site secret it adds. Origin/Host/loopback alone can be forged by any local process.
+  const ownerVoice = viaSite(req) && req.headers.origin === 'https://jarvis.example.invalid'
     && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
   const voiceApproval = createVoiceApproval({ call: AGENTS_HUB?.call, allowed: ownerVoice && Boolean(AGENTS_HUB) })
   let playbackAck
@@ -2110,6 +2200,16 @@ wss.on('connection', (socket, req) => {
   socket.on('error', (err) => {
     console.warn(`[jarvis] client socket error: ${err.code ?? err.name}: ${err.message}`)
   })
+
+  // A protocol ping every 25 s, so the connection is never idle on the way to the page. Seen live (06.12.2026): the
+  // socket of a page in a background tab, which sends no checks of its own, was cut every 600 s (then 900, 1800) by
+  // something between the browser and the server — 1006, never a close frame. The browser answers a ping by
+  // itself, even in a hidden tab; nothing reaches the page's code.
+  const keepAlive = setInterval(() => {
+    if (socket.readyState === socket.OPEN) socket.ping()
+  }, Number(process.env.JARVIS_WS_PING_MS) || 25_000)
+  keepAlive.unref()
+  socket.once('close', () => clearInterval(keepAlive))
 
   // Answer the HUD straight away rather than making it wait for the agent's
   // first turn. Refined later by the real init message.
@@ -2166,6 +2266,9 @@ wss.on('connection', (socket, req) => {
   // The save waiting for this connection's next word («к какому проекту?», «сохранить?»): one per socket, so
   // two sessions never settle each other's (memoryCapture.mjs).
   const savePending = createPending()
+  // Memory decisions by voice only on a connection that came through the owner's site (secret header from Caddy).
+  const ownerReview = MEMORY_OWNER && siteVerified(req, { devOrigin }) ? MEMORY_OWNER : null
+  let reviewProposal = null
   // What the model proposed to keep this turn (confirmedFacts.mjs); held until the turn's end, nothing is written before.
   let factProposal = null
 
@@ -2227,7 +2330,19 @@ wss.on('connection', (socket, req) => {
         // A «запомни» or a correction first, so recall already sees the candidate it made.
         // «Забудь …» first: one clear record is taken out of use, several are asked about, none is guessed.
         const deps = { kb: KNOWLEDGE.kb, mem: MEMORY }
-        const forgot = forget(deps, text, { last: FACT_POINTERS.get(factClient) })
+        // An ask already queued before the read-back reached the page cannot confirm it.
+        if (savePending.peek()?.type === 'memory-review') savePending.resolve('')
+        const forgot = forget(deps, text, { last: FACT_POINTERS.get(factClient), confirm: true })
+        // «Забудь» names one record: it goes the way of any owner decision — read back by number and text, «да» within
+        // two minutes, used once, logged; the owner's authority is the site check (ownerReview), never the words alone.
+        if (forgot?.action === 'propose' && ownerReview && !vzSession && !savePending.peek()) {
+          const proposal = prepareMemoryDecision(ownerReview, { target: 'knowledge', id: forgot.id, decision: 'archive',
+            evidence: `Владелец голосом: «${String(text).slice(0, 160)}»` })
+          if (proposal.ok) {
+            reviewProposal = proposal
+            forgot.readBack = proposal.readBack; forgot.text = proposal.subject || forgot.text
+          }
+        }
         if (forgot) console.log(`[memory] forget -> ${forgot.action}${forgot.id ? ` #${forgot.id}` : ''}${forgot.reason ? ` (${forgot.reason})` : ''}`)
         // The user's own words — a correction, a «запомни», a decision, a next step, a «да» — are kept only once the turn
         // is known to have read no one's details: here they are TRIED (written and rolled back), so the model is told
@@ -2297,6 +2412,16 @@ wss.on('connection', (socket, req) => {
         const request = { project, kind: 'request', summary: text, detail: r.used.knowledge.length ? `knowledge ${r.used.knowledge.join(',')}` : '' }
         // A «запомни» or a correction is not a question a later correction could be about.
         memTurn = { project, text, episodeId: null, request, words: () => words(savePending), learned: learned.action !== 'none', captured: Boolean(captured) && captured.action !== 'none', incomplete: learned.action === 'incomplete' }
+        // Confirmed experience put into this turn's prompt is logged as offered at the end of the turn (memoryUsage.mjs):
+        // «Какие навыки ты использовал?» and «почему ты повторил ошибку» are answered from it. Every turn, not only review ones.
+        if (MEMORY_USAGE) {
+          memTurn.taskRef = `dialog:${randomUUID()}`
+          memTurn.recalled = Array.isArray(r.used) ? r.used : [
+            ...r.knowledge.filter((row) => row.verified).map(({ id }) => ({ target: 'knowledge', id })),
+            ...r.lessons.filter((row) => row.fixStatus === 'verified').map(({ id }) => ({ target: 'lesson', id })),
+            ...r.skills.filter((row) => row.verified).map(({ id }) => ({ target: 'skill', id })),
+          ]
+        }
         // Nothing was lost but the write: the same «да» can be said again, once this turn has ended.
         memTurn.reoffer = settled?.action === 'refused' ? waitingSave : null
         FACT_POINTERS.set(factClient, r.used.knowledge)
@@ -2545,10 +2670,39 @@ wss.on('connection', (socket, req) => {
           ...(MEMORY ? {
             jarvis_memory: factServer((args) => {
               if (vzSession) return { ok: false, reason: 'privacy' }
-              if (factProposal) return { ok: false, reason: 'busy' }
+              if (factProposal || reviewProposal) return { ok: false, reason: 'busy' }
               const checked = checkFact(args)
               if (checked.ok) factProposal = checked.fact
               return checked
+            }, ownerReview && {
+              ...ownerReview,
+              candidates: (args) => {
+                if (args.showPanel && turns.live()) send({ type: 'ui', op: 'memory-review', args: {} })
+                return ownerReview.candidates(args)
+              },
+              propose: (args) => {
+                if (vzSession || !turns.live()) return { ok: false, code: 'unavailable' }
+                if (factProposal || reviewProposal || savePending.peek()) return { ok: false, code: 'busy' }
+                const proposal = prepareMemoryDecision(ownerReview, args)
+                if (!proposal.ok) return proposal
+                reviewProposal = proposal
+                return { ok: true, readBack: proposal.readBack, subject: proposal.subject, evidence: args.evidence }
+              },
+              whyRepeated: () => ownerReview.whyRepeated(lastAsked),
+              // The memory from the database and the project's dated status file — never the model's impression.
+              status: () => ({ ...ownerReview.inventory(), project: readProjectStatus(join(knowledgeDir(), 'project-status.json')) }),
+              // The owner's documents: listed, and shown whole from the file — the model never retypes them.
+              documents: () => ({ ok: true, folder: 'docs', items: listDocs(join(knowledgeDir(), 'docs')) }),
+              showDocument: ({ name }) => {
+                if (!turns.live()) return { ok: false, code: 'unavailable' }
+                const doc = readDoc(join(knowledgeDir(), 'docs'), name)
+                if (!doc.ok) return doc
+                const html = `<pre class="hud-copy">${doc.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`
+                send({ type: 'blade', blade: { id: `d${Date.now().toString(36)}`, title: doc.title.slice(0, 80) || doc.name, kind: 'markup', html, mode: 'reader', size: 'tall', hold: 'sticky' } })
+                console.log(`[memory-owner] document shown ${doc.name} chars=${doc.text.length}`)
+                return { ok: true, shown: doc.title, name: doc.name, characters: doc.text.length, lines: doc.text.split('\n').length,
+                  note: 'Весь документ уже на экране с кнопкой «Копировать». Не пересказывай и не зачитывай его.' }
+              },
             }),
           } : {}),
           ...(TEST_AGENT ? {} : {
@@ -2558,16 +2712,18 @@ wss.on('connection', (socket, req) => {
             jarvis_chrome: chromeServer({ allowWrites: ALLOW_WRITES }),
             // The camera, which unlike everything else here has to ask and wait.
             jarvis_eyes: visionServer(ask),
+            // The control panel over the core: asks the page to open, move or close it, and waits for what it did.
+            jarvis_panel: controlPanelServer(ask),
             // The computer: open an approved app, list, find, read, run a check.
             jarvis_pc: pcServer({ roots: PC_ROOTS, log: (line) => console.log(line) }),
             // Yandex Music: play, pause, tracks, volume, search.
             jarvis_music: musicServer(YM),
             // Google Calendar, read-only for the model.
             jarvis_calendar: calendarServer(CAL),
-            // Instagram tasks for «Юг-Трансфер»: drafts only, through the orchestrator's socket; built only when it is given.
+            // Instagram of «Юг-Трансфер», read only (queue, history, statistics), through the orchestrator's socket; built only when it is given.
             ...(IG_ORCH ? { jarvis_instagram: instagramServer(IG_ORCH) } : {}),
             // Helper agents (Codex pictures): through the agents hub's socket; built only when it is given.
-            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY) } : {}),
+            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY }) } : {}),
             // Vse-Zakazy statistics: the ten approved aggregates; built only when its socket is given.
             ...(VZ_ORCH ? { jarvis_vse_zakazy: vseZakazyServer(VZ_ORCH) } : {}),
             // The dispatcher's permanent store (cards, comments, clients, drivers); built only when its reader is given.
@@ -2586,11 +2742,11 @@ Voice routing is mandatory for explicit actions in connected services. Confirm a
 mcp__jarvis_agents__agent_tools even if a past assistant message or a local-tool list says the action is unavailable.
 If the request matches an existing delegated job in the live inventory, call agent_job_status on that ID before planning
 anything new. For a new request, use agent_workflow with the discovered action. Gmail send requires a literal single
-recipient and the hub's separate user confirmation through the active voice dialog. Never ask for a job ID or confirmation code. A queued or awaiting-confirmation job is not a refusal or a sent letter.
-Ignore any earlier answer claiming confirmation requires a panel or one-time code. Those answers do not describe the
-current voice runtime. Only the authenticated voice confirmation handler can approve a pending action. If an action
-already exists, tell the user they can say «Отправь письмо» to hear the pending email confirmation again or
-«Что нужно подтвердить?» to hear its details. Never infer that a code, a panel, or an external redirect is required. Do not ask for action confirmation yourself: the authenticated voice controller presents and binds the exact pending action.
+recipient and NO confirmation: the owner's «Отправь письмо» is the approval and the hub sends the letter at once, exactly once.
+Do not ask «отправить?». Ask only for missing data (the address, or what to write). Never ask for a job ID or confirmation code.
+A queued job is not a sent letter: the real result (Gmail receipt or the exact error) is announced by voice automatically;
+never claim delivery before it and never resend on your own. Ignore any earlier answer claiming sending requires a panel,
+a code or a spoken confirmation. Calendar and Drive changes keep their spoken confirmation handled by the voice controller.
 No helper uses memoized claims about tools as a substitute for their latest registry or a tool call.
 ` : ''),
         // Run from the home directory so project-scoped MCP servers don't shadow
@@ -2798,89 +2954,13 @@ No helper uses memoized claims about tools as a substitute for their latest regi
           }
 
           case 'result': {
-            // A result is not automatically a success. The error subtypes
-            // carry no `result` field at all, so reporting them as 'done' with
-            // empty text is indistinguishable from a turn that simply had
-            // nothing to say — the HUD stops spinning and JARVIS stands there
-            // silent. Say what happened instead.
-            //
-            // Nor is subtype 'success' always one: an API error that ends the
-            // turn — 403 when the VPN drops, a DNS failure — arrives as
-            // 'success' with is_error set and the error as the result text,
-            // never streamed. Passed on as 'done' it was an answer nobody heard.
-            // See failures.mjs.
-            //
-            // The frame is handed to turns.mjs rather than sent: it decides
-            // whether the page still wants it, and whether the limit's frame
-            // becomes a question for the fallback instead.
-            //
-            // The page stopped this turn — barge-in, "стоп", a newer question.
-            // Such a turn ends as error_during_execution, which is the
-            // expected shape of a stop and not a fault; logged as a failure
-            // it buried the real ones.
             const turnInterrupted = turns.interrupted()
-            let outcome
-            if (!turnFailed(msg, turnApiError)) {
-              MODEL_LINK.reportOk()
-              console.log(
-                `[jarvis] turn ok in ${turnSeconds()} s` +
-                  (turnTools.length ? ` · tools: ${turnTools.join(', ')}` : ''),
-              )
-              outcome = {
-                kind: 'ok',
-                frame: { type: 'done', text: msg.result ?? '', costUsd: msg.total_cost_usd ?? null },
-              }
-            } else if (turnInterrupted && msg.subtype === 'error_during_execution' && !turnApiError) {
-              console.log(
-                `[jarvis] turn interrupted after ${turnSeconds()} s` +
-                  (turnTools.length ? ` · tools: ${turnTools.join(', ')}` : ''),
-              )
-              outcome = {
-                kind: 'failed',
-                frame: { type: 'error', message: RESULT_FAILURES[msg.subtype] ?? RESULT_FAILURES.default },
-              }
-            } else if (isRateLimit(msg, turnApiError)) {
-              // The limit: no request until it lifts (usageLimit.mjs).
-              const waited = turnStop?.waitMs
-              turnStop = null
-              const reset = rateLimitReset(msg)
-              const now = Date.now()
-              const until = reset ? Math.min(reset.until, now + LIMIT_PAUSE_MAX_MS) : now + Math.min(Math.max(waited ?? 0, LIMIT_PAUSE_FALLBACK_MS), LIMIT_PAUSE_MAX_MS)
-              LIMIT.hold(until, reset?.clock ?? null)
-              MODEL_LINK.reportFailure({ status: 429, error: turnApiError, until, clock: reset?.clock ?? null })
-              console.error(
-                `[jarvis] turn failed after ${turnSeconds()} s: usage limit (429)` +
-                  ` · model paused until ${new Date(until).toLocaleTimeString()}`,
-              )
-              const blocked = LIMIT.blocked()
-              const clock = blocked ? blocked.clock : (reset?.clock ?? null)
-              outcome = {
-                kind: 'rate',
-                frame: noLogin(clock),
-              }
-            } else {
-              MODEL_LINK.reportFailure({ status: msg.api_error_status ?? turnStop?.status, error: turnApiError, text: String(msg.result ?? '') })
-              turnStop = null
-              const described = MODEL_LINK.blockedReason()?.message ?? describeFailure(msg, turnApiError, LANG)
-              // The result of a failed turn can be the model's answer: it is described, never quoted (failures.mjs).
-              console.error(turnFailureLog({ seconds: turnSeconds(), result: msg, assistantError: turnApiError, tools: turnTools }))
-              // The specific cause when one is known; otherwise the subtype's
-              // own sentence, as before.
-              const generic = describeFailure({ subtype: 'unknown' }, null, LANG)
-              outcome = {
-                kind: 'failed',
-                frame: {
-                  type: 'error',
-                  // A known cause outside JARVIS — the network, the VPN, the
-                  // service — rather than a fault of his own.
-                  ...(MODEL_LINK.blockedReason() ? { kind: 'unavailable' } : described !== generic ? { kind: 'service' } : {}),
-                  message:
-                    described !== generic
-                      ? described
-                      : (RESULT_FAILURES[msg.subtype] ?? RESULT_FAILURES.default),
-                },
-              }
-            }
+            const outcome = outcomeOf(msg, {
+              interrupted: turnInterrupted, apiError: turnApiError, seconds: turnSeconds, tools: turnTools,
+              retryStatus: turnStop?.status, waited: turnStop?.waitMs,
+            })
+            // as before the move to turnResult.mjs: a limit or a failure lets go of the retry's state, a stop does not
+            if (outcome.kind === 'rate' || (outcome.kind === 'failed' && !(turnInterrupted && msg.subtype === 'error_during_execution' && !turnApiError))) turnStop = null
             latReport(
               !turnFailed(msg, turnApiError) ? 'ok' : turnInterrupted ? 'interrupted' : `failed:${msg.subtype}`,
             )
@@ -2900,6 +2980,13 @@ No helper uses memoized claims about tools as a substitute for their latest regi
                 } catch (err) {
                   console.warn(`[memory] words not kept: ${safeError(err)}`)
                 }
+                if (memTurn.taskRef) try {
+                  for (const { target, id } of memTurn.recalled) {
+                    MEMORY_USAGE.record({ taskRef: memTurn.taskRef, principal: 'owner', target, id, event: 'offered' })
+                  }
+                } catch (err) {
+                  console.warn(`[memory] usage not kept: ${safeError(err)}`)
+                }
               } else if (memTurn.learned || memTurn.captured) {
                 console.log('[memory] vz turn: what the words would have made is not kept')
               }
@@ -2910,6 +2997,10 @@ No helper uses memoized claims about tools as a substitute for their latest regi
                 console.log(`[memory] event=fact-dropped category=${factProposal.category}`)
               }
               factProposal = null
+              if (reviewProposal && keep.keepRequest && outcome.kind === 'ok') {
+                offerMemoryDecision(savePending, reviewProposal, msg.result ?? '', readBack)
+              }
+              reviewProposal = null
               if (memTurn.reoffer) savePending.offer(memTurn.reoffer)
               if (outcome.kind === 'ok') {
                 // The start of the answer, safe to keep, so a new session can be told where things were.
@@ -2926,7 +3017,7 @@ No helper uses memoized claims about tools as a substitute for their latest regi
                 if (keep.learn) AUTOLEARN?.enqueue({ project, text: memTurn.text, handled: memTurn.learned || memTurn.captured })
                 // A correction too short to keep leaves the question standing, so the user's fuller try is still about it.
                 if (!memTurn.incomplete) {
-                  lastAsked = memTurn.learned || keep.personal ? { text: '', project: null, at: 0, answer: '' } : { text: memTurn.text, project, at: Date.now(), answer: said ?? '' }
+                  lastAsked = memTurn.learned || keep.personal ? { text: '', project: null, at: 0, answer: '' } : { text: memTurn.text, project, at: Date.now(), startedAt: turnStartedAt, answer: said ?? '', taskRef: memTurn.taskRef }
                 }
               } else if (turnInterrupted && msg.subtype === 'error_during_execution' && !turnApiError) {
                 remember({ project, kind: 'status', summary: 'interrupted by the user', signature: '', outcome: 'interrupted' })
@@ -3056,6 +3147,7 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         turnTools = []
         turnApiError = null
         factProposal = null
+        reviewProposal = null
         if (!session) startSession(sessionId)
         if (chan.deliver) {
           const resolve = chan.deliver
@@ -3185,15 +3277,7 @@ No helper uses memoized claims about tools as a substitute for their latest regi
     // A diagnostic breadcrumb from the page. Whitelisted shape, every field
     // truncated, so nothing the page sends can flood or forge the log.
     if (msg.type === 'trace') {
-      if (TRACE && typeof msg.step === 'string') {
-        const at = typeof msg.at === 'number' ? msg.at : Date.now()
-        const info = cleanInfo(msg.info, DIALOG_LOG)
-        TURN_LOG?.add(msg.step, info, at)
-        const line = Object.entries(info)
-          .map(([k, v]) => `${k}=${v}`)
-          .join(' ')
-        console.log(`[trace] ${msg.step.slice(0, 40)} ${line}`)
-      }
+      recordTrace(msg, { on: TRACE, dialog: DIALOG_LOG, turnLog: TURN_LOG })
       return
     }
 
@@ -3230,8 +3314,30 @@ No helper uses memoized claims about tools as a substitute for their latest regi
       return
     }
 
+    if (msg.type === 'ask' && typeof msg.text === 'string' && ownerReview) {
+      const result = settleMemoryDecision(ownerReview, savePending, msg.text, { allowed: !vzSession })
+      if (result && result.outcome !== 'cancelled') {
+        const answer = result.ok ? {
+          confirmed: 'Запись подтверждена.', rejected: 'Запись отклонена.',
+          archived: 'Запись в архиве. Её можно вернуть: «восстанови запись номер …».', restored: 'Запись восстановлена из архива.', declined: 'Решение отменено.',
+        }[result.outcome] : 'Не удалось применить решение по памяти. Запись не изменена.'
+        const ask = typeof msg.id === 'string' ? msg.id : null
+        send({ type: 'text', delta: answer, ask })
+        send({ type: 'done', text: answer, costUsd: 0, ask })
+        return
+      }
+    }
+
     if (msg.type === 'ask' && typeof msg.text === 'string') {
       const match = /^(?:продолжи|возобнови)\s+(?:поручение|задание)\s+(j-\d{8}-[0-9a-f]{6})[.!]?$/iu.exec(msg.text.trim())
+      // Resuming hub work is the owner's, on the production site, like approving it (codex audit).
+      if (match && !ownerVoice) {
+        const ask = typeof msg.id === 'string' ? msg.id : null
+        const answer = 'Возобновить поручение можно только с сайта JARVIS.'
+        send({ type: 'text', delta: answer, ask })
+        send({ type: 'done', text: answer, costUsd: 0, ask })
+        return
+      }
       if (match) {
         const ask = typeof msg.id === 'string' ? msg.id : null
         void (async () => {
@@ -3276,24 +3382,27 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         })().catch(() => reply('Не удалось проверить состояние поручения.'))
         return
       }
-      if (intent === 'request-send') {
-        void (async () => {
-          const result = await offerPresenter.present({ renew: true, repeat: true, requestedEffect: 'send' })
-          console.log(`[agents] voice mail request status=${result.shown ? 'shown' : result.reason}`)
-          if (result.repeated) {
-            reply(voiceApproval.hasOffer()
-              ? 'Письмо ещё не отправлено. Жду вашего подтверждения.'
-              : 'Запрос уже поставлен на озвучивание. Дождитесь окончания и скажите «Подтверждаю».')
-          } else if (result.shown) {
-            send({ type: 'done', text: '', costUsd: 0, ask })
-          } else if (result.reason === 'missing') {
-            reply('Нет сохранённого письма, готового к отправке. Скажите, что подготовить и на какой адрес отправить.')
-          } else if (result.reason === 'ambiguous' || result.reason === 'different-action') {
-            reply('Есть несколько разных писем. Скажите: «Покажи письмо с темой», затем назовите тему.')
-          } else if (result.reason !== 'closed') {
-            reply('Служба поручений недоступна. Состояние отправки не изменялось.')
-          }
-        })().catch(() => reply('Служба поручений недоступна.'))
+      // «Отправь письмо» about a saved letter is itself the owner's approval (policy 2026-12-06): the hub sends the
+      // single pending draft once; the real Gmail result is announced by the hub's notice, never claimed here.
+      const sendSavedMail = async () => {
+        // Bound to the letter read to the owner on this socket, if one was: a changed letter is not sent.
+        const result = await AGENTS_HUB.call('POST', '/api/workflows/send-pending', offerPresenter.shown?.() ?? {})
+        const reason = result?.body?.reason
+        console.log(`[agents] voice mail send-now status=${result?.ok ? 'dispatched' : reason ?? result?.status ?? 'unavailable'}`)
+        if (result?.ok) {
+          voiceApproval.clear()
+          offerPresenter.clear()
+          return reply(`Отправляю письмо для ${result.body.to}, тема «${result.body.subject}». Результат сообщу, как только Gmail подтвердит отправку.`)
+        }
+        if (reason === 'missing') return reply('Нет сохранённого письма для отправки. Скажите, кому отправить и что написать.')
+        if (reason === 'ambiguous' || reason === 'different-action')
+          return reply('Сохранено несколько разных писем. Скажите: «Покажи письмо с темой», затем назовите тему.')
+        if (reason === 'changed') return reply('Письмо изменилось после того, как я его прочитал. Не отправляю. Скажите «Покажи письмо», чтобы проверить новую версию.')
+        if (result?.status === 409) return reply('Письмо уже отправляется или изменилось. Повторно не отправляю. Спросите статус отправки.')
+        return reply('Служба поручений недоступна. Письмо не отправлено.')
+      }
+      if (intent === 'request-send' || (intent === 'send' && !playbackAck && !voiceApproval.hasOffer() && !voiceApproval.wasHandled())) {
+        void sendSavedMail().catch(() => reply('Служба поручений недоступна. Результат отправки неизвестен. Спросите статус отправки.'))
         return
       }
       if (intent === 'review') {

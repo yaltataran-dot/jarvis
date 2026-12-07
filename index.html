@@ -1,7 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" translate="no">
   <head>
     <meta charset="UTF-8" />
+    <!-- No page translation: a translator rewrites the text nodes React owns, and the next update fails with NotFoundError (src/lib/domGuard.ts). -->
+    <meta name="google" content="notranslate" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#01060c" />
 
@@ -38,6 +40,13 @@
       have been through the bridge — script-stripped, served under their own
       tight CSP, and sandboxed at the iframe — can be framed at all.
 
+      'self' is the control panel (Юг-Трансфер, under /yug-transfer/ on this
+      same site), which PanelOverlay.tsx puts up over the core so the voice and
+      the conversation go on. It is this page's own frame, never the model's:
+      the sanitiser's iframe hosts (src/ui/sanitise.ts) are a closed list
+      without this site, so markup a model writes still cannot frame anything
+      here. The panel lets only this site frame it (frame-ancestors 'self').
+
       The rest is loose on purpose, because the voice stack needs it:
       'wasm-unsafe-eval' and 'unsafe-eval' for the ONNX runtime and the inline
       espeak-ng WASM, blob: workers for the wake-word engine and the speech
@@ -51,7 +60,7 @@
         default-src 'self';
         base-uri 'self';
         object-src 'none';
-        frame-src https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com http://localhost:8787 http://127.0.0.1:8787;
+        frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com http://localhost:8787 http://127.0.0.1:8787;
         img-src 'self' data: blob: http://localhost:8787 http://127.0.0.1:8787;
         script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:;
         style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
