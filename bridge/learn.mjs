@@ -192,6 +192,10 @@ export function recordCorrection(mem, rec, lastAnswer, source) {
   })
 }
 
+export function shouldSkipRemember(type, factProposal) {
+  return type === 'remember' && Boolean(factProposal)
+}
+
 /**
  * Act on a phrase: make a candidate, or say why not.
  *
@@ -204,10 +208,10 @@ export function recordCorrection(mem, rec, lastAnswer, source) {
  */
 export function propose(
   mem, text,
-  { project = DEFAULT_PROJECT, lastQuestion = '', lastProject = null, lastAt = null, lastAnswer = '', source = 'voice', now = () => new Date() } = {},
+  { project = DEFAULT_PROJECT, lastQuestion = '', lastProject = null, lastAt = null, lastAnswer = '', source = 'voice', now = () => new Date(), factProposal = null } = {},
 ) {
   const ev = detect(text)
-  if (!ev) return { action: 'none' }
+  if (!ev || shouldSkipRemember(ev.type, factProposal)) return { action: 'none' }
   const kb = mem?.kb
   if (!kb) return { action: 'refused', type: ev.type, reason: 'no-knowledge-base' }
   const feedback = (summary, outcome) => {

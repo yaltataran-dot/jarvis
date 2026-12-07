@@ -320,21 +320,29 @@ export function offerFact({ kb }, pending, fact, answer, { log = () => {} } = {}
   }
   try {
     const topic = fact.category === 'price' ? PRICE_TOPIC : FACT_TOPIC
-    const question = questionFor(kb, topic, fact.category, fact.subject)
     const sameWords = factKey(fact.content)
+    const matches = (r) => r.project === 'shared' && r.topic === topic && factKey(r.answer) === sameWords
     const known = kb
       .list({ confidence: 'verified', status: 'active', project: 'shared', limit: 200 })
-      .find((r) => r.project === 'shared' && r.topic === topic && factKey(r.answer) === sameWords)
+      .find(matches)
     // Said before: nothing new is written, and his «да» to the read-back is answered as «такая запись уже была».
     if (known) {
       pending.offer({ action: 'confirm', type: 'remember', id: known.id, project: 'shared', content: known.answer, ttlMs: FACT_CONFIRM_MS })
       line('unchanged', ` id=${known.id}`)
       return { action: 'unchanged', id: known.id }
     }
+    const candidate = kb
+      .list({ confidence: 'unverified', status: 'active', project: 'shared', limit: 200 })
+      .find((r) => r.status === 'active' && matches(r))
+    if (candidate) {
+      pending.offer({ action: 'confirm', type: 'remember', id: candidate.id, project: 'shared', content: candidate.answer, ttlMs: FACT_CONFIRM_MS })
+      line('offered', ` id=${candidate.id}`)
+      return { action: 'offered', id: candidate.id }
+    }
     const waiting = kb.list({ confidence: 'unverified', limit: 200 }).filter((r) => r.source.startsWith('voice:')).length
     if (waiting >= PENDING_MAX) throw new KnowledgeError('queue-full', 'too many candidates are waiting')
     const rec = kb.add({
-      kind: 'fact', project: 'shared', topic, question, answer: fact.content,
+      kind: 'fact', project: 'shared', topic, question: questionFor(kb, topic, fact.category, fact.subject), answer: fact.content,
       provenance: 'extracted', source: 'voice:dictated',
     })
     pending.offer({ action: 'confirm', type: 'remember', id: rec.id, project: 'shared', content: rec.answer, ttlMs: FACT_CONFIRM_MS })

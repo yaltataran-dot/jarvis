@@ -2348,8 +2348,10 @@ wss.on('connection', (socket, req) => {
         // is known to have read no one's details: here they are TRIED (written and rolled back), so the model is told
         // truthfully what they would make; the end of the turn makes them for real, or not at all (vzPrivacy.mjs).
         const lastCtx = { project, lastQuestion: lastAsked.text, lastProject: lastAsked.project, lastAt: lastAsked.at, lastAnswer: lastAsked.answer }
-        const words = (pending, tried = false) => {
-          const learned = forgot ? { action: 'none' } : propose(MEMORY, text, lastCtx)
+        // `fact`: the model's remember_fact proposal that WILL be offered at the turn's end — then that one record stands for
+        // the «запомни» and the words make none of their own (one order, one record).
+        const words = (pending, tried = false, fact = null) => {
+          const learned = forgot ? { action: 'none' } : propose(MEMORY, text, { ...lastCtx, factProposal: tried ? null : fact })
           // A decision, a next step or a word about himself is kept as what it is; a guess is kept as nothing.
           // A decision with no project asks which; the answer carries it on, and it is kept only on the user's «да».
           // What a save logs inside the trial is marked as such: it is rolled back right after.
@@ -2411,7 +2413,7 @@ wss.on('connection', (socket, req) => {
         }
         const request = { project, kind: 'request', summary: text, detail: r.used.knowledge.length ? `knowledge ${r.used.knowledge.join(',')}` : '' }
         // A «запомни» or a correction is not a question a later correction could be about.
-        memTurn = { project, text, episodeId: null, request, words: () => words(savePending), learned: learned.action !== 'none', captured: Boolean(captured) && captured.action !== 'none', incomplete: learned.action === 'incomplete' }
+        memTurn = { project, text, episodeId: null, request, words: (fact = null) => words(savePending, false, fact), learned: learned.action !== 'none', captured: Boolean(captured) && captured.action !== 'none', incomplete: learned.action === 'incomplete' }
         // Confirmed experience put into this turn's prompt is logged as offered at the end of the turn (memoryUsage.mjs):
         // «Какие навыки ты использовал?» and «почему ты повторил ошибку» are answered from it. Every turn, not only review ones.
         if (MEMORY_USAGE) {
@@ -2974,7 +2976,8 @@ No helper uses memoized claims about tools as a substitute for their latest regi
                 // No VZ tool in the turn: the question takes its place before the answer, and its words are made for real.
                 memTurn.episodeId = remember(memTurn.request)?.id ?? null
                 try {
-                  const made = memTurn.words()
+                  const factOffered = factProposal && outcome.kind === 'ok' && readBack(factProposal.content, msg.result ?? '', factProposal.subject)
+                  const made = memTurn.words(factOffered ? factProposal : null)
                   if (made.offered) console.log(`[memory] event=confirm-asked type=remember project=${made.learned.project}`)
                   if (made.learned.action !== 'none') console.log(`[memory] learn ${made.learned.type} -> ${made.learned.action}${made.learned.id ? ` #${made.learned.id}` : ''}${made.learned.reason ? ` (${made.learned.reason})` : ''}`)
                 } catch (err) {

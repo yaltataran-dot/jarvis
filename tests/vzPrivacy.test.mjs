@@ -200,8 +200,8 @@ test('a later turn of a session that read people keeps nothing either; without t
 
 test('a VZ turn keeps nothing of the words, not even an explicit «запомни»: the end of the turn makes them only when no VZ tool was announced', () => {
   const src = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
-  assert.match(src, /if \(keep\.keepRequest\) \{\n[^\n]*\n\s+memTurn\.episodeId = remember\(memTurn\.request\)\?\.id \?\? null\n\s+try \{\n\s+const made = memTurn\.words\(\)/)
-  assert.match(src, /words: \(\) => words\(savePending\)/, 'at the end, on the real pending save')
+  assert.match(src, /if \(keep\.keepRequest\) \{\n[^\n]*\n\s+memTurn\.episodeId = remember\(memTurn\.request\)\?\.id \?\? null\n\s+try \{\n\s+const factOffered = factProposal && outcome\.kind === 'ok' && readBack\(factProposal\.content, msg\.result \?\? '', factProposal\.subject\)\n\s+const made = memTurn\.words\(factOffered \? factProposal : null\)/)
+  assert.match(src, /words: \(fact = null\) => words\(savePending, false, fact\)/, 'at the end, on the real pending save')
   assert.doesNotMatch(src, /detect\(text\)/, 'no exception for «запомни» any more')
 })
 
@@ -408,12 +408,12 @@ test('server.mjs: the words are tried at the start and made at the end; the ques
   assert.match(src, /const shadow = createPending\(\)\n\s+if \(savePending\.peek\(\)\) shadow\.offer\(savePending\.peek\(\)\)\n/)
   assert.match(src, /trialRun\(KNOWLEDGE\.kb, \(\) => words\(shadow, true\)\)/)
   assert.match(src, /step\(deps, pending, text, \{ log: \(line\) => console\.log\(tried \? `\$\{line\} \(tried, rolled back\)` : line\) \}\)/, 'a trial save is logged as rolled back')
-  assert.match(src, /memTurn = \{ project, text, episodeId: null, request, words: \(\) => words\(savePending\), /)
+  assert.match(src, /memTurn = \{ project, text, episodeId: null, request, words: \(fact = null\) => words\(savePending, false, fact\), /)
   assert.doesNotMatch(src, /remember\(request\)/, 'the question is not written at the start')
   assert.doesNotMatch(src, /looksVz|undoTurnStart/, 'no guess from the words')
   const start = src.slice(src.indexOf('const forgot = forget(deps, text'), src.indexOf('lastFactIds = r.used.knowledge'))
   assert.equal((start.match(/propose\(|step\(deps/g) ?? []).length, 2, 'propose and step appear once each, inside words()')
-  assert.doesNotMatch(start.replace(/const words = \(pending, tried = false\) => \{[\s\S]*?\n {8}\}\n/, ''), /propose\(|step\(deps|offerRemember\(/, 'and nowhere else at the start')
+  assert.doesNotMatch(start.replace(/const words = \(pending, tried = false, fact = null\) => \{[\s\S]*?\n {8}\}\n/, ''), /propose\(|step\(deps|offerRemember\(/, 'and nowhere else at the start')
 })
 
 test('the trial leaves the real save waiting for «да» alone; the end of an ordinary turn resolves it for real', async () => {

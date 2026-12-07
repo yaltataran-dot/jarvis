@@ -7,6 +7,9 @@ import { join } from 'node:path'
 import { openKnowledge } from '../bridge/knowledge.mjs'
 import { createMemory } from '../bridge/memory.mjs'
 import { createAutoLearner, extract } from '../bridge/autolearn.mjs'
+import { offerFact } from '../bridge/confirmedFacts.mjs'
+import { propose, shouldSkipRemember } from '../bridge/learn.mjs'
+import { createPending, step } from '../bridge/memoryCapture.mjs'
 import { formatRecall, recall } from '../bridge/recall.mjs'
 
 /** Learning from ordinary talk: what is kept, what is not, and that a failure loses neither history nor the retry. */
@@ -23,6 +26,42 @@ beforeEach(() => {
   lines = []
 })
 afterEach(() => { try { kb.close() } catch { /* closed by the test */ } rmSync(dir, { recursive: true, force: true }) })
+
+test('a fact proposal suppresses only the remember candidate from the user’s words', () => {
+  const fact = { category: 'price', subject: 'Грузия', content: 'Поездка в Грузию стоит 30 рублей за километр.' }
+  assert.equal(shouldSkipRemember('remember', fact), true)
+  assert.equal(shouldSkipRemember('remember', null), false)
+  for (const type of ['correction', 'decision', 'next', 'forget']) {
+    assert.equal(shouldSkipRemember(type, fact), false)
+  }
+  const text = `Джарвис, запомни цены: ${fact.content}`
+  assert.deepEqual(propose(mem, text, { factProposal: fact }), { action: 'none' })
+  assert.equal(live().length, 0)
+  assert.equal(propose(mem, text).action, 'candidate')
+})
+
+test('repeating an active unverified fact offers its original id and yes confirms only that id', () => {
+  const pending = createPending()
+  const fact = { category: 'price', subject: 'Грузия', content: 'Поездка в Грузию стоит 30 рублей за километр.' }
+  const otherFact = { ...fact, subject: 'Армения', content: 'Поездка в Армению стоит 40 рублей за километр.' }
+  const first = offerFact({ kb }, pending, fact, fact.content, { log })
+  const other = offerFact({ kb }, pending, otherFact, otherFact.content)
+  assert.equal(first.action, 'offered')
+  assert.equal(other.action, 'offered')
+  assert.notEqual(first.id, other.id)
+  const repeat = { ...fact, subject: 'Оплата пробега', content: fact.content.slice(0, -1) }
+  assert.deepEqual(offerFact({ kb }, pending, repeat, repeat.content, { log }), first)
+  assert.equal(live().length, 2)
+  assert.equal(pending.peek().id, first.id)
+  assert.deepEqual(lines, Array(2).fill(`[memory] event=fact-offered category=price id=${first.id}`))
+  assert.equal(kb.get(first.id).verified, false)
+  const confirmed = step({ kb, mem }, pending, 'да')
+  assert.equal(confirmed.action, 'saved')
+  assert.equal(confirmed.id, first.id)
+  assert.equal(kb.get(first.id).verified, true)
+  assert.equal(kb.get(other.id).verified, false)
+  assert.equal(pending.peek(), null)
+})
 
 test('an ordinary sentence with a rule in it is read as a candidate; the rest of the talk is not', () => {
   const r = extract('Слушай, диспетчерская принимает заказы с 8 до 20 по Москве. Мы всегда подтверждаем поездку водителю за час до выезда. Как там погода?')
