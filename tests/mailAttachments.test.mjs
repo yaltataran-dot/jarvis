@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agentsServer } from '../bridge/agentsHub.mjs'
@@ -54,4 +54,16 @@ test('agent_workflow sends the named documents to the hub as bytes; a wrong name
   assert.equal(calls.length, 1, 'nothing went to the hub')
   assert.equal(r.isError, true)
   assert.match(r.content[0].text, /нет в папке документов JARVIS: письмо не отправлено/)
+})
+
+test('codex audit: a hard link, a case-only twin and an oversize letter are refused before reading', () => {
+  const dir = folder()
+  linkSync(join(dir, 'otchet.md'), join(dir, 'kopiya.md'))
+  assert.throws(() => resolveAttachments(dir, ['kopiya.md']), /недоступен для вложения/)
+  writeFileSync(join(dir, 'Plan.md'), 'a')
+  writeFileSync(join(dir, 'plan.md'), 'b')
+  assert.throws(() => resolveAttachments(dir, ['PLAN.md']), /несколько \(разный регистр\)/)
+  assert.equal(resolveAttachments(dir, ['plan.md'])[0].filename, 'plan.md', 'the exact name still works')
+  for (const n of ['a', 'b']) writeFileSync(join(dir, `big-${n}.pdf`), Buffer.alloc(6 * 1024 * 1024, 1))
+  assert.throws(() => resolveAttachments(dir, ['big-a.pdf', 'big-b.pdf']), /больше 10 МБ/)
 })

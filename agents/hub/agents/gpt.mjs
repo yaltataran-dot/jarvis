@@ -175,16 +175,17 @@ async function invokeTool({ id, effect, policy, args, beforeCall }) {
       const receipt = tool.grant.mailSent ? connectorReceipt(result) : writeReceipt(result, tool.grant)
       if (!receipt) return { ok: false, error: 'Сервис не вернул подтверждение действия.' }
       if (!tool.grant.mailSent) return { ok: true, text: receipt }
-      let sentPayload = connectorPayload(result)
+      let sentPayload = null
       // Gmail's send answer carries no MIME structure: for a letter with files the sent message is read back (read-only
       // tool, same session), so the report can say whether every file arrived under its name and size. Never fatal:
       // the letter is already sent; without the structure the report says it could not be checked.
-      if (!sentPayload && args.payload?.mime_type === 'multipart/mixed') {
-        const reader = (await connectorTools(rpc, threadId)).find(t => /(?:^|[._/])read_email$/.test(t.id) && t.effect === 'read' && t.permission === 'allowed')
-        if (reader) {
-          try { sentPayload = connectorPayload(await rpc('mcpServer/tool/call', { threadId, server: reader.server, tool: reader.name, arguments: { message_id: receipt } }, 30_000)) } catch {}
+      try {
+        sentPayload = connectorPayload(result, receipt)
+        if (!sentPayload && args.payload?.mime_type === 'multipart/mixed') {
+          const reader = (await connectorTools(rpc, threadId)).find(t => /(?:^|[._/])read_email$/.test(t.id) && t.effect === 'read' && t.permission === 'allowed')
+          if (reader) sentPayload = connectorPayload(await rpc('mcpServer/tool/call', { threadId, server: reader.server, tool: reader.name, arguments: { message_id: receipt } }, 30_000), receipt)
         }
-      }
+      } catch {}
       return { ok: true, text: receipt, sentPayload }
     }
     if (result?.isError || !result) return { ok: false, error: 'Сервис отклонил запрос. Проверьте подключение и разрешения.' }

@@ -1,10 +1,9 @@
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { WRITE_EFFECTS } from './agents/connectorGrants.mjs'
-import { attachmentsMatch, extrasKey, recipientsOf, sentAttachments } from './mailFiles.mjs'
+import { EMAIL, attachmentsMatch, extrasKey, recipientsOf, sentAttachments } from './mailFiles.mjs'
 
 const ID = /^[a-z][a-z0-9_-]{0,31}$/
 const TOOL = /^[\w./-]{1,410}$/
-const EMAIL = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i
 const FINAL = new Set(['expired', 'done', 'failed', 'cancelled', 'interrupted', 'limit', 'unauthorized'])
 export const composeTool = { id: 'document.compose', effect: 'read', permission: 'allowed',
   description: 'Assemble supplied plain-text parts into a document or letter, locally.',
@@ -95,7 +94,8 @@ function mailDraft(job) {
   return { to: frozen?.to ?? plan.completedMail?.to ?? step.args.to,
     subject: frozen?.subject ?? plan.completedMail?.subject ?? step.args.subject,
     body: frozen?.payload?.body?.content ?? step.args.body, bodyFingerprint: plan.completedMail?.bodyFingerprint,
-    extras: frozen ? extrasKey(frozen) : plan.completedMail?.extras ?? extrasKey(step.args) }
+    // always recomputed from the letter itself: a key stored in an older format must not let a repeat through
+    extras: extrasKey(frozen ?? step.args) }
 }
 
 function stableJson(value) {
@@ -163,8 +163,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
   function create(task, steps, { sendNow = false } = {}) {
     if (typeof task !== 'string' || !task.trim() || task.length > 2000) throw new Error('Нужен текст поручения.')
     const plan = validate(steps)
-    const mail = plan.find(mailStep)
-    if (mail) {
+    const mails = plan.filter(mailStep)
+    for (const mail of mails) {
       // checked before anything is kept: a bad copy address or file refuses the letter at once, with the reason
       recipientsOf(mail.args.cc)
       recipientsOf(mail.args.bcc)
@@ -173,6 +173,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       if (refs.length) mail.args = { ...mail.args, attachments: refs }
       else delete mail.args.attachments
     }
+    const [mail] = mails
     const immediate = sendNowEligible(plan, sendNow)
     if (mail && typeof mail.args.to === 'string') {
       const recipient = mail.args.to.trim().toLowerCase()

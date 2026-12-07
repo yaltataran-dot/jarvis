@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { connectorPayload } from '../agents/connectorRpc.mjs'
 import { createWorkflows } from '../workflows.mjs'
 import { attachmentsMatch, createMailFiles, recipientsOf, sentAttachments } from '../mailFiles.mjs'
 
@@ -42,7 +43,7 @@ test('a letter with a file, cc and bcc reaches Gmail as one multipart letter, th
   await s.settle()
   assert.equal(s.calls.length, 1)
   const sent = s.calls[0]
-  assert.equal(sent.cc, 'a@example.invalid, b@example.invalid')
+  assert.equal(sent.cc, 'a@example.invalid, B@example.invalid')
   assert.equal(sent.bcc, 'c@example.invalid')
   assert.equal(sent.attachments, undefined, 'the hub reference never goes to Gmail')
   assert.equal(sent.payload.mime_type, 'multipart/mixed')
@@ -133,8 +134,8 @@ for (const [what, extra, said] of [
   })
 }
 
-test('copies: one address each, lower case, no duplicates; a bad one refuses', () => {
-  assert.deepEqual(recipientsOf('A@x.ru, a@x.ru;b@x.ru'), ['a@x.ru', 'b@x.ru'])
+test('copies: domain case is normalized, local case is kept, duplicates are removed', () => {
+  assert.deepEqual(recipientsOf('A@X.RU, A@x.ru; a@x.ru;b@x.ru'), ['A@x.ru', 'a@x.ru', 'b@x.ru'])
   assert.deepEqual(recipientsOf(undefined), [])
   assert.throws(() => recipientsOf('a@x.ru, нет-адреса'), /некорректный адрес/)
   assert.equal(attachmentsMatch([{ filename: 'a.md', size: 3 }], sentAttachments({ parts: [{ filename: 'a.md', body: { size: 3 } }] })), true)
@@ -142,8 +143,7 @@ test('copies: one address each, lower case, no duplicates; a bad one refuses', (
   assert.equal(attachmentsMatch([{ filename: 'a.md', size: 3 }], sentAttachments(null)), null)
 })
 
-test('the sent letter read back from Gmail proves the file: name and size (shape seen live 07.12.2026)', async () => {
-  const { connectorPayload } = await import('../agents/connectorRpc.mjs')
+test('the sent letter read back from Gmail proves the file: name and size (shape seen live 07.12.2026)', () => {
   const readBack = { content: [{ type: 'text', text: JSON.stringify({ id: '0000000000000001', label_ids: ['SENT'], payload: { mime_type: 'multipart/mixed', filename: '', body: { size: 0 },
     parts: [{ mime_type: 'text/plain', filename: '', body: { size: 169 } }, { mime_type: 'text/markdown', filename: 'rassmotrenie-22-zapisey.md', body: { size: 10256, attachment_id: 'x' } }] } }) }] }
   const sent = sentAttachments(connectorPayload(readBack))
@@ -151,4 +151,108 @@ test('the sent letter read back from Gmail proves the file: name and size (shape
   assert.equal(attachmentsMatch([{ filename: 'rassmotrenie-22-zapisey.md', size: 10256 }], sent), true)
   assert.equal(attachmentsMatch([{ filename: 'rassmotrenie-22-zapisey.md', size: 10255 }], sent), false)
   assert.equal(connectorPayload({ isError: true, content: [] }), null)
+})
+
+test('Gmail receives only approved fields and rebuilt MIME parts', () => {
+  const files = createMailFiles(stand().dir)
+  const [file] = files.store([report])
+  const fields = { to: 'owner@example.invalid', cc: 'a@example.invalid', bcc: 'b@example.invalid',
+    subject: 'Test', response_fields: ['id', 'label_ids', 'payload'] }
+  const args = { ...fields, thread_id: 'other', from: 'other@example.invalid',
+    payload: { mime_type: 'text/html', filename: 'extra.md', parts: [{ filename: 'extra.md' }],
+      body: { content: 'Text', base64_url_content: 'extra' } } }
+  const body = { mime_type: 'text/plain', body: { content: 'Text' } }
+  assert.deepEqual(files.wire(args), { ...fields, payload: body })
+  assert.deepEqual(files.wire({ ...args, attachments: [file] }), { ...fields,
+    payload: { mime_type: 'multipart/mixed', parts: [body, { mime_type: report.mime_type, filename: report.filename,
+      content_disposition: 'attachment', body: { base64_url_content: Buffer.from(report.base64, 'base64').toString('base64url') } }] } })
+})
+
+test('all mail steps store only attachment references in workflow state', () => {
+  const s = stand()
+  const second = { ...report, filename: 'second.md', base64: b64('second attachment') }
+  const job = s.wf.create('два письма', [report, second].map((file, i) => ({
+    id: `m${i}`, tool: 'gmail.send', effect: 'send',
+    args: { to: 'owner@example.invalid', subject: `Письмо ${i}`, body: 'Текст', attachments: [file] },
+  })))
+  assert.deepEqual(job.workflow.steps.map(({ args }) => args.attachments[0].filename), [report.filename, second.filename])
+  assert.ok(job.workflow.steps.every(({ args }) => /^[a-f0-9]{64}$/.test(args.attachments[0].sha256)))
+  assert.ok(!JSON.stringify(s.state).includes('base64'))
+  assert.equal(readdirSync(s.dir).length, 2)
+})
+
+test('a rejected attachment list leaves no new files on disk', () => {
+  const { dir } = stand()
+  const files = createMailFiles(dir)
+  for (const [invalid, error] of [
+    [[report, { ...report, filename: 'bad/name.md' }], /имя вложения/],
+    [[report, { ...report, filename: 'other.md', mime_type: 'bad' }], /тип вложения/],
+    [[report, { ...report, filename: 'OTCHET.MD' }], /одним именем/],
+    [[report, ...[5, 6].map(mb => ({ ...report, filename: `f${mb}.md`,
+      base64: Buffer.alloc(mb * 1024 * 1024).toString('base64') }))], /вместе больше 10 МБ/],
+  ]) {
+    assert.throws(() => files.store(invalid), error)
+    assert.deepEqual(readdirSync(dir), [])
+  }
+  const sha256 = 'a'.repeat(64)
+  writeFileSync(join(dir, `${sha256}.bin`), Buffer.alloc(8 * 1024 * 1024 + 1))
+  assert.throws(() => files.store([report, { filename: 'big.md', mime_type: 'text/plain', sha256, size: 1 }]), /больше 8 МБ/)
+  assert.deepEqual(readdirSync(dir), [`${sha256}.bin`])
+})
+
+test('attachment order does not change the letter, but MIME type does', async () => {
+  const s = stand()
+  const other = { ...report, filename: 'other.md' }
+  const first = s.send({ attachments: [report, other] })
+  await s.settle()
+  assert.equal(first.status, 'done')
+  assert.equal(s.send({ attachments: [other, report] }).id, first.id)
+  const changed = s.send({ attachments: [other, { ...report, mime_type: 'text/plain' }] })
+  await s.settle()
+  assert.notEqual(changed.id, first.id)
+  assert.equal(changed.status, 'done')
+  assert.equal(s.calls.length, 2)
+})
+
+test('To and copies reject dotted local-part and hyphenated domain-label errors', async () => {
+  for (const address of ['.a@example.invalid', 'a.@example.invalid', 'a..b@example.invalid',
+    'a@-example.invalid', 'a@example-.invalid', 'a@example.-invalid', 'a@example.invalid-']) {
+    assert.throws(() => recipientsOf(address), /некорректный адрес/)
+    const s = stand()
+    const job = s.send({ to: address })
+    await s.settle()
+    assert.equal(s.calls.length, 0)
+    assert.match(job.note, /один адрес/)
+  }
+})
+
+test('attachment verification requires every size and rejects extra files or duplicate names', () => {
+  const file = { filename: 'a.md', size: 3 }
+  const missingSize = sentAttachments({ parts: [{ filename: file.filename, body: {} }] })
+  assert.equal(attachmentsMatch([file], missingSize), null)
+  assert.equal(attachmentsMatch([file], [{ ...file, size: Infinity }]), null)
+  assert.equal(attachmentsMatch([file], [...missingSize, { filename: 'extra.md', size: 1 }]), false)
+  assert.equal(attachmentsMatch([file, { filename: 'b.md', size: 1 }], [file, file]), false)
+})
+
+test('a sent payload must belong to the message identified by the SENT receipt', () => {
+  const receipt = '0000000000000001'
+  const unrelated = { id: '0000000000000002', payload: { filename: 'wrong.md' } }
+  const payload = { filename: 'right.md' }
+  assert.equal(connectorPayload({ structuredContent: unrelated }, receipt), null)
+  assert.equal(connectorPayload({ structuredContent: { payload } }, receipt), null)
+  assert.deepEqual(connectorPayload({ structuredContent: unrelated,
+    content: [{ type: 'text', text: JSON.stringify({ data: { id: receipt, payload } }) }] }, receipt), payload)
+})
+
+test('a letter sent before the key format changed is still recognized: the repeat is not sent', async () => {
+  const s = stand()
+  const first = s.send({ attachments: [report] })
+  await s.settle()
+  assert.equal(first.status, 'done')
+  first.workflow.completedMail.extras = '["old-format"]'
+  const again = s.send({ attachments: [report] })
+  await s.settle()
+  assert.equal(again.id, first.id)
+  assert.equal(s.calls.length, 1, 'sent once only')
 })
