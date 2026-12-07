@@ -44,7 +44,18 @@ function validate(steps) {
   return steps.map(({ id, tool, effect, args }) => ({ id, tool, effect, args }))
 }
 
+/**
+ * What a JARVIS letter cannot carry yet. Without this a file or a copy asked for was dropped silently and the letter
+ * went out without it, reported as sent (owner TZ 07.12.2026 §4). Now nothing is sent and the owner is told why.
+ */
+const MAIL_UNSUPPORTED = [
+  [['attachments', 'attachment', 'files', 'file'], 'Вложения в письмах JARVIS пока не поддерживаются: письмо не отправлено. Можно отправить текст со ссылкой на файл.'],
+  [['cc', 'bcc'], 'Копии письма (cc, bcc) пока не поддерживаются: письмо не отправлено. Можно отправить отдельное письмо каждому адресату.'],
+]
+const present = (v) => v != null && v !== '' && !(Array.isArray(v) && !v.length) && !(typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)
+
 function gmailArgs(args) {
+  for (const [keys, why] of MAIL_UNSUPPORTED) if (keys.some((k) => present(args?.[k]))) throw new Error(why)
   const { to, subject, body } = args
   if (typeof to !== 'string' || to.length > 254 || !EMAIL.test(to)
       || typeof subject !== 'string' || !subject.trim() || subject.length > 200 || /[\r\n\x00-\x1f]/.test(subject)

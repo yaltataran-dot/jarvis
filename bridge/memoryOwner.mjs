@@ -29,9 +29,11 @@ const MSK_MS = 3 * 3600_000
 export function readProjectStatus(file) {
   try {
     const status = JSON.parse(readFileSync(file, 'utf8'))
-    return status && typeof status === 'object' && !Array.isArray(status)
-      ? { source: `файл состояния проекта ${file}`, ...status }
-      : { unavailable: 'Файл состояния проекта повреждён. Этап и проверки назвать нельзя.' }
+    if (!status || typeof status !== 'object' || Array.isArray(status)) return { unavailable: 'Файл состояния проекта повреждён. Этап и проверки назвать нельзя.' }
+    // Confirmed tasks leave the active list by themselves; the full list stays as the history (owner TZ 07.12.2026 §8).
+    const tasks = Array.isArray(status.tasks) ? status.tasks : []
+    return { source: `файл состояния проекта ${file}`, ...status,
+      ...(tasks.length ? { activeTasks: tasks.filter((t) => t?.status !== 'closed'), closedTasks: tasks.filter((t) => t?.status === 'closed').length } : {}) }
   } catch {
     return { unavailable: 'Файла состояния проекта нет. Этап и результаты проверок назвать нельзя.' }
   }

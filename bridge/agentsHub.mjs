@@ -182,7 +182,7 @@ export function agentsServer(hub, registry, { memory = null } = {}) {
         const r = await hub.call('GET', `/api/workflows/tools?q=${encodeURIComponent(query ?? '')}&offset=${offset ?? 0}`, undefined, { timeoutMs: 160_000 })
         return r.ok ? text(r.body) : refused(r)
       }),
-      tool('agent_workflow', 'Queue ordered tool actions for a single user task. Use discovered tool IDs. Use {$result: "step_id"} for a previous result. document.compose takes args.parts (strings or earlier results). External actions use the exact schema and permission in discovery; calendar and Drive changes require a separate confirmation, a Gmail send is sent at once (the owner asked for it). Gmail uses args to, subject and body.', {
+      tool('agent_workflow', 'Queue ordered tool actions for a single user task. Use discovered tool IDs. Use {$result: "step_id"} for a previous result. document.compose takes args.parts (strings or earlier results). External actions use the exact schema and permission in discovery; calendar and Drive changes require a separate confirmation, a Gmail send is sent at once (the owner asked for it). Gmail uses args to, subject and body. A file attachment and copies (cc/bcc) are NOT supported yet: say so plainly before anything is sent — never send the letter without the file the owner asked for (the hub refuses such a letter anyway).', {
         task: z.string().min(3).max(2000),
         steps: z.array(z.object({
           id: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/),

@@ -220,3 +220,23 @@ test('codex audit 07.12: «today» has an upper bound; a link in docs is not fol
   assert.deepEqual(listDocs(docs), [])
   assert.equal(readDoc(docs, 'link.md').ok, false)
 })
+
+test('codex audit 07.12: a record made in the owner’s name is in the owner’s queue and the owner may confirm it; helpers still may not confirm their own', () => {
+  kb[DB].prepare("INSERT INTO knowledge (kind, project, topic, question, answer, provenance, source, status, confidence, created_at, updated_at) SELECT kind, project, topic, 'owner made', 'owner value', provenance, 'agent:owner', status, confidence, created_at, updated_at FROM knowledge WHERE id = ?")
+    .run(api.submit('codex', { project: 'tech', type: 'fact', question: 'шаблон', text: 'значение шаблона' }).id)
+  const own = kb[DB].prepare("SELECT id FROM knowledge WHERE source = 'agent:owner'").get().id
+  assert.ok(owner.candidates({}).items.some((i) => i.target === 'knowledge' && i.id === own), 'was hidden from the owner')
+  assert.equal(owner.candidates({}).byType.knowledge, owner.inventory().totals.knowledge.candidates, 'queue = counts')
+  const codexOwn = api.submit('codex', { project: 'tech', type: 'fact', question: 'свой факт', text: 'своё значение codex' })
+  assert.equal(api.review('codex', { target: 'knowledge', id: codexOwn.id, decision: 'confirm', evidence: 'сам себе' }).ok, false)
+  assert.equal(owner.decide({ target: 'knowledge', id: own, decision: 'confirm', evidence: 'проверил владелец' }).ok, true)
+})
+
+test('§8 roadmap: closed tasks leave the active list by themselves, the history keeps them', () => {
+  writeFileSync(join(dir, 'roadmap.json'), JSON.stringify({ stage: 3, tasks: [
+    { id: 'a', title: 'сделано', status: 'closed' }, { id: 'b', title: 'идёт', status: 'active' }, { id: 'c', title: 'ждёт', status: 'awaiting-owner' }] }))
+  const s = readProjectStatus(join(dir, 'roadmap.json'))
+  assert.deepEqual(s.activeTasks.map((t) => t.id), ['b', 'c'])
+  assert.equal(s.closedTasks, 1)
+  assert.equal(s.tasks.length, 3, 'history kept')
+})

@@ -296,7 +296,8 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
     // Nothing archived is lost: the owner brings it back (owner TZ 06.12.2026). Only a record that is in the archive.
     const archived = target === 'knowledge' ? row.status === 'retired' : target === 'lesson' ? row.retired === 1 : row.status === 'retired'
     if (decision === 'restore' && !archived) return fail(409, 'not-archived')
-    if (decision === 'confirm' && (row.source === `agent:${who.id}` || row.source === `lead:${who.id}`)) return fail(403, 'self')
+    // No self-confirmation for helpers and Claude; the owner is the authority over the memory (codex audit 07.12.2026).
+    if (who.role !== 'owner' && decision === 'confirm' && (row.source === `agent:${who.id}` || row.source === `lead:${who.id}`)) return fail(403, 'self')
     if (decision !== 'archive' && decision !== 'restore' && !row.candidate) return fail(409, 'not-candidate')
     checkText(input)
     const evidence = field(input, 'evidence', LIMITS.question)
@@ -346,7 +347,7 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
       const rows = db.prepare(`
         SELECT id, source, evidence, task_ref FROM ${table} WHERE project = ? AND ${openCandidate[target]}
           AND source NOT IN (?, ?) ORDER BY id
-      `).all(project, `agent:${who.id}`, `lead:${who.id}`)
+      `).all(project, ...(who.role === 'owner' ? ['\u0000', '\u0000'] : [`agent:${who.id}`, `lead:${who.id}`]))
       for (const row of rows) {
         collectItem(who, { ...stores[target].get(row.id), target, source: row.source,
           evidence: row.evidence, taskRef: row.task_ref }, items, withheld)

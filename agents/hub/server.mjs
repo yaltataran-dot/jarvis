@@ -22,6 +22,8 @@ import { chmodSync, chownSync, closeSync, copyFileSync, fsyncSync, openSync, cre
 import { resolve, join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AGENTS, LOCAL_MODELS, byId, registerAgent } from './agents/index.mjs'
+import { statusOf } from './agentState.mjs'
+import { memoryPackOf, memoryRefsOf } from './jobMemory.mjs'
 import { composeTool, createWorkflows, selectTool } from './workflows.mjs'
 import { createDot } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
@@ -215,6 +217,7 @@ function verdictOf(a, { status, st, underCap, hold }) {
   const said = (verdict, verdictText) => ({ verdict, verdictText, lastRun })
   if (st?.error) return said('unverified', `статус не проверен: ${String(st.error).slice(0, 80)}`)
   if (status === 'busy') return said('busy', 'выполняет задачу')
+  if (status === 'unknown') return said('unverified', 'статус не проверен: помощник не сообщил ни о входе, ни о доступности')
   if (status === 'limited' || !underCap) return said('limit', `исчерпан лимит${hold?.until ? ` до ${when(hold.until)}` : ' на сегодня'}`)
   if (status === 'unauthorized') return said('auth-error', 'ошибка авторизации: нужен вход')
   if (status === 'unavailable' || status === 'down') return said('unavailable', `временно недоступен${hold?.reason ? `: ${hold.reason}` : ''}`)
@@ -232,12 +235,7 @@ async function agentView(a) {
   const st = await a.status().catch((e) => ({ error: e.message }))
   const r = running.get(a.id)
   const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued').length
-  let status = 'ready'
-  if (hold) status = hold.kind === 'limit' ? 'limited' : hold.kind === 'ineligible' ? 'unavailable' : hold.kind === 'down' ? 'down' : 'unauthorized'
-  else if (a.role === 'primary') status = st.state === 'connected' ? 'ready' : st.reachable === false || st.error ? 'down' : st.state ?? 'unknown'
-  else if (st.loggedIn === false) status = 'unauthorized'
-  else if (st.available === false || st.reachable === false || st.error) status = 'down'
-  else if (r || toolRunning.has(a.slot ?? a.id)) status = 'busy'
+  const status = statusOf(a, st, { hold, busy: Boolean(r || toolRunning.has(a.slot ?? a.id)) })
   const delegation = a.role === 'executor' && (typeof a.run === 'function' || typeof a.code === 'function') ? a.delegation ?? [] : []
   const underCap = (a.id !== 'gpt' || (state.dailyText?.[today()] ?? 0) < DAILY_TEXT)
     && (a.id !== 'codex' || (state.daily[today()] ?? 0) < DAILY_IMAGES)
@@ -523,10 +521,14 @@ async function pump() {
       if (holdOf(a.id)) continue
       const job = state.jobs.find((j) => j.agent === a.id && j.status === 'queued' && !j.workflow) ?? codeJobFor(a)
       if (!job) continue
-      if (job.parent && (await agentView(a)).status !== 'ready') {
+      // A child job needs a ready helper; any other non-code job is not started on a helper whose state is unknown
+      // (it reported no sign of being signed in or available — codex re-audit 07.12.2026). Code jobs have their own
+      // order of helpers and move on to the next one.
+      const view = job.parent || job.type !== 'code' ? await agentView(a) : null
+      if (view && (job.parent ? view.status !== 'ready' : view.status === 'unknown')) {
         job.status = 'failed'
         job.items[0].status = 'failed'
-        job.note = 'Подключение исполнителя недоступно.'
+        job.note = view.status === 'unknown' ? 'Исполнитель не сообщил о подключении: статус не проверен, задача не запущена.' : 'Подключение исполнителя недоступно.'
         job.finishedAt = now()
         save()
         continue
@@ -565,15 +567,6 @@ async function pump() {
 }
 
 /** A text task for GPT: the owner's words, plain text, at most TASK_MAX characters. */
-/** Memory refs JARVIS offered with a task (lesson#12…): kept on the job, so Claude's check credits only those. */
-const memoryRefsOf = (v) => Array.isArray(v) ? v.filter((r) => typeof r === 'string' && /^(lesson|skill|knowledge)#\d{1,9}$/.test(r)).slice(0, 10) : []
-
-/**
- * The memory pack JARVIS sends with a voice task: kept apart from the task (codex audit 07.12.2026). It goes into the
- * helper's prompt only; job views (/api/jobs) show the owner's task without it, so the jobs API is not another way to
- * read the shared memory.
- */
-const memoryPackOf = (v) => (typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').slice(0, TASK_MAX) : '')
 
 function createTextJob(a, { task, by, notify, research = false, parent, memoryRefs = [], memoryPack = '' }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
