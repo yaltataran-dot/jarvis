@@ -5,6 +5,7 @@ import { ErrorBoundary } from './ui/ErrorBoundary'
 import { Boot } from './ui/Boot'
 import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
+import { MemoryReview } from './ui/MemoryReview'
 import { VoiceWaves } from './ui/VoiceWaves'
 import { EmbedCore } from './ui/EmbedCore'
 import { embedRequest, panelCommand } from './ui/embed'
@@ -22,7 +23,7 @@ import {
 import { diag as voiceDiag, type VoiceHealth } from './lib/voiceCore'
 import { primeCapture } from './lib/pcmCapture'
 import { createSpeaker, cycleVoice, currentVoiceName, diag as ttsDiag, onVoiceNotice, speechActive } from './lib/tts'
-import { STOP_ONLY } from './lib/stopWords'
+import { CANCEL_WORD, STOP_ONLY } from './lib/stopWords'
 import * as sfx from './lib/sfx'
 import * as music from './lib/music'
 import * as hands from './lib/hands'
@@ -33,6 +34,10 @@ import { BACKEND, BRIDGE_HTTP_URL, LANG, TTS_ENGINE, YUG_URL } from './config'
 import { forTool, attention, checking, considering, STARTUP_GREETING } from './lib/fillers'
 import { localAnswer, sayClock } from './lib/localAnswer'
 import { isMobileDevice, isOpenProject, openProject, SAY as PROJECT_SAY, SPEECH_WAIT_MS, whenSpoken } from './lib/projectOpen'
+import { parsePanelSequence, resolvePanelSection, type PanelCommand } from './lib/intents'
+import { drivePanel, sayDriven, type PanelIo, type PanelStep, type PanelView } from './lib/panelDrive'
+import { createRegistryLoader, describeSections } from './lib/panelRegistry'
+import { PANEL_BASE, PanelOverlay } from './ui/PanelOverlay'
 import { knownAnswer } from './lib/knowledgeClient'
 import type { Command } from './lib/intents'
 import { createAliasClient, type AliasClient } from './lib/voiceAlias'
@@ -46,6 +51,7 @@ import {
   watchPanels,
   watchBlades,
   watchCapture,
+  watchPanelControl,
   watchUi,
   watchConnection,
   connectedLabels,
@@ -200,6 +206,72 @@ const LINK_PROBE_PAUSE_MS = 3000
 /** The start-up checklist when no voice was reported. With a bridge the browser's voice does not stand in. */
 const NO_VOICE_STEP = BACKEND === 'bridge' ? 'ТОЛЬКО ТЕКСТ' : 'СИСТ. ГОЛОС'
 
+/** The control panel's registry (panelRegistry.ts): read at start-up, kept, read again if that failed. */
+const PANEL_REGISTRY = createRegistryLoader(EMBEDDED ? null : PANEL_BASE)
+if (!EMBEDDED && PANEL_BASE) void PANEL_REGISTRY.load()
+
+/** What he says about the panel beyond what panelDrive.ts says of its steps. */
+const PANEL_SAY = {
+  unknown: 'Список разделов панели сейчас недоступен.',
+} as const
+
+/** The panel as panelDrive.ts drives it: the store's panel state, and a wait for the panel's own confirmation. */
+const panelView = (s: ReturnType<typeof useStore.getState>): PanelView => ({ open: s.panel.open, ready: s.panel.ready, at: s.panel.at, signedIn: s.panel.signedIn })
+const panelIo: PanelIo = {
+  view: () => panelView(useStore.getState()),
+  open: (to) => useStore.getState().openPanel(to),
+  close: () => useStore.getState().closePanel(),
+  waitFor: (ok, ms) =>
+    new Promise((resolve) => {
+      if (ok(panelView(useStore.getState()))) return resolve(true)
+      const stop = useStore.subscribe((s) => {
+        if (!ok(panelView(s))) return
+        stop()
+        window.clearTimeout(timer)
+        resolve(true)
+      })
+      const timer = window.setTimeout(() => {
+        stop()
+        resolve(false)
+      }, ms)
+    }),
+  pause: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
+}
+
+/**
+ * The model's panel tool (the bridge's controlPanel.mjs), carried out here:
+ * the same steps and the same confirmation as his own phrases, and the answer
+ * is what the panel did — so the model can say only that. Sections are named
+ * in words or by address and found in the panel's registry.
+ */
+async function panelControl(req: { steps: Array<{ action: string; section?: string; tab?: string }> }): Promise<Record<string, unknown>> {
+  if (EMBEDDED || !PANEL_BASE) return { ok: false, error: 'Панель управления нельзя открыть поверх ядра на этой странице.' }
+  const reg = await PANEL_REGISTRY.load()
+  const sections = reg ? reg.sections.map((x) => ({ path: x.path, title: x.title, tabs: x.tabs.map((tb) => tb.title) })) : null
+  const steps: PanelStep[] = []
+  let listed = false
+  for (const a of req.steps.slice(0, 6)) {
+    if (a.action === 'open') steps.push({ kind: 'open' })
+    else if (a.action === 'close') steps.push({ kind: 'close' })
+    else if (a.action === 'list') listed = true
+    else if (a.action === 'section') {
+      if (!reg) return { ok: false, error: 'Реестр разделов панели недоступен.', sections }
+      const r = resolvePanelSection(reg, a.section ?? null, a.tab ?? null)
+      if (!r) return { ok: false, error: `В панели нет раздела «${a.section ?? ''}»${a.tab ? ` с вкладкой «${a.tab}»` : ''}. Ничего не выполнено.`, sections }
+      steps.push({ kind: 'section', ...r })
+    } else return { ok: false, error: `Неизвестное действие «${a.action}».` }
+  }
+  const done = steps.length ? await drivePanel(steps, panelIo) : []
+  const v = panelIo.view()
+  return {
+    ok: done.length === steps.length && done.every((r) => r.ok),
+    done,
+    said: steps.length ? sayDriven(done, steps.length) : '',
+    state: { open: v.open, section: v.open ? v.at?.path ?? null : null, tab: v.open ? v.at?.tab ?? null : null, signedIn: v.signedIn },
+    ...(listed || !done.every((r) => r.ok) ? { sections } : {}),
+  }
+}
+
 export default function App() {
   const store = useStore
   const phase = useStore((s) => s.phase)
@@ -353,8 +425,10 @@ export default function App() {
       stale,
       teach: (p) => teachTurn(p, t),
       alias: usingBridge ? (p) => aliasTurn(p, t) : undefined,
-      project: isOpenProject,
-      openProject: () => projectTurn(t, said),
+      // «Открой проект Юг-Трансфер» and the panel's own commands (open, close, a section, what is in it):
+      // the panel goes up over the core and the conversation goes on (panelTurn).
+      project: (p) => isOpenProject(p) || panelStepsOf(p) !== null,
+      openProject: () => panelTurn(t, said),
       local: (p) =>
         localAnswer(p, { now: new Date(), voice: store.getState().voice, connected: !usingBridge || isConnected() }),
       sayLocal: (answer) => localTurn(answer, t, said),
@@ -684,13 +758,55 @@ export default function App() {
   }
 
   /**
+   * What a phrase asks of the control panel (intents.ts), from the panel's own
+   * registry. Only where the panel can be put up over the core: in the panel's
+   * emblem, or with a panel on another site, «открой проект» goes on as
+   * before and nothing else is the panel's.
+   */
+  const panelStepsOf = (said: string): PanelCommand[] | null => {
+    if (EMBEDDED || !PANEL_BASE) return null
+    const reg = PANEL_REGISTRY.current()
+    // Not read yet (the panel was down at start-up): read for the next phrase; this one is the model's.
+    if (!reg) void PANEL_REGISTRY.load()
+    return parsePanelSequence(said, reg, { open: store.getState().panel.open })
+  }
+
+  /**
+   * The control panel, put up over the core (PanelOverlay), taken down, moved
+   * to a section, or described — one step or several in order («открой панель,
+   * проверь статистику инстаграм и вернись к ядру») — with no model turn, and
+   * nothing else changes: the page, the microphone, the voice loop and the
+   * conversation go on. Each step waits for the panel to confirm it
+   * (panelDrive.ts), and what he says afterwards is what the panel did. Where
+   * the panel cannot be put up here, «открой проект» takes the tab there, as before.
+   */
+  const panelTurn = async (t: Turn<Speaker>, said: string, lead = '', given?: PanelCommand[]): Promise<void> => {
+    if (EMBEDDED || !PANEL_BASE) return projectTurn(t, said, lead)
+    const steps: PanelCommand[] = given ?? panelStepsOf(said) ?? [{ kind: 'open' }]
+    const parts: string[] = []
+    // «Какие разделы есть» is said, not done: on its own, or after the steps.
+    const acts = steps.filter((c): c is PanelStep => c.kind !== 'list')
+    if (acts.length) {
+      const done = await drivePanel(acts, panelIo)
+      trace('app:panel', { steps: acts.map((c) => c.kind).join(','), ok: done.filter((r) => r.ok).length, of: acts.length })
+      parts.push(sayDriven(done, acts.length))
+    }
+    if (steps.some((c) => c.kind === 'list')) {
+      const reg = await PANEL_REGISTRY.load()
+      parts.push(reg ? describeSections(reg) : PANEL_SAY.unknown)
+    }
+    if (t.stale()) return
+    await localTurn(lead ? `${lead} ${parts.join(' ')}` : parts.join(' '), t, said)
+  }
+
+  /**
    * Carry out a command of the catalogue (intents.ts). Only intents the page
    * itself has are here; a taught phrase reaches this and nothing else.
    */
   const runCommand = async (c: Command, t: Turn<Speaker>, said: string, lead = ''): Promise<void> => {
     switch (c.intent) {
       case 'open-project':
-        return projectTurn(t, said, lead)
+        return panelTurn(t, said, lead, [{ kind: 'open' }])
     }
   }
 
@@ -892,12 +1008,10 @@ export default function App() {
       phase === 'thinking' || phase === 'tooling' || phase === 'speaking'
 
     if (wasBusy) {
-      // Abandon the answer in flight: its voice cut, its question interrupted,
-      // its turn stale. respond() would do the same for the turn that replaces
-      // it; doing it here covers the case where nothing replaces it.
-      floor.supersede('barge-in')
-      store.getState().setActiveTool(null)
-      music.working(false)
+      // His voice is cut at once, but the work in flight goes on (owner TZ 06.12.2026): a stop ends the speech, not
+      // the task. What he says next decides — a new question replaces the turn (respond() supersedes it), «отмена»
+      // cancels it, «стоп / замолчи / хватит / тихо» leave it to finish silently.
+      floor.silence('barge-in')
       sfx.duck(false)
       music.duck(false)
     } else {
@@ -942,6 +1056,12 @@ export default function App() {
       // A stop ends an open offer to remember a phrase: nothing is saved, nothing is run.
       teach.current?.reset()
       names.current?.reset()
+      // Only an explicit «отмена» cancels the task in flight; the other stops only silenced it.
+      if (CANCEL_WORD.test(said) && floor.asking()) {
+        floor.supersede('cancel')
+        store.getState().setActiveTool(null)
+        music.working(false)
+      }
       // The barge-in before this utterance did the cutting; this records what
       // it found — sound coming out or not, sentences thrown away — next to
       // the speak:cut and turn:superseded it produced.
@@ -1294,6 +1414,9 @@ export default function App() {
     const noticeTimer = setInterval(() => void notices.tick(), 500)
     noticeStop.current = () => clearInterval(noticeTimer)
 
+    // The model's panel tool: carried out here, answered with what the panel did (panelControl above).
+    watchPanelControl(panelControl)
+
     /**
      * JARVIS asking to see something.
      *
@@ -1357,6 +1480,9 @@ export default function App() {
       const s = store.getState()
       const a = (args ?? {}) as Record<string, never>
       switch (op) {
+        case 'memory-review':
+          window.dispatchEvent(new Event('memory-review'))
+          break
         case 'patch':
           s.applyUi(args)
           break
@@ -1637,7 +1763,10 @@ export default function App() {
     // unmount stopped the voice loop, so bring the one loop back — if the
     // microphone is still this tab's.
     const powered = store.getState().phase
-    if (powered !== 'offline' && powered !== 'boot' && owner.owns()) void voiceSlot.current?.start()
+    if (powered !== 'offline' && powered !== 'boot' && owner.owns()) {
+      noteVoiceStart('recover')
+      void voiceSlot.current?.start()
+    }
 
     let pumped = performance.now()
     const pump = () => {
@@ -1975,8 +2104,10 @@ export default function App() {
       </ErrorBoundary>
       <VoiceWaves />
       <Hud />
+      {PANEL_BASE && <PanelOverlay base={PANEL_BASE} />}
       <Boot />
       <Diagnostics />
+      <MemoryReview />
       <Ignition onStart={() => void powerOn()} />
     </>
   )

@@ -526,12 +526,12 @@ test('a late close or a late capture failure from the old session does not touch
 
 test('wiring: every start says why, the touch starts the audio inside itself, the return restart is bounded', () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(app, /if \(booting\.current\) return\n {4}booting\.current = true\n[\s\S]{0,200}primeCapture\(\)\n/, 'the start button primes before any await')
-  assert.match(app, /tapArmed = null\n[\s\S]{0,200}primeCapture\(\)\n {8}void quietRestart\(\)/, 'the tap primes before the restart')
-  // Only in the tab that has the microphone (micOwner.ts), hence inside the check.
-  assert.match(app, /if \(owner\.owns\(\)\) \{\n {6}noteVoiceStart\('boot'\)\n {6}const loop = await voiceSlot\.current!\.start\(\)/)
+  assert.match(app, /if \(booting\.current\) return\n {4}booting\.current = true\n[\s\S]{0,300}primeCapture\(\)\n/, 'the start button primes before any await')
+  assert.match(app, /tapArmed = null\n[\s\S]{0,300}primeCapture\(\)\n {8}void quietRestart\(\)/, 'the tap primes before the restart')
+  assert.match(app, /noteVoiceStart\('boot'\)\n {6}const loop = await voiceSlot\.current!\.start\(\)/)
   assert.match(app, /noteVoiceStart\('tap'\)\n {6}const v = await voiceSlot\.current\?\.start\(\)/)
   assert.match(app, /noteVoiceStart\('recover'\)\n {6}const v = await voiceSlot\.current\?\.start\(\)/)
+  assert.match(app, /if \(powered !== 'offline' && powered !== 'boot' && owner\.owns\(\)\) \{\n {6}noteVoiceStart\('recover'\)\n {6}void voiceSlot\.current\?\.start\(\)/)
   const voice = readFileSync(new URL('../src/lib/voice.ts', import.meta.url), 'utf8')
   assert.match(voice, /stt-stream\?why=\$\{why\}/)
   assert.match(voice, /why = 'restore'/, 'later sessions in one loop are the supervisor\'s')

@@ -15,10 +15,11 @@
 import { request } from 'node:http'
 import { readFileSync } from 'node:fs'
 
-const HUB = process.env.HUB_SOCKET || './data/hub/hub.sock'
-const QUEUE = process.env.QUEUE_SOCKET
-const TOKEN_FILE = process.env.QUEUE_TOKEN_FILE
-if (!QUEUE || !TOKEN_FILE) throw new Error('Set QUEUE_SOCKET and QUEUE_TOKEN_FILE for the courier')
+const HUB = process.env.HUB_SOCKET || './run/hub.sock'
+// Proves to the hub that this is the courier (root-only file); the helpers' user cannot read it (codex audit 06.12.2026).
+const CALLER_TOKEN = (() => { try { return readFileSync(process.env.JARVIS_HUB_CALLER_TOKEN || './config/hub-caller-token', 'utf8').trim() } catch { return '' } })()
+const QUEUE = process.env.QUEUE_SOCKET || '/run/yug-orch/jarvis.sock'
+const TOKEN_FILE = process.env.QUEUE_TOKEN_FILE || '/etc/yug-transfer/jarvis.token'
 const POLL_MS = Number(process.env.COURIER_POLL_MS || 10_000)
 const MAX_ATTEMPTS = 5
 const BACKOFF_MS = (process.env.COURIER_BACKOFF_MS || '60000,300000,900000,1800000').split(',').map(Number)
@@ -35,7 +36,7 @@ export function call(socketPath, method, path, { headers = {}, body = null, raw 
         resolve(r)
       }
     }
-    const req = request({ agent: false, socketPath, method, path, timeout: timeoutMs, headers: { ...headers, ...(body ? { 'content-length': body.length } : {}) } }, (res) => {
+    const req = request({ agent: false, socketPath, method, path, timeout: timeoutMs, headers: { ...headers, ...(socketPath === HUB && CALLER_TOKEN && headers['x-jarvis-client'] ? { 'x-jarvis-hub-token': CALLER_TOKEN } : {}), ...(body ? { 'content-length': body.length } : {}) } }, (res) => {
       const parts = []
       let size = 0
       res.on('data', (c) => {

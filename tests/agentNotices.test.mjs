@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createAgentNotices, noticeText, plural } from '../bridge/agentNotices.mjs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { codeSummary, createAgentNotices, noticeText, plural, writeCodeReport } from '../bridge/agentNotices.mjs'
 
 /** The agents' results told by voice: worded right, sent to every page, told once, kept by the hub across everything. */
 
@@ -82,7 +84,7 @@ test('said in full on one page: told in the hub once, dropped on the others, nev
   assert.equal(await n.ack('j-20261201-aaaaaa'), true)
   assert.equal(hub.jobs[0].announcedAt, 'now')
   assert.deepEqual(b.got.map((f) => f.type), ['notice', 'notice_done'])
-  assert.equal(await n.ack('j-20261201-aaaaaa'), false, 'a second ack is nothing')
+  assert.equal(await n.ack('j-20261201-aaaaaa'), null, 'a second ack is nothing')
   await n.look()
   const c = sock()
   n.attach(c)
@@ -100,7 +102,7 @@ test('not yet told when nobody listens: kept by the hub, told to the first page 
   const n = createAgentNotices({ hub })
   await n.look()
   assert.deepEqual(n.pending(), ['j-20261201-bbbbbb'])
-  assert.equal(await n.ack('j-20261201-zzzzzz'), false)
+  assert.equal(await n.ack('j-20261201-zzzzzz'), null)
   const a = sock()
   n.attach(a)
   assert.equal(a.got[0].text, 'Codex завершил работу. 10 фотографий готовы и добавлены в очередь Instagram.')
@@ -121,4 +123,135 @@ test('the hub away when a page said it: asked again on the next look, the page i
   await n.look()
   assert.equal(hub.jobs[0].announcedAt, 'now')
   assert.ok(a.got.some((f) => f.type === 'notice_done'))
+})
+
+test('code review notices name Codex and report the result or reason', () => {
+  const code = { type: 'code', by: 'jarvis' }
+  assert.equal(noticeText({ ...code, doneBy: 'codex', status: 'done', answer: 'Найдена одна ошибка.\nПодробности в отчёте.' }), 'Codex завершил проверку. Найдена одна ошибка. Подробности в отчёте. Полный отчёт доступен в хабе по номеру задачи.')
+  assert.equal(noticeText({ ...code, agent: 'codex', status: 'done', answer: 'а'.repeat(650) }), 'Codex завершил проверку. Полный отчёт доступен в хабе по номеру задачи.')
+  assert.equal(noticeText({ ...code, agent: 'codex', status: 'failed', note: 'Помощник недоступен.' }), 'Проверка Codex не выполнена: Помощник недоступен.')
+  assert.equal(noticeText({ ...code, status: 'failed', error: 'Ошибка хаба.' }), 'Проверка Codex не выполнена: Ошибка хаба.')
+  assert.equal(noticeText({ ...code, status: 'cancelled' }), 'Проверка Codex отменена.')
+})
+
+test('the pending list can omit the code report and the bridge reads it by job id', async () => {
+  const id = 'j-20261207-abcdef'
+  const code = { id, type: 'code', by: 'jarvis', status: 'done' }
+  const hub = {
+    call: async (method, path) => {
+      assert.equal(method, 'GET')
+      if (path === '/api/jobs?pending=announce&limit=50') return { ok: true, body: { jobs: [code] } }
+      assert.equal(path, `/api/jobs/${id}`)
+      return { ok: true, body: { ...code, doneBy: 'codex', answer: 'Проверка прошла успешно.' } }
+    },
+  }
+  const notices = createAgentNotices({ hub })
+  const socket = sock()
+  notices.attach(socket)
+  await notices.look()
+  assert.deepEqual(socket.got, [{ type: 'notice', id, text: `Codex завершил проверку. Проверка прошла успешно. Полный отчёт доступен в хабе по номеру задачи ${id}.` }])
+})
+
+test('the full Codex report is saved byte for byte while the notice reads the short summary', async () => {
+  const dir = mkdtempSync('jarvis-reports-')
+  try {
+    const id = 'j-20261207-abcdef'
+    const answer = '# Проверка\r\n\r\n## **Кратко:** Исправьте [проверку](bridge/server.mjs).\r\n\r\n' +
+      '  Детали и примеры.\r\n'.repeat(240) + '\nКОНЕЦ ОТЧЁТА  \n'
+    assert.ok(answer.length > 3000)
+    const full = { id, type: 'code', status: 'done', task: 'Проверить мост', answer }
+    const notices = createAgentNotices({
+      hub: { call: async (_method, path) => ({ ok: true, body: path.includes('?') ?
+        { jobs: [{ ...full, answer: 'Обрезанный ответ' }] } : full }) },
+      saveReport: (job) => writeCodeReport(dir, job),
+    })
+    const socket = sock()
+    notices.attach(socket)
+    await notices.look()
+    const name = `otchet-codex-2026-12-07-${id}.md`
+    const title = `Отчёт Codex 2026-12-07 (${id})`
+    const path = join(dir, name)
+    const bytes = Buffer.from(`# ${title}\n\n${full.task}\n\n${answer}`)
+    assert.deepEqual(readFileSync(path), bytes)
+    assert.equal(statSync(path).mode & 0o777, 0o600)
+    assert.deepEqual(writeCodeReport(dir, { ...full, answer: 'Повтор' }), { name })
+    assert.deepEqual(readdirSync(dir), [name])
+    assert.deepEqual(readFileSync(path), bytes)
+    assert.equal(socket.got[0].text, `Codex завершил проверку. Исправьте проверку. Полный отчёт сохранён в документах. Скажите «покажи отчёт Codex», чтобы открыть его на экране.`)
+    assert.doesNotMatch(socket.got[0].text, /КОНЕЦ ОТЧЁТА|bridge\/server/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Codex summary strips Markdown and ends at a sentence or word boundary', () => {
+  assert.equal(codeSummary('# Проверка\n\n**Нашли** [ошибку](code.mjs).\n\nДетали.'), 'Нашли ошибку.')
+  assert.equal(codeSummary('Первое предложение. ' + 'длинное '.repeat(60)), 'Первое предложение.')
+  const words = codeSummary('длинное '.repeat(60))
+  assert.ok(words.length <= 400 && words.endsWith('длинное'))
+})
+
+test('three report save failures are logged and the notice points to the hub job', async () => {
+  const full = { id: 'j-20261207-abcdef', type: 'code', status: 'done', answer: 'Кратко: Найдена ошибка.' }
+  const errors = []
+  let attempts = 0
+  const notices = createAgentNotices({
+    hub: { call: async (_method, path) => ({ ok: true, body: path.includes('?') ? { jobs: [full] } : full }) },
+    saveReport: () => {
+      attempts++
+      throw new Error('ENOSPC')
+    },
+    logError: (message) => errors.push(message),
+  })
+  const socket = sock()
+  notices.attach(socket)
+  await notices.look()
+  await notices.look()
+  assert.deepEqual(socket.got, [])
+  assert.deepEqual(notices.pending(), [])
+  await notices.look()
+  assert.deepEqual(socket.got, [{ type: 'notice', id: full.id, text: `Codex завершил проверку. Найдена ошибка. Полный отчёт доступен в хабе по номеру задачи ${full.id}.` }])
+  await notices.look()
+  assert.equal(attempts, 3)
+  assert.equal(errors.length, 3)
+  for (const message of errors) assert.match(message, /ENOSPC/)
+})
+
+test('a code notice links to the saved document after a detail failure and a save failure', async () => {
+  const dir = mkdtempSync('jarvis-reports-')
+  try {
+    const full = { id: 'j-20261207-abcdef', type: 'code', status: 'done', answer: 'Кратко: Найдена ошибка.' }
+    let detailCalls = 0
+    let saveCalls = 0
+    const notices = createAgentNotices({
+      hub: { call: async (_method, path) => {
+        if (path.includes('?')) return { ok: true, body: { jobs: [full] } }
+        if (++detailCalls === 1) return { ok: false, status: 503 }
+        return { ok: true, body: full }
+      } },
+      saveReport: (job) => {
+        if (++saveCalls === 1) throw new Error('ENOSPC')
+        return writeCodeReport(dir, job)
+      },
+      logError: () => {},
+    })
+    const socket = sock()
+    notices.attach(socket)
+    for (let i = 0; i < 2; i++) {
+      await notices.look()
+      assert.deepEqual(socket.got, [])
+      assert.deepEqual(notices.pending(), [])
+      assert.deepEqual(readdirSync(dir), [])
+    }
+    await notices.look()
+    const name = `otchet-codex-2026-12-07-${full.id}.md`
+    assert.deepEqual(readdirSync(dir), [name])
+    assert.ok(readFileSync(join(dir, name), 'utf8').endsWith(full.answer))
+    assert.deepEqual(socket.got, [{ type: 'notice', id: full.id, text: 'Codex завершил проверку. Найдена ошибка. Полный отчёт сохранён в документах. Скажите «покажи отчёт Codex», чтобы открыть его на экране.' }])
+    await notices.look()
+    assert.equal(detailCalls, 3)
+    assert.equal(saveCalls, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

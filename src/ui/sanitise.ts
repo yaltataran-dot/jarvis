@@ -196,7 +196,7 @@ const ALLOWED_CLASSES = new Set([
   'hud-rows', 'hud-row', 'hud-idx', 'hud-main', 'hud-label', 'hud-sub',
   'hud-tag', 'hud-metric', 'hud-unit', 'hud-note', 'hud-img', 'hud-caption',
   'hud-grid', 'hud-bar', 'hud-dim', 'hud-hot',
-  'hud-gallery', 'hud-thumb', 'hud-video', 'hud-embed', 'hud-figure',
+  'hud-gallery', 'hud-thumb', 'hud-video', 'hud-embed', 'hud-figure', 'hud-copy',
 ])
 
 function narrowClasses(root: Element) {

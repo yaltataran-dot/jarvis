@@ -8,12 +8,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DB, migrateKnowledge, openKnowledge, restoreKnowledge } from '../bridge/knowledge.mjs'
-import { EPISODES_MAX, createMemory } from '../bridge/memory.mjs'
+import { EPISODES_MAX, createMemory, retention } from '../bridge/memory.mjs'
+import { createAutoLearner } from '../bridge/autolearn.mjs'
 import { continuesTask, formatRecall, projectFor, recall, recallLog } from '../bridge/recall.mjs'
 import { detect, learnNote, propose } from '../bridge/learn.mjs'
 import { analyze } from '../bridge/memoryReview.mjs'
 import { runMemory } from '../bridge/memoryAdmin.mjs'
 import { decide, notesFor } from '../bridge/knowledgeRoute.mjs'
+import { trialRun } from '../bridge/vzPrivacy.mjs'
 import { overlap, stems } from '../bridge/memoryText.mjs'
 
 let dir, kb, mem, clock
@@ -168,8 +170,9 @@ test('5. an unconfirmed assumption never becomes verified knowledge or a direct 
   assert.equal(propose(mem, 'запомни что столица Австралии Сидней').action, 'duplicate')
   assert.equal(kb.get(r.id).confidence, 'unverified')
   const seen = recall(mem, 'какая столица Австралии', { now: tick })
-  assert.equal(seen.knowledge[0].verified, false)
-  assert.match(formatRecall(seen), /не подтверждено, может быть неверно/)
+  // Stage 3 C keeps unconfirmed records out of ordinary recall and its prompt.
+  assert.deepEqual(seen.knowledge, [])
+  assert.equal(formatRecall(seen), null)
   // A model's answer stored as knowledge cannot answer directly either.
   kb.add({ question: 'Какая столица Австралии', answer: 'Сидней', provenance: 'model' })
   assert.equal(decide(kb, 'Какая столица Австралии').route, 'miss')
@@ -191,8 +194,8 @@ test('5. a lesson cause and fix stay hypotheses until the user confirms them wit
 // ---------------------------------------------------------------- 6. duplicates
 
 test('6. a duplicate is not created: the same fact again, the same lesson again, the same skill again', () => {
-  const a = propose(mem, 'запомни что резервные копии лежат в /example/snapshots')
-  assert.equal(propose(mem, 'Запомни: резервные копии лежат в /example/snapshots.').action, 'duplicate')
+  const a = propose(mem, 'запомни что резервные копии лежат в ./local')
+  assert.equal(propose(mem, 'Запомни: резервные копии лежат в ./local').action, 'duplicate')
   assert.equal(kb.list({ confidence: 'unverified' }).length, 1)
   assert.equal(a.action, 'candidate')
   const l1 = mem.lessons.record({ project: 'jarvis', problem: 'Ошибка 429 лимит запросов', signature: 'turn:rate-limit' })
@@ -213,27 +216,97 @@ test('6. the candidate queue is bounded', () => {
 
 // ---------------------------------------------------------------- 7. contradictions
 
-test('7. two different unconfirmed answers to one question are a conflict: neither is passed on as a fact', () => {
-  kb.add({ question: 'Где лежат бэкапы', answer: 'В /example/backup-a', provenance: 'model' })
-  kb.add({ question: 'Где лежат бэкапы', answer: 'В /example/backup-b', provenance: 'extracted' })
+test('7. two different unconfirmed answers stay out of the recall conflict note', () => {
+  kb.add({ question: 'Где лежат бэкапы', answer: 'В ./local', provenance: 'model' })
+  kb.add({ question: 'Где лежат бэкапы', answer: 'В /var/backups', provenance: 'extracted' })
   const r = recall(mem, 'где лежат бэкапы', { now: tick })
   assert.equal(r.knowledge.length, 0)
-  assert.equal(r.conflicts.length, 1)
-  assert.match(formatRecall(r), /КОНФЛИКТ.*\/example\/backup-a.*\/example\/backup-b/)
+  // Stage 3 C keeps both candidates out of the prompt, including conflict notes.
+  assert.equal(r.conflicts.length, 0)
+  assert.equal(formatRecall(r), null)
   assert.equal(decide(kb, 'Где лежат бэкапы').reason, 'conflict')
 })
 
-test('7. a confirmed answer stands against an unconfirmed candidate, which is marked disputed', () => {
+test('7. a confirmed answer is marked disputed when an unconfirmed candidate contradicts it', () => {
   const v = kb.add({ question: 'Во сколько планёрка', answer: 'В 11:30', provenance: 'user-explicit' })
   const c = propose(mem, 'нет, правильно в девять утра', { lastQuestion: 'Во сколько планёрка' })
   assert.equal(c.relatedId, v.id)
   const r = recall(mem, 'во сколько планёрка', { now: tick })
   assert.equal(r.conflicts.length, 0)
   assert.equal(r.knowledge[0].id, v.id)
-  assert.equal(r.knowledge.find((k) => k.id === c.id).disputed, true)
-  assert.match(formatRecall(r), /расходится с подтверждённой записью/)
+  // Stage 3 C marks the confirmed record and hides the contradicting candidate.
+  assert.deepEqual(r.knowledge.map((k) => k.id), [v.id])
+  assert.equal(r.knowledge[0].disputed, true)
+  assert.match(formatRecall(r), /оспаривается, ждёт решения владельца/)
+  assert.doesNotMatch(formatRecall(r), /в девять утра/)
+  assert.deepEqual(r.used, [{ target: 'knowledge', id: v.id }])
   // The direct route still answers with the confirmed one only once the conflict is settled: two answers is a miss.
   assert.equal(decide(kb, 'Во сколько планёрка').reason, 'conflict')
+})
+
+test('a kept owner correction records one linked lesson and counts accepted repetitions', () => {
+  const question = 'Во сколько планёрка'
+  const context = { project: 'yug-transfer', lastQuestion: question, lastAnswer: 'В 11:30. '.repeat(60), source: 'voice' }
+  const phrase = 'нет, правильно в девять утра'
+  const first = propose(mem, phrase, context)
+  assert.equal(first.action, 'candidate')
+  const [lesson] = mem.lessons.list({ project: context.project })
+  assert.ok(lesson.problem.startsWith(question + ': В 11:30.'))
+  assert.ok(lesson.problem.length <= 200)
+  assert.equal(lesson.conditions, question)
+  assert.equal(lesson.cause, 'предположительно: устаревший или неверный факт в ответе')
+  assert.equal(lesson.causeStatus, 'hypothesis')
+  assert.equal(lesson.fix, 'Правильно: в девять утра')
+  assert.equal(lesson.fixStatus, 'hypothesis')
+  const metadata = () => ({ ...kb[DB].prepare('SELECT source, task_ref FROM lessons WHERE id = ?').get(lesson.id) })
+  assert.deepEqual(metadata(), { source: 'owner-correction:voice', task_ref: String(first.id) })
+  assert.equal(propose(mem, phrase, context).action, 'duplicate')
+  assert.equal(mem.lessons.get(lesson.id).occurrences, 1)
+
+  kb.retire(first.id, 'повторная проверка')
+  const rival = kb.add({ project: context.project, question, answer: 'В 11:30', provenance: 'user-explicit' })
+  const second = propose(mem, phrase, { ...context, lastAnswer: 'Ответ был в 11:30' })
+  assert.equal(second.action, 'conflict')
+  assert.equal(second.relatedId, rival.id)
+  assert.deepEqual(mem.lessons.list().map((l) => [l.id, l.occurrences]), [[lesson.id, 2]])
+  assert.equal(metadata().task_ref, String(second.id))
+})
+
+test('incomplete and refused corrections leave no lessons, and a trial rolls back both records', () => {
+  const context = { lastQuestion: 'Во сколько планёрка', lastAnswer: 'В 11:30' }
+  assert.equal(propose(mem, 'исправь предыдущее значение', context).action, 'incomplete')
+  assert.equal(propose(mem, 'нет, правильно password=MySecretPassword123', context).reason, 'secret')
+  assert.deepEqual(mem.lessons.list(), [])
+
+  trialRun(kb, () => {
+    const made = propose(mem, 'нет, правильно в девять утра', context)
+    assert.equal(made.action, 'candidate')
+    assert.ok(kb.get(made.id))
+    assert.equal(mem.lessons.list().length, 1)
+  })
+  assert.deepEqual(kb.list(), [])
+  assert.deepEqual(mem.lessons.list(), [])
+  assert.equal(propose(mem, 'нет, правильно в девять утра', { ...context, lastAnswer: '' }).action, 'candidate')
+  assert.deepEqual(mem.lessons.list(), [])
+})
+
+test('a correction longer than a usual lesson fix can still be reviewed', () => {
+  const correction = 'Подтверждать заявки после проверки расписания. '.repeat(15).trim().slice(0, -1)
+  const result = propose(mem, `нет, правильно ${correction}`, { lastQuestion: 'Когда подтверждать заявки', lastAnswer: 'Сразу' })
+  assert.equal(result.action, 'candidate')
+  const [lesson] = mem.lessons.list()
+  assert.equal(lesson.fix, `Правильно: ${correction}`)
+  assert.equal(mem.lessons.setFix(lesson.id, lesson.fix, { provenance: 'user-confirmed', verification: 'проверено' }).fixStatus, 'verified')
+})
+
+test('recall disputes linked candidates for facts without questions until the candidate is retired', () => {
+  const fact = kb.add({ answer: 'Заказы диспетчерской принимаются с 8 до 20', provenance: 'user-explicit' })
+  const candidate = kb.add({ answer: 'Только по будням', provenance: 'extracted', relatedId: fact.id, source: 'agent:codex' })
+  const read = () => recall(mem, 'заказы диспетчерской', { now: tick })
+  assert.equal(read().knowledge[0].disputed, true)
+  assert.doesNotMatch(formatRecall(read()), /по будням/)
+  kb.retire(candidate.id, 'закрыто')
+  assert.equal(read().knowledge[0].disputed, false)
 })
 
 // ---------------------------------------------------------------- 8. projects
@@ -431,7 +504,7 @@ async function bridgeOn(dir, extraEnv) {
     cwd: join(import.meta.dirname, '..'),
     env: {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LOCALAPPDATA: home, HOME: home, USERPROFILE: home,
-      JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB_DIR: dir, ...extraEnv,
+      JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB_DIR: dir, ...extraEnv,
     },
   })
   let log = ''
@@ -474,7 +547,7 @@ test('11. starting the real bridge on a schema-1 file — memory flag off or on 
       assert.equal(answer.hit, true, JSON.stringify(env))
       assert.equal(answer.answer, 'В Амстердаме')
       assert.match(log, /\[knowledge\] ready \(schema 1, compatibility mode: not migrated\)/)
-      assert.doesNotMatch(log, /schema 1 → 2/)
+      assert.doesNotMatch(log, /schema 1 → [23]/)
       if (env.JARVIS_MEMORY === '1') assert.match(log, /\[memory\] unavailable, running without it — .*schema 1/)
       else assert.doesNotMatch(log, /\[memory\]/)
       const after = schemaOf(file)
@@ -522,7 +595,7 @@ test('11. explicit migration: checked first, a verified backup, every record kep
     const v1 = schemaOf(join(old, 'knowledge.db'))
     const r = migrateKnowledge({ dir: old, now: tick })
     assert.equal(r.status, 'migrated')
-    assert.deepEqual([r.from, r.to, r.records], [1, 2, 3])
+    assert.deepEqual([r.from, r.to, r.records], [1, 3, 3])
     assert.ok(existsSync(r.backup))
     if (process.platform !== 'win32') assert.equal(statSync(r.backup).mode & 0o777, 0o600)
     // The backup is the schema-1 file, record for record.
@@ -532,7 +605,7 @@ test('11. explicit migration: checked first, a verified backup, every record kep
     kb = openKnowledge({ dir: old, now: tick })
     mem = createMemory(kb, { now: tick })
     const db = kb[DB]
-    assert.equal(kb.schemaVersion, 2)
+    assert.equal(kb.schemaVersion, 3)
     assert.equal(kb.needsMigration, false)
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
     db.prepare("INSERT INTO knowledge_fts (knowledge_fts) VALUES ('integrity-check')").run()
@@ -559,7 +632,7 @@ test('11. running the migration again does nothing: no second backup, the data b
     migrateKnowledge({ dir: old, now: tick })
     const once = schemaOf(join(old, 'knowledge.db'))
     const again = migrateKnowledge({ dir: old, now: tick })
-    assert.deepEqual(again, { status: 'already', from: 2, to: 2, records: 3, backup: null })
+    assert.deepEqual(again, { status: 'already', from: 3, to: 3, records: 3, backup: null })
     assert.deepEqual(schemaOf(join(old, 'knowledge.db')), once)
     assert.equal(backups(old).length, 1)
   } finally {
@@ -610,7 +683,7 @@ test('11. restore puts the schema-1 backup back; the replaced file is kept, not 
     assert.deepEqual(restored.rows, v1.rows)
     assert.deepEqual(restored.objects, v1.objects)
     const kept = schemaOf(r.replaced)
-    assert.equal(kept.version, 2)
+    assert.equal(kept.version, 3)
     assert.ok(kept.rows.some((x) => x.answer === 'правило после миграции'))
     assert.ok(existsSync(backup), 'the backup itself stays')
     // The restored file opens in compatibility mode, and can be migrated again.
@@ -620,7 +693,7 @@ test('11. restore puts the schema-1 backup back; the replaced file is kept, not 
     kb.close()
     assert.equal(migrateKnowledge({ dir: old, now: tick }).status, 'migrated')
     kb = openKnowledge({ dir: old, now: tick })
-    assert.equal(kb.schemaVersion, 2)
+    assert.equal(kb.schemaVersion, 3)
     // A damaged or missing backup is refused before anything is touched.
     kb.close()
     const now2 = schemaOf(join(old, 'knowledge.db'))
@@ -644,7 +717,7 @@ async function productionKnowledge() {
   return { mod: await import(pathToFileURL(join(where, 'knowledge.mjs')).href), where }
 }
 
-test('11. rollback compatibility: production code refuses schema 2 safely and works again on the restored backup', async (t) => {
+test('11. rollback compatibility: production code refuses schema 3 safely and works again on the restored backup', async (t) => {
   const prod = await productionKnowledge()
   if (!prod) return t.skip('git with commit 3e6c689 is not available here')
   const old = mkdtempSync(join(tmpdir(), 'jarvis-v1-'))
@@ -652,7 +725,7 @@ test('11. rollback compatibility: production code refuses schema 2 safely and wo
     makeV1(old)
     const { backup } = migrateKnowledge({ dir: old, now: tick })
     assert.throws(() => prod.mod.openKnowledge({ dir: old }), { code: 'newer-schema' })
-    assert.equal(schemaOf(join(old, 'knowledge.db')).version, 2, 'the refusal did not damage it')
+    assert.equal(schemaOf(join(old, 'knowledge.db')).version, 3, 'the refusal did not damage it')
     restoreKnowledge({ dir: old, backup, now: tick })
     const kbOld = prod.mod.openKnowledge({ dir: old })
     assert.equal(kbOld.findExact('Где стоит сервер')[0].answer, 'В Амстердаме')
@@ -671,7 +744,7 @@ test('11. migrate-check works on a copy and leaves the original file as it was',
     const out = []
     const code = await runMemory(['migrate-check', join(old, 'knowledge.db')], { mem: null, io: { tty: false, ask: async () => '', out: (s) => out.push(s), err: (s) => out.push(s) } })
     assert.equal(code, 0, out.join('\n'))
-    assert.match(out.join('\n'), /схема 1 → 2; целостность ok; индекс ok; записей 3 → 3/)
+    assert.match(out.join('\n'), /схема 1 → 3; целостность ok; индекс ok; записей 3 → 3/)
     assert.match(out.join('\n'), /повторный запуск: ничего не изменил/)
     const d = new DatabaseSync(join(old, 'knowledge.db'), { readOnly: true })
     assert.equal(d.prepare('PRAGMA user_version').get().user_version, 1)
@@ -688,13 +761,149 @@ test('episodes keep the order of events, skip an immediate repeat, and are cappe
   const small = createMemory(kb, { now: tick, episodesMax: 5 })
   const a = small.episodes.add({ project: 'jarvis', kind: 'request', summary: 'как дела' })
   assert.equal(small.episodes.add({ project: 'jarvis', kind: 'request', summary: 'как дела' }).id, a.id, 'a repeat within a minute is the same event')
-  for (let i = 0; i < 7; i++) small.episodes.add({ project: 'jarvis', kind: 'action', summary: `шаг ${i}` })
+  for (let i = 0; i < 4; i++) small.episodes.add({ project: 'jarvis', kind: 'action', summary: `шаг ${i}` })
+  clock += 181 * 86_400_000
+  for (let i = 4; i < 7; i++) small.episodes.add({ project: 'jarvis', kind: 'action', summary: `шаг ${i}` })
   small.episodes.add({ project: 'yug-transfer', kind: 'request', summary: 'заказы' })
   const left = small.episodes.recent({ project: 'jarvis', limit: 50 })
   assert.equal(left.length, 5)
-  assert.equal(left[0].summary, 'шаг 6')
+  assert.deepEqual(left.map((e) => e.summary), ['шаг 6', 'шаг 5', 'шаг 4', 'шаг 3', a.summary])
   assert.equal(small.episodes.recent({ project: 'yug-transfer' }).length, 1, 'the cap is per project')
   assert.ok(EPISODES_MAX >= 1000)
+})
+
+test('the cap keeps young episodes and warns once per UTC day', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const small = createMemory(kb, { now: tick, episodesMax: 1 })
+  const add = (summary) => small.episodes.add({ project: 'jarvis', kind: 'action', summary })
+  const first = add('first')
+  clock += 179 * 86_400_000
+  const rest = [add('second'), add('third')]
+  assert.deepEqual(small.episodes.recent().map((e) => e.id), [rest[1].id, rest[0].id, first.id])
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+    ['[memory] episodes over cap 2, kept for the 180-day policy'],
+  ])
+  clock += 86_400_000
+  add('fourth')
+  assert.equal(warn.mock.callCount(), 2)
+})
+
+test('the cap honours a longer retention period', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const small = createMemory(kb, { now: tick, episodesMax: 1, retentionDays: 200 })
+  const add = (summary) => small.episodes.add({ project: 'jarvis', kind: 'action', summary })
+  const first = add('first')
+  clock += 181 * 86_400_000
+  add('second')
+  assert.ok(small.episodes.recent().some((e) => e.id === first.id))
+  assert.deepEqual(warn.mock.calls[0].arguments, ['[memory] episodes over cap 2, kept for the 200-day policy'])
+  clock += 20 * 86_400_000
+  add('third')
+  assert.ok(!small.episodes.recent().some((e) => e.id === first.id))
+})
+
+test('the cap evicts old analysed requests before newer history and keeps references', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const project = 'jarvis'
+  const add = (kind, summary, extra) => mem.episodes.add({ project, kind, summary, ...extra })
+  const pending = add('request', 'Запрос без анализа')
+  const task = mem.tasks.start({ project, goal: 'Проверить состояние моста' })
+  const taskEpisode = add('action', 'Проверка логов', { taskId: task.id })
+  const lesson = mem.lessons.record({ project, problem: 'Ошибка соединения' })
+  const lessonEpisode = add('error', lesson.problem, { signature: lesson.signature })
+  assert.equal(propose(mem, 'Запомни, что я люблю капучино', { project }).action, 'candidate')
+  const feedback = mem.episodes.recent({ kind: 'feedback', limit: 1 })[0]
+  const autolearn = createAutoLearner({ mem })
+  const taskRequest = mem.episodes.forTask(task.id)[0]
+  autolearn.enqueue({ project, text: taskRequest.summary })
+  await autolearn.drain()
+  const taskMark = mem.episodes.recent({ kind: 'status', limit: 1 })[0]
+  const analysed = add('request', 'Какая погода в Сочи?')
+  autolearn.enqueue({ project, text: analysed.summary })
+  await autolearn.drain()
+  const mark = mem.episodes.recent({ kind: 'status', limit: 1 })[0]
+  const newer = add('action', 'Более новое действие')
+
+  clock += 201 * 86_400_000
+  const small = createMemory(kb, { now: tick, episodesMax: mem.episodes.recent().length, retentionDays: 200 })
+  const fresh = small.episodes.add({ project, kind: 'action', summary: 'Новое действие' })
+  const ids = small.episodes.recent().map((e) => e.id)
+  assert.ok(!ids.includes(analysed.id))
+  for (const e of [pending, taskRequest, taskEpisode, lessonEpisode, feedback, taskMark, mark, newer, fresh]) assert.ok(ids.includes(e.id))
+  small.episodes.add({ project, kind: 'action', summary: 'Ещё одно действие' })
+  const remaining = small.episodes.recent().map((e) => e.id)
+  assert.ok(!remaining.includes(mark.id), 'the orphan mark is older than the next action')
+  assert.ok(remaining.includes(taskMark.id), 'a surviving request keeps its mark')
+  assert.ok(remaining.includes(newer.id))
+  assert.equal(warn.mock.callCount(), 0)
+})
+
+test('retention prunes only old eligible history and leaves durable records intact', async () => {
+  const project = 'jarvis'
+  const add = (kind, summary, extra) => mem.episodes.add({ project, kind, summary, ...extra })
+  const autolearn = createAutoLearner({ mem })
+  const analysed = add('request', 'Какая погода в Сочи?')
+  const task = mem.tasks.start({ project, goal: 'Проверить состояние моста' })
+  const taskRequest = mem.episodes.forTask(task.id)[0]
+  const taskEpisode = add('action', 'Проверка логов', { taskId: task.id })
+  for (const e of [analysed, taskRequest]) autolearn.enqueue({ project, text: e.summary })
+  await autolearn.drain()
+  const pending = add('request', 'Откуда отправляется автобус?')
+  const lesson = mem.lessons.record({ project, problem: 'Ошибка соединения' })
+  const lessonEpisode = add('error', lesson.problem, { signature: lesson.signature })
+  const skill = mem.skills.add({ project, lessonId: lesson.id, name: 'Проверка связи', appliesWhen: 'Нет связи', steps: ['Проверить логи'], provenance: 'user-confirmed' })
+  kb.add({ project, kind: 'rule', answer: 'Проверять логи перед перезапуском', provenance: 'user-explicit' })
+  const candidate = propose(mem, 'Запомни, что я люблю капучино', { project })
+  assert.equal(candidate.action, 'candidate')
+  const feedback = mem.episodes.recent({ kind: 'feedback', limit: 1 })[0]
+  const kept = add('action', 'Решение владельца')
+  const tables = ['knowledge', 'lessons', 'skills']
+  const durable = () => tables.map((table) => kb[DB].prepare(`SELECT * FROM ${table} ORDER BY id`).all())
+  const before = durable()
+  assert.equal(mem.skills.get(skill.id).lessonId, lesson.id)
+
+  clock += 181 * 86_400_000
+  const recent = add('request', 'Свежий вопрос')
+  const report = mem.episodes.prune({ analyze: (e) => e.id === kept.id ? 'keep' : undefined })
+  assert.deepEqual(report, { deleted: 2, kept: { unanalysed: 1, referenced: 5, analyzer: 1 }, pending: [pending.id] })
+  const ids = mem.episodes.recent().map((e) => e.id)
+  assert.ok(!ids.includes(analysed.id))
+  for (const e of [pending, taskRequest, taskEpisode, lessonEpisode, feedback, kept, recent]) assert.ok(ids.includes(e.id))
+  assert.deepEqual(durable(), before)
+  assert.deepEqual(mem.episodes.prune().pending, [pending.id], 'the retained task request still has its mark')
+})
+
+test('daily retention queues old requests before pruning and can prune them once autolearn finishes', async () => {
+  const project = 'jarvis'
+  const request = mem.episodes.add({ project, kind: 'request', summary: 'Какая погода в Сочи?' })
+  clock += 181 * 86_400_000
+  const autolearn = createAutoLearner({ mem })
+  const log = []
+  const report = retention(mem, { autolearn, log: (line) => log.push(line) })
+  assert.deepEqual(report.pending, [request.id])
+  assert.equal(autolearn.status().queued, 1)
+  assert.match(log[0], /pending 1/)
+  await autolearn.drain()
+  assert.equal(retention(mem, { autolearn }).deleted, 1)
+  assert.deepEqual(mem.episodes.recent({ kind: 'request' }), [])
+
+  clock += 181 * 86_400_000
+  assert.equal(retention(mem, { autolearn }).deleted, 1, 'the orphan mark ages out too')
+  const repeat = mem.episodes.add({ project, kind: 'request', summary: request.summary })
+  clock += 181 * 86_400_000
+  assert.deepEqual(retention(mem, { autolearn }).pending, [repeat.id])
+  await autolearn.drain()
+  assert.equal(retention(mem, { autolearn }).deleted, 1, 'an earlier run in the same process does not block re-analysis')
+})
+
+test('admin prune accepts a numeric age and reports retained history', async () => {
+  const request = mem.episodes.add({ project: 'jarvis', kind: 'request', summary: 'Старый вопрос' })
+  mem.episodes.add({ project: 'jarvis', kind: 'action', summary: 'Старое действие' })
+  clock += 2 * 86_400_000
+  const t = io(['да'])
+  assert.equal(await runMemory(['prune', '--days', '1'], { mem, io: t.io }), 0)
+  assert.match(t.out.join('\n'), /Удалено эпизодов: 1/)
+  assert.match(t.out.join('\n'), new RegExp(`Ожидают анализа: ${request.id}`))
 })
 
 test('similar past episodes are found by another phrasing', () => {
@@ -721,20 +930,96 @@ test('secrets do not reach the memory: blanked in episodes and tasks, refused in
   }
 })
 
+test('recall pairs a repeated request with its own earlier outcome and logs the episode IDs', () => {
+  const question = 'Где хранится архив журнала?'
+  const task = mem.tasks.start({ project: 'jarvis', goal: question })
+  const [request] = mem.episodes.forTask(task.id)
+  mem.episodes.add({ project: 'jarvis', kind: 'result', summary: 'Чужой результат' })
+  mem.tasks.finish(task.id, 'Архив был в /var/archive')
+  const outcome = mem.episodes.forTask(task.id).at(-1)
+  const current = mem.tasks.start({ project: 'jarvis', goal: question })
+  const [currentRequest] = mem.episodes.forTask(current.id)
+  const past = [{ askedAt: request.createdAt, request: question, outcome: 'ok', answer: outcome.summary }]
+  assert.deepEqual(recall(mem, question, { now: tick }).past, past)
+  mem.tasks.finish(current.id, 'Ответ текущего запроса')
+  const r = recall(mem, question, { now: tick, requestId: currentRequest.id })
+  assert.deepEqual(r.past, past)
+  assert.match(recallLog(r), new RegExp(`past=#${request.id},#${outcome.id}`))
+  assert.match(formatRecall(r), /Раньше спрашивал \(история\).*Архив был/)
+  assert.match(formatRecall(r, 'en'), /Previously asked \(history\).*Архив был/)
+})
+
+test('recall bounds unlinked exchanges by project, age and the next request', () => {
+  const question = 'Где хранится архив журнала?'
+  const exchange = (project, summary) => {
+    const request = mem.episodes.add({ project, kind: 'request', summary: question })
+    mem.episodes.add({ project, kind: 'result', summary })
+    return request
+  }
+  exchange('jarvis', 'Устаревший путь')
+  clock += 181 * 86_400_000
+  exchange('yug-transfer', 'Путь другого проекта')
+  exchange('shared', 'Путь общего проекта')
+  assert.deepEqual(recall(mem, question, { now: tick }).past, [])
+  const request = exchange('jarvis', 'Ответ из прошлого')
+  clock += 61_000
+  mem.episodes.add({ project: 'jarvis', kind: 'request', summary: question })
+  mem.episodes.add({ project: 'jarvis', kind: 'request', summary: 'Как настроить микрофон?' })
+  mem.episodes.add({ project: 'jarvis', kind: 'error', summary: 'Ошибка микрофона' })
+  assert.deepEqual(recall(mem, question, { now: tick }).past,
+    [{ askedAt: request.createdAt, request: question, outcome: 'result', answer: 'Ответ из прошлого' }])
+})
+
+test('past exchanges fit the remaining budget and yield to recalled knowledge', () => {
+  const question = 'Где хранится архив журнала?'
+  mem.episodes.add({ project: 'jarvis', kind: 'request', summary: question })
+  mem.episodes.add({ project: 'jarvis', kind: 'feedback', summary: 'а'.repeat(300), detail: 'Уточнение пути' })
+  const r = recall(mem, question, { now: tick, budget: 400 })
+  assert.equal(r.past.length, 1)
+  assert.ok(formatRecall(r, 'ru').split('\n')[1].length <= 400)
+  assert.deepEqual(recall(mem, question, { now: tick, budget: 300 }).past, [])
+  const fact = kb.add({ kind: 'fact', question, answer: 'Архив в /srv/archive', provenance: 'user-explicit', source: 'cli' })
+  const known = recall(mem, question, { now: tick })
+  assert.deepEqual(known.used.knowledge, [fact.id])
+  assert.deepEqual(known.past, [])
+})
+
 // ---------------------------------------------------------------- lessons → skills → reuse
 
 test('an error, its verified fix and the skill made of it come back for a similar error', () => {
   const l = mem.lessons.record({ project: 'jarvis', problem: 'Мост не стартует: отсутствует node_modules после обновления', conditions: 'после установки релиза' })
   mem.lessons.setCause(l.id, 'релиз без node_modules', { provenance: 'user-confirmed' })
-  mem.lessons.setFix(l.id, 'npm ci --omit=dev в каталоге проекта', { provenance: 'user-confirmed', verification: 'мост поднялся', regressionTest: 'tests/bridgeEnv.test.mjs' })
+  mem.lessons.setFix(l.id, 'npm ci --omit=dev в ./opt/jarvis', { provenance: 'user-confirmed', verification: 'мост поднялся', regressionTest: 'tests/bridgeEnv.test.mjs' })
   const s = mem.lessons.toSkill(l.id, { name: 'Восстановить зависимости моста', steps: ['npm ci --omit=dev', 'systemctl status jarvis-bridge'], changesWorld: true, provenance: 'user-confirmed' })
   assert.equal(s.status, 'verified')
   assert.equal(mem.lessons.get(l.id).skillId, s.id)
   const r = recall(mem, 'после обновления мост не стартует', { now: tick })
   assert.deepEqual(r.used.lessons, [l.id])
   const text = formatRecall(r)
-  assert.match(text, /проверенное решение: «npm ci --omit=dev в \/opt\/jarvis»/)
+  assert.match(text, /проверенное решение: «npm ci --omit=dev в \.\/opt\/jarvis»/)
+  assert.match(text, /причина: «релиз без node_modules»/)
+  assert.match(text, /проверка: «мост поднялся»/)
+  assert.match(formatRecall(r, 'en'), /cause: «релиз без node_modules».*verification: «мост поднялся»/)
   assert.match(text, /не считай их разрешением на действие/)
+})
+
+test('recall filters lesson and skill candidates before ranking and logs only confirmed items in budget', () => {
+  const problem = 'Мост не стартует после обновления'
+  const legacy = mem.lessons.record({ problem, signature: 'legacy' })
+  const verified = mem.lessons.record({ problem, signature: 'verified' })
+  mem.lessons.setFix(verified.id, 'Восстановить зависимости', { provenance: 'user-confirmed', verification: 'Мост запустился' })
+  const skill = mem.lessons.toSkill(verified.id, { name: 'Запуск моста после обновления', provenance: 'user-confirmed' })
+  for (let i = 0; i < 10; i++) {
+    const candidate = mem.lessons.record({ problem, signature: `candidate:${i}` })
+    mem.lessons.setFix(candidate.id, 'Непроверенный шаг', { provenance: 'model' })
+    mem.lessons.toSkill(candidate.id, { name: `${problem} (вариант ${i})`, provenance: 'model' })
+  }
+  const r = recall(mem, problem, { now: tick })
+  assert.deepEqual(r.lessons.map((l) => l.id).sort(), [legacy.id, verified.id])
+  assert.deepEqual(r.skills.map((s) => s.id), [skill.id])
+  assert.deepEqual(r.used, [{ target: 'lesson', id: verified.id }, { target: 'skill', id: skill.id }])
+  assert.doesNotMatch(formatRecall(r), /Непроверенный шаг/)
+  assert.deepEqual(recall(mem, problem, { now: tick, budget: 0 }).used, [])
 })
 
 test('a skill from an unverified fix, or made by the model, is only a hypothesis', () => {
@@ -811,7 +1096,8 @@ test('record #1: the reverse share matters — every word of the question in the
 test('record #1: nothing relevant is an empty recall and no note at all — no invented fact', () => {
   kb.add(RECORD_1)
   const r = recall(mem, 'расскажи анекдот про программистов', { now: tick })
-  assert.deepEqual(r.used, { knowledge: [], conflicts: [], skills: [], lessons: [], task: null })
+  // Stage 3 C reports prompt usage as target/id pairs.
+  assert.deepEqual(r.used, [])
   assert.equal(formatRecall(r), null)
   assert.equal(decide(kb, 'расскажи анекдот про программистов').reason, 'unknown')
 })
@@ -842,7 +1128,7 @@ test('admin: verifying, retiring and deleting need a person at a terminal; readi
   assert.equal(await runMemory(['tasks'], { mem, io: t.io }), 0)
   assert.equal(await runMemory(['status'], { mem, io: t.io }), 0)
   assert.match(t.out.join('\n'), /Проверить логи/)
-  assert.match(t.out.join('\n'), /схема 2/)
+  assert.match(t.out.join('\n'), /схема 3/)
 })
 
 test('admin: a fix is verified only when the person gives the check and says yes', async () => {
@@ -863,4 +1149,26 @@ test('admin: recall shows what would be passed on, and says so when nothing woul
   await runMemory(['recall', 'расскажи', 'анекдот'], { mem, io: t.io })
   assert.match(t.out.join('\n'), /Капучино/)
   assert.match(t.out.join('\n'), /Ничего не будет передано/)
+})
+
+test('the cap and the pruning share the window the memory was created with (codex review j-20261206-c040d3)', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { openKnowledge } = await import('../bridge/knowledge.mjs')
+  const { createMemory, retention } = await import('../bridge/memory.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'win-'))
+  const kb = openKnowledge({ dir })
+  try {
+    let t = Date.parse('2026-01-01T00:00:00Z')
+    const mem = createMemory(kb, { retentionDays: 30, now: () => new Date(t) })
+    assert.equal(mem.retentionDays, 30)
+    mem.episodes.add({ project: 'jarvis', kind: 'result', summary: 'старый результат', outcome: 'ok' })
+    t += 60 * 86_400_000
+    // retention() with no days uses the memory's own 30 days: the 60-day-old result goes.
+    assert.equal(retention(mem).deleted, 1)
+  } finally {
+    kb.close?.()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

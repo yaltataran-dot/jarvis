@@ -3,9 +3,14 @@ import './index.css'
 import App from './App.tsx'
 import { ErrorBoundary } from './ui/ErrorBoundary.tsx'
 import { installFaultLog } from './lib/faultLog.ts'
+import { domRepairs, installDomGuard } from './lib/domGuard.ts'
 import { embedRequest } from './ui/embed.ts'
 
 installFaultLog()
+// Before React's first commit: a page translator that ignores translate="no"
+// must not be able to take the interface (and the voice loop) down. See domGuard.ts.
+installDomGuard()
+Object.defineProperty(window, '__jarvisDomRepairs', { configurable: true, get: domRepairs })
 
 const { embedded } = embedRequest(location.search, window.parent !== window)
 

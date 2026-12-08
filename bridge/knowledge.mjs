@@ -33,12 +33,9 @@ import { redact } from './computer.mjs'
  */
 export const KINDS = ['fact', 'preference', 'qa', 'self', 'note', 'rule', 'decision', 'constraint']
 
-/**
- * Whose a record is. Every record belongs to exactly one: JARVIS's own, the
- * Yug-Transfer project's, or — only when the user says so — shared by both.
- * A search for one project sees that project and `shared`, never the other.
- */
-export const PROJECTS = ['jarvis', 'yug-transfer', 'shared']
+/** A record belongs to one project. Dialog searches keep their existing shared fallback. */
+const V2_PROJECTS = ['jarvis', 'yug-transfer', 'shared']
+export const PROJECTS = [...V2_PROJECTS, 'tech', 'helpers']
 export const DEFAULT_PROJECT = 'jarvis'
 
 /** The ways a record leaves search: replaced by a newer answer, or retired as out of date. */
@@ -101,7 +98,7 @@ function clean(value, max, field, { required = false } = {}) {
   return text
 }
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 const inList = (values) => values.map((v) => `'${v}'`).join(',')
 
@@ -283,14 +280,57 @@ CREATE UNIQUE INDEX voice_aliases_live ON voice_aliases (pkey) WHERE status = 'c
 CREATE INDEX voice_aliases_pkey ON voice_aliases (pkey, status);
 `
 
-const SCHEMA = KNOWLEDGE_TABLE + KNOWLEDGE_FTS + KNOWLEDGE_TRIGGERS + MEMORY_TABLES
+// The API keeps submit metadata beside the record so it follows its lifetime.
+const API_SCHEMA = `
+ALTER TABLE knowledge ADD COLUMN evidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE knowledge ADD COLUMN task_ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE skills ADD COLUMN source TEXT NOT NULL DEFAULT '';
+ALTER TABLE skills ADD COLUMN evidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE skills ADD COLUMN task_ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE lessons ADD COLUMN source TEXT NOT NULL DEFAULT '';
+ALTER TABLE lessons ADD COLUMN evidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE lessons ADD COLUMN task_ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE lessons ADD COLUMN provenance TEXT NOT NULL DEFAULT '';
+ALTER TABLE lessons ADD COLUMN retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1));
+
+CREATE TABLE memory_submission_keys (
+  principal TEXT NOT NULL,
+  key_hash  TEXT NOT NULL,
+  project   TEXT NOT NULL,
+  target    TEXT NOT NULL,
+  target_id INTEGER NOT NULL,
+  PRIMARY KEY (principal, key_hash)
+);
+CREATE TABLE memory_audit (
+  id        INTEGER PRIMARY KEY,
+  at        TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  via       TEXT NOT NULL DEFAULT '',
+  action    TEXT NOT NULL CHECK (action IN ('search','submit','review','candidates','denied','rejected')),
+  project   TEXT NOT NULL,
+  target    TEXT NOT NULL CHECK (target IN ('knowledge','lesson','skill','')),
+  target_id INTEGER,
+  outcome   TEXT NOT NULL,
+  detail    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX memory_audit_at ON memory_audit (at);
+CREATE INDEX memory_audit_principal_at ON memory_audit (principal, at);
+CREATE TRIGGER memory_audit_no_update BEFORE UPDATE ON memory_audit BEGIN
+  SELECT RAISE(ABORT, 'memory audit is append-only');
+END;
+CREATE TRIGGER memory_audit_no_delete BEFORE DELETE ON memory_audit BEGIN
+  SELECT RAISE(ABORT, 'memory audit is append-only');
+END;
+`
+
+const SCHEMA = KNOWLEDGE_TABLE + KNOWLEDGE_FTS + KNOWLEDGE_TRIGGERS + MEMORY_TABLES + API_SCHEMA
 
 /** The columns schema 1 had, in the order they are copied over. */
 const V1_COLUMNS =
   'id, kind, topic, question, qkey, answer, provenance, confidence, status, volatile, source, created_at, updated_at, confirmed_at, expires_at, hits'
 
 /**
- * Schema 1 to 2, in one transaction: either all of it happens or none does.
+ * Schema 1 to 2, inside the migration transaction.
  *
  * SQLite cannot widen a CHECK, so the knowledge table is rebuilt with the same
  * ids (the full-text index refers to rows by id) and every v1 record is given
@@ -298,32 +338,54 @@ const V1_COLUMNS =
  * rebuilt from the table so the two cannot disagree.
  */
 function migrateV1toV2(db) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const records = db.prepare('SELECT COUNT(*) AS n FROM knowledge').get().n
+  const records = db.prepare('SELECT COUNT(*) AS n FROM knowledge').get().n
+  db.exec(`
+    DROP TRIGGER knowledge_ai; DROP TRIGGER knowledge_ad; DROP TRIGGER knowledge_au;
+    ALTER TABLE knowledge RENAME TO knowledge_v1;
+    DROP INDEX knowledge_qkey;
+  `)
+  db.exec(KNOWLEDGE_TABLE.replace(inList(PROJECTS), inList(V2_PROJECTS)))
+  db.exec(`INSERT INTO knowledge (${V1_COLUMNS}, project) SELECT ${V1_COLUMNS}, '${DEFAULT_PROJECT}' FROM knowledge_v1`)
+  db.exec('DROP TABLE knowledge_v1')
+  db.exec(KNOWLEDGE_TRIGGERS)
+  db.exec("INSERT INTO knowledge_fts (knowledge_fts) VALUES ('rebuild')")
+  db.exec(MEMORY_TABLES.replaceAll(inList(PROJECTS), inList(V2_PROJECTS)))
+  // Checked before COMMIT, so a migration that lost or garbled anything never lands.
+  const after = db.prepare('SELECT COUNT(*) AS n FROM knowledge').get().n
+  if (after !== records) throw new Error(`${after} of ${records} records copied`)
+  db.exec("INSERT INTO knowledge_fts (knowledge_fts) VALUES ('integrity-check')")
+  const ok = db.prepare('PRAGMA integrity_check').get().integrity_check
+  if (ok !== 'ok') throw new Error(`integrity check: ${ok}`)
+  db.exec('PRAGMA user_version = 2')
+}
+
+/** Widen just the project CHECKs. The FTS tables still point to the same names and rowids. */
+function migrateV2toV3(db) {
+  const oldProjects = inList(V2_PROJECTS)
+  const objects = db.prepare('SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type = ? AND sql IS NOT NULL')
+  for (const table of ['knowledge', 'tasks', 'episodes', 'skills', 'lessons', 'voice_aliases']) {
+    const { sql } = objects.get(table, 'table')
+    const projectCheck = `project IN (${oldProjects})`
+    if (!sql.includes(projectCheck)) throw new Error(`unexpected project CHECK on ${table}`)
+    const indexes = objects.all(table, 'index')
+    const triggers = objects.all(table, 'trigger')
+    const before = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n
+    db.exec(sql.replace(`CREATE TABLE ${table}`, `CREATE TABLE ${table}_v3`)
+      .replace(projectCheck, `project IN (${inList(PROJECTS)})`))
     db.exec(`
-      DROP TRIGGER knowledge_ai; DROP TRIGGER knowledge_ad; DROP TRIGGER knowledge_au;
-      ALTER TABLE knowledge RENAME TO knowledge_v1;
-      DROP INDEX knowledge_qkey;
+      INSERT INTO ${table}_v3 SELECT * FROM ${table};
+      DROP TABLE ${table};
+      ALTER TABLE ${table}_v3 RENAME TO ${table};
     `)
-    db.exec(KNOWLEDGE_TABLE)
-    db.exec(`INSERT INTO knowledge (${V1_COLUMNS}, project) SELECT ${V1_COLUMNS}, '${DEFAULT_PROJECT}' FROM knowledge_v1`)
-    db.exec('DROP TABLE knowledge_v1')
-    db.exec(KNOWLEDGE_TRIGGERS)
-    db.exec("INSERT INTO knowledge_fts (knowledge_fts) VALUES ('rebuild')")
-    db.exec(MEMORY_TABLES)
-    // Checked before COMMIT, so a migration that lost or garbled anything never lands.
-    const after = db.prepare('SELECT COUNT(*) AS n FROM knowledge').get().n
-    if (after !== records) throw new Error(`${after} of ${records} records copied`)
-    db.exec("INSERT INTO knowledge_fts (knowledge_fts) VALUES ('integrity-check')")
-    const ok = db.prepare('PRAGMA integrity_check').get().integrity_check
-    if (ok !== 'ok') throw new Error(`integrity check: ${ok}`)
-    db.exec('PRAGMA user_version = 2')
-    db.exec('COMMIT')
-  } catch (err) {
-    db.exec('ROLLBACK')
-    throw new KnowledgeError('migration-failed', `schema 1 → 2 failed and was rolled back: ${err.message}`)
+    const after = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n
+    if (after !== before) throw new Error(`${table}: ${after} of ${before} records copied`)
+    for (const object of [...indexes, ...triggers]) db.exec(object.sql)
   }
+  for (const table of ['knowledge', 'episodes', 'skills', 'lessons']) {
+    db.exec(`INSERT INTO ${table}_fts (${table}_fts, rank) VALUES ('integrity-check', 1)`)
+  }
+  db.exec(API_SCHEMA)
+  db.exec('PRAGMA user_version = 3')
 }
 
 /**
@@ -335,7 +397,8 @@ function migrateV1toV2(db) {
  * migration does not run. The file is private from the first byte.
  */
 export function backupBeforeMigration(db, file, at) {
-  const path = `${file}.v1-${at.replace(/[:.]/g, '-')}.bak`
+  const version = db.prepare('PRAGMA user_version').get().user_version
+  const path = `${file}.v${version}-${at.replace(/[:.]/g, '-')}.bak`
   if (existsSync(path)) throw new KnowledgeError('backup-failed', `${path} already exists`)
   closeSync(openSync(path, 'w', PRIVATE_FILE))
   try {
@@ -371,15 +434,15 @@ const check = (db) => {
 }
 
 /**
- * Migrate the knowledge base in `dir` from schema 1 to 2 — the ONLY way a
+ * Migrate the knowledge base in `dir` to the current schema — the ONLY way a
  * schema changes. The bridge and the CLIs never call it on their own; a person
  * runs it (scripts/memory.mjs migrate), with the bridge stopped.
  *
- * In order: the file must exist (nothing is created), be schema 1 and pass an
+ * In order: the file must exist (nothing is created), be schema 1 or 2 and pass an
  * integrity check; a backup is written and checked on its own; the migration
  * runs in one transaction that checks the record count, the index and the
  * integrity before it commits. Any failure leaves the file as it was.
- * Running it again on a schema-2 file does nothing and says so.
+ * Running it again on a current file does nothing and says so.
  *
  * @returns {{ status: 'migrated' | 'already', from: number, to: number, records: number, backup: string | null }}
  */
@@ -391,11 +454,21 @@ export function migrateKnowledge({ dir = knowledgeDir(), now = () => new Date() 
     const before = check(db)
     if (before.version === SCHEMA_VERSION) return { status: 'already', from: before.version, to: before.version, records: before.records, backup: null }
     if (before.version > SCHEMA_VERSION) throw new KnowledgeError('newer-schema', `knowledge.db is schema ${before.version}; this JARVIS knows ${SCHEMA_VERSION}`)
-    if (before.version !== 1 || before.records === null) throw new KnowledgeError('not-knowledge', `${file} is not a JARVIS knowledge base (schema ${before.version})`)
+    if (![1, 2].includes(before.version) || before.records === null) throw new KnowledgeError('not-knowledge', `${file} is not a JARVIS knowledge base (schema ${before.version})`)
     if (before.ok !== 'ok') throw new KnowledgeError('damaged', `integrity check failed before migrating: ${before.ok}`)
     const backup = backupBeforeMigration(db, file, now().toISOString())
-    migrateV1toV2(db)
-    const after = check(db)
+    db.exec('BEGIN IMMEDIATE')
+    let after
+    try {
+      if (before.version === 1) migrateV1toV2(db)
+      migrateV2toV3(db)
+      after = check(db)
+      if (after.ok !== 'ok') throw new Error(`integrity check: ${after.ok}`)
+      db.exec('COMMIT')
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw new KnowledgeError('migration-failed', `schema ${before.version} → ${SCHEMA_VERSION} failed and was rolled back: ${err.message}`)
+    }
     restrictFiles(file)
     return { status: 'migrated', from: before.version, to: after.version, records: after.records, backup }
   } finally {
@@ -449,7 +522,7 @@ export async function backupKnowledge({ dir = knowledgeDir(), to } = {}) {
 
 /**
  * Put a backup back as the knowledge base in `dir` — the way back after a
- * migration, for running the code from before it (which refuses schema 2).
+ * migration, for running code that only understands the older schema.
  *
  * The backup must pass an integrity check first. The current file is not
  * deleted: it is checkpointed (so its WAL is empty) and renamed, with its
@@ -552,7 +625,7 @@ function scopeSql(scope, column = 'project', legacy = false) {
 const V1_KINDS = KINDS.slice(0, 5)
 
 const needsMigration = (what) =>
-  new KnowledgeError('needs-migration', `${what} needs knowledge.db schema ${SCHEMA_VERSION}; this file is schema 1 — migrate it explicitly: node scripts/memory.mjs migrate`)
+  new KnowledgeError('needs-migration', `${what} needs knowledge.db schema 2 or later; this file is schema 1 — migrate it explicitly: node scripts/memory.mjs migrate`)
 
 /**
  * Words to a safe FTS5 query: every token quoted (so operators typed or spoken
@@ -717,7 +790,7 @@ export function openKnowledge({ dir = knowledgeDir(), now = () => new Date() } =
      */
     add({
       kind = 'fact', project = DEFAULT_PROJECT, topic = '', question = '', answer, provenance, source = '',
-      volatile = false, expiresAt = null, reviewAfter = null, relatedId = null,
+      volatile = false, expiresAt = null, reviewAfter = null, relatedId = null, trackCandidate = false,
     }) {
       if (!KINDS.includes(kind)) throw new KnowledgeError('bad-kind', `unknown kind "${kind}"`)
       if (!PROJECTS.includes(project)) throw new KnowledgeError('bad-project', `unknown project "${project}"`)
@@ -737,9 +810,13 @@ export function openKnowledge({ dir = knowledgeDir(), now = () => new Date() } =
 
       return tx(() => {
         // Duplicates and supersession are looked for in this record's own project only.
-        if (key) {
-          const same = byKey(key, [project]).find((r) => r.answer === a)
+        if (key || trackCandidate) {
+          const peers = key ? byKey(key, [project]) : db.prepare(
+            "SELECT * FROM knowledge WHERE project = ? AND qkey = '' AND topic = ? AND status = 'active' ORDER BY id",
+          ).all(project, tp)
+          const same = peers.find((r) => r.answer === a)
           if (same) {
+            if (trackCandidate) return { ...toEntry(same), duplicate: true }
             const upgrade = confidence === 'verified' && same.confidence !== 'verified'
             db.prepare(
               `UPDATE knowledge SET updated_at = ?, provenance = CASE WHEN ? THEN ? ELSE provenance END,
@@ -747,6 +824,9 @@ export function openKnowledge({ dir = knowledgeDir(), now = () => new Date() } =
                  confirmed_at = CASE WHEN ? THEN ? ELSE confirmed_at END WHERE id = ?`,
             ).run(at, upgrade ? 1 : 0, provenance, upgrade ? 1 : 0, upgrade ? 1 : 0, at, same.id)
             return toEntry(q.byId.get(same.id))
+          }
+          if (key && trackCandidate && relatedId === null) {
+            relatedId = peers.find((r) => r.confidence === 'verified')?.id ?? null
           }
           if (confidence === 'verified') {
             if (legacy) db.prepare("UPDATE knowledge SET status = 'superseded', updated_at = ? WHERE qkey = ? AND status = 'active'").run(at, key)
@@ -979,8 +1059,8 @@ export function openKnowledge({ dir = knowledgeDir(), now = () => new Date() } =
       return out
     },
 
-    /** The schema of the file as opened: 1 (compatibility mode) or 2. */
-    schemaVersion: legacy ? 1 : SCHEMA_VERSION,
+    /** The schema of the file as opened: 1 (compatibility mode), 2 or 3. */
+    schemaVersion: version || SCHEMA_VERSION,
     /** True for a schema-1 file: what needs schema 2 refuses until migrateKnowledge has run. */
     needsMigration: legacy,
     /** Kept for callers of the earlier draft; opening never migrates, so never a backup. */

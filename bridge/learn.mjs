@@ -31,7 +31,11 @@
  *
  * No model is called; the bridge decides with this alone.
  */
+import { createHash } from 'node:crypto'
+import { correctionQuality } from './candidateQuality.mjs'
+import { DB } from './knowledge.mjs'
 import { DEFAULT_PROJECT, KnowledgeError, questionKey } from './knowledge.mjs'
+import { redact } from './computer.mjs'
 import { namedProject } from './memoryQuery.mjs'
 import { objectIds, overlap, refines, sameObject, stemQuery, stems, valueKey } from './memoryText.mjs'
 
@@ -174,6 +178,24 @@ function contextOf(ev, { lastQuestion, lastProject, lastAt, lastAnswer, project,
   return { question }
 }
 
+/** The same question and correction describe one lesson, even if the wrong answer changes. */
+export function recordCorrection(mem, rec, lastAnswer, source) {
+  const { project, question, answer, id } = rec
+  const key = JSON.stringify([questionKey(question), valueKey(answer)])
+  const signature = `owner-correction:${createHash('sha256').update(key).digest('hex')}`
+  const questionExcerpt = question.slice(0, 100)
+  const excerpt = redact(lastAnswer).slice(0, 198 - questionExcerpt.length)
+  mem.lessons.record({
+    project, signature, problem: `${questionExcerpt}: ${excerpt}`, conditions: question,
+    cause: 'предположительно: устаревший или неверный факт в ответе',
+    fix: `Правильно: ${answer}`, source: `owner-correction:${source}`, taskRef: String(id),
+  })
+}
+
+export function shouldSkipRemember(type, factProposal) {
+  return type === 'remember' && Boolean(factProposal)
+}
+
 /**
  * Act on a phrase: make a candidate, or say why not.
  *
@@ -186,10 +208,10 @@ function contextOf(ev, { lastQuestion, lastProject, lastAt, lastAnswer, project,
  */
 export function propose(
   mem, text,
-  { project = DEFAULT_PROJECT, lastQuestion = '', lastProject = null, lastAt = null, lastAnswer = '', source = 'voice', now = () => new Date() } = {},
+  { project = DEFAULT_PROJECT, lastQuestion = '', lastProject = null, lastAt = null, lastAnswer = '', source = 'voice', now = () => new Date(), factProposal = null } = {},
 ) {
   const ev = detect(text)
-  if (!ev) return { action: 'none' }
+  if (!ev || shouldSkipRemember(ev.type, factProposal)) return { action: 'none' }
   const kb = mem?.kb
   if (!kb) return { action: 'refused', type: ev.type, reason: 'no-knowledge-base' }
   const feedback = (summary, outcome) => {
@@ -221,6 +243,14 @@ export function propose(
       return { action: 'incomplete', type: 'correction', reason: why, content: ev.content }
     }
     question = c.question
+    // Worth a review at all? A scrap, small talk, a «не сейчас» or an instruction about behaviour is not made a
+    // candidate; the owner hears why (owner TZ 07.12.2026, §6).
+    const quality = correctionQuality(ev.content, question)
+    if (!quality.ok) {
+      feedback(`correction: not kept (${quality.reason})`, 'filtered')
+      return { action: 'incomplete', type: 'correction', reason: quality.reason, content: ev.content }
+    }
+    ev.why = quality.why
   }
   // «Запомни …» is the user's own word: it goes to the project it names, else to the user's profile
   // (shared, «пользователь»), where a confirmed record reaches every later session (carryOver.mjs).
@@ -230,10 +260,11 @@ export function propose(
     const same = findSame(kb, { question, answer: ev.content, project: target })
     // Saying it again is not evidence: no new record, nothing verified. Only a confirmed record is "already
     // remembered"; the same words still waiting as a candidate are that candidate, offered again for a «да».
-    if (same) {
+    const duplicate = (same) => {
       feedback(`${ev.type}: duplicate of #${same.id}`, 'duplicate')
       return { action: 'duplicate', type: ev.type, id: same.id, verified: same.verified, project: same.project, content: same.answer, own: same.project === target }
     }
+    if (same) return duplicate(same)
     // One queue for every voice candidate, whatever its project: what waits for review is bounded as a whole.
     const pending = kb.list({ confidence: 'unverified', limit: 200 }).filter((r) => r.source.startsWith(`${source}:`)).length
     if (pending >= PENDING_MAX) {
@@ -244,10 +275,25 @@ export function propose(
     const rel = findOther(kb, { question, answer: ev.content, project: target })
     const other = rel?.other ?? null
     const relation = other ? (rel.refines ? 'refines' : 'contradicts') : null
-    const rec = kb.add({
+    const add = () => kb.add({
       kind: ev.kind, project: target, topic, question, answer: ev.content, provenance: 'extracted',
-      source: `${source}:${ev.type}`, relatedId: other?.id ?? null,
+      source: `${source}:${ev.type}`, relatedId: other?.id ?? null, trackCandidate: ev.type === 'correction',
     })
+    const previous = ev.type === 'correction' && tidy(lastAnswer)
+    const rec = previous && mem.lessons
+      ? mem.transaction(() => {
+        const saved = add()
+        if (!saved.duplicate) recordCorrection(mem, saved, previous, source)
+        return saved
+      })
+      : add()
+    if (rec.duplicate) return duplicate(rec)
+    // Where it came from and why it is worth keeping, with the candidate (shown in the review desk as evidence).
+    if (ev.why) try {
+      kb[DB]?.prepare("UPDATE knowledge SET evidence = ? WHERE id = ? AND evidence = ''").run(ev.why.slice(0, 600), rec.id)
+    } catch {
+      // The candidate stands without its note.
+    }
     feedback(`${ev.type}: candidate #${rec.id}${other ? ` ${relation} #${other.id}` : ''}`, other ? 'conflict' : 'candidate')
     // A «запомни» that only adds to a record with no question is offered for a «да» like any other;
     // one that says otherwise, or another answer to a question, is settled in a terminal.
@@ -268,12 +314,20 @@ const INCOMPLETE_RU = {
   'no-context': 'непонятно, к какому вопросу она относится (предыдущего вопроса нет, он давний или о другом проекте)',
   ambiguous: 'в предыдущем вопросе несколько объектов, и непонятно, к какому относится значение',
   'other-object': 'она называет другой объект, чем предыдущий вопрос',
+  fragment: 'в ней нет понятного значения или неясен вопрос — это обрывок фразы',
+  'small-talk': 'это реплика разговора или команда остановки, а не исправление',
+  temporary: 'это временное указание без долгой пользы',
+  'behaviour-rule': 'это указание о том, как мне себя вести, а не исправление факта; правило сохраняется только по прямой просьбе «запомни правило: …» с подтверждением',
 }
 const INCOMPLETE_EN = {
   'no-value': 'it names no value',
   'no-context': 'it is unclear which question it corrects (none, an old one, or one about another project)',
   ambiguous: 'the last question named several objects and the value names none of them',
   'other-object': 'it names another object than the last question',
+  fragment: 'it is a scrap with no clear value or question',
+  'small-talk': 'it is conversation or a stop, not a correction',
+  temporary: 'it is a temporary instruction of no lasting use',
+  'behaviour-rule': 'it is an instruction about behaviour, not a corrected fact; a rule is kept only when asked «запомни правило: …» and confirmed',
 }
 
 /** What the model is told happened, so JARVIS says it truthfully. Null when nothing did. */

@@ -17,6 +17,7 @@ function fakeStream(id: number) {
   return {
     id,
     track,
+    endedListeners: () => ended.length,
     getAudioTracks: () => [track],
     /** The browser ending the track itself: lock screen, unplugged, revoked. */
     endByBrowser() {
@@ -63,16 +64,27 @@ test('a stream the browser ended is let go and a fresh one opened on the next re
   assert.equal(keeper.alive(), true)
 })
 
-test('an old stream ending after it was replaced does not touch the one in use', async () => {
+test('ending a track does not reopen the mic or affect a replacement stream', async () => {
   const { keeper, opened } = rig()
   const first = await keeper.get()
-  keeper.release()
-  const second = await keeper.get()
-  // The browser gets round to ending the replaced stream only now.
+  // Browser SpeechRecognition may have taken over. Recovery checks the stream
+  // on return instead of reacting to its ended event (lifecycle.ts).
+  assert.equal(first.endedListeners(), 0)
   first.endByBrowser()
-  assert.equal(keeper.alive(), true, 'the stream in use still hears')
-  assert.equal(await keeper.get(), second, 'and is handed out as it is')
-  assert.equal(opened.length, 2, 'nothing reopened')
+  assert.equal(keeper.alive(), false)
+  assert.equal(keeper.current(), first)
+  assert.equal(opened.length, 1)
+
+  const second = await keeper.get()
+  first.endByBrowser()
+  assert.equal(keeper.current(), second)
+  assert.equal(keeper.alive(), true)
+
+  keeper.release()
+  second.endByBrowser()
+  assert.equal(second.track.stopped, true)
+  assert.equal(keeper.current(), null)
+  assert.equal(opened.length, 2)
 })
 
 test('release() stops the tracks and the next request reopens', async () => {

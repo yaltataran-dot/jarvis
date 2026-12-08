@@ -18,6 +18,16 @@ import { diag, trace, type Voice, type VoiceHealth, type VoiceMode } from './voi
  */
 
 export const RETRY_MS = 60_000
+/**
+ * A realtime engine counts as working again only once it has stayed up this
+ * long. A session the bridge accepts but whose microphone capture then fails
+ * at once (close 4011) must not reset the quick retries, or they never run out
+ * and the page redials every second or two for good (seen live: 1439 times in
+ * 53 minutes, 06.12.2026).
+ */
+export const STEADY_MS = 30_000
+/** The wait between tries to go back to the realtime engine grows to this after tries that fell back again. */
+export const RETRY_MAX_MS = 15 * 60_000
 /** How often a due retry looks again for a quiet moment. */
 export const POLL_MS = 5_000
 
@@ -50,6 +60,8 @@ export type SupervisorDeps = {
    * back. Empty: fall back at once, as before.
    */
   reconnectDelays?: number[]
+  /** See STEADY_MS. */
+  steadyMs?: number
   /**
    * Whether the browser's recogniser is a fallback at all. On Android it is
    * not: it cannot have the microphone the page already holds, so it only
@@ -62,6 +74,7 @@ export type SupervisorDeps = {
 
 export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
   const retryMs = d.retryMs ?? RETRY_MS
+  const steadyMs = d.steadyMs ?? STEADY_MS
   const pollMs = d.pollMs ?? POLL_MS
   const realtimeName = d.realtimeName ?? 'scribe'
 
@@ -77,6 +90,22 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
   const canFallBack = d.fallback ?? true
   /** Reconnect attempts made since the realtime engine was last live. */
   let attempt = 0
+  /** Falls back to the browser in a row, with no steady realtime engine between: the wait before the next try doubles. */
+  let fallbacks = 0
+  let steady: ReturnType<typeof setTimeout> | null = null
+  /** The engine just brought up: only once it stays up are the retries and the back-off forgotten. */
+  const settle = () => {
+    if (steady) clearTimeout(steady)
+    steady = setTimeout(() => {
+      steady = null
+      attempt = 0
+      fallbacks = 0
+    }, steadyMs)
+  }
+  const unsettle = () => {
+    if (steady) clearTimeout(steady)
+    steady = null
+  }
   /** Waiting to bring the realtime engine back: nothing hears, but the loop is not dead. */
   let recovering = false
   let health: VoiceHealth = 'live'
@@ -92,7 +121,8 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
     timer = stopped ? null : setTimeout(restore, ms)
   }
 
-  const toBrowser = (reason: string) => {
+  /** `again`: the quick retries ran out (lost), so the wait before the next try grows; a clean refusal keeps RETRY_MS. */
+  const toBrowser = (reason: string, again = false) => {
     if (stopped) return
     epoch++
     kind = 'browser'
@@ -100,13 +130,15 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
     diag.engine = 'browser'
     trace('voice:engine', { engine: 'browser', reason: reason.slice(0, 40) })
     report('fallback')
-    later(retryMs)
+    if (again) fallbacks++
+    later(Math.min(retryMs * 2 ** Math.max(0, fallbacks - 1), Math.max(retryMs, RETRY_MAX_MS)))
   }
 
   /** Nothing hears until the user touches the screen. */
   const down = (reason: string) => {
     epoch++
     current = null
+    unsettle()
     recovering = false
     if (timer) clearTimeout(timer)
     timer = null
@@ -130,7 +162,7 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
       current = engine
       kind = 'scribe'
       recovering = false
-      attempt = 0
+      settle()
       diag.engine = realtimeName
       trace('voice:engine', { engine: realtimeName, reason: 'reconnected' })
       report('live')
@@ -147,6 +179,7 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
    */
   const lost = (reason: string) => {
     current = null
+    unsettle()
     kind = 'scribe'
     if (attempt < delays.length) {
       const ms = delays[attempt++]
@@ -159,7 +192,7 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
     }
     attempt = 0
     recovering = false
-    if (canFallBack) toBrowser(reason)
+    if (canFallBack) toBrowser(reason, true)
     else down('stt-unavailable')
   }
 
@@ -211,6 +244,7 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
         diag.engine = realtimeName
         trace('voice:engine', { engine: realtimeName, reason: 'restored' })
         report('live')
+        settle()
       } catch {
         trace('voice:retry-failed', { step: 'session' })
         toBrowser('retry-failed')
@@ -229,6 +263,7 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
     diag.engine = realtimeName
     trace('voice:engine', { engine: realtimeName, reason: 'start' })
     d.onHealth?.('live')
+    settle()
   } catch {
     lost('start-failed')
   }
@@ -246,6 +281,7 @@ export async function superviseVoice(d: SupervisorDeps): Promise<Voice> {
     stop: () => {
       stopped = true
       recovering = false
+      unsettle()
       if (timer) clearTimeout(timer)
       timer = null
       current?.stop()

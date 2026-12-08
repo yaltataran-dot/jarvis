@@ -309,7 +309,7 @@ test('an unexpected close is a failure; our own stop is not', async () => {
 // The supervisor
 // ---------------------------------------------------------------------------
 
-function supervisorRig() {
+function supervisorRig(extra: { reconnectDelays?: number[] } = {}) {
   mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 })
   const log: string[] = []
   const s = { mode: 'command' as VoiceMode, idle: true, tokenFails: false, sessionFails: false, scribes: 0, browsers: 0 }
@@ -344,6 +344,7 @@ function supervisorRig() {
         log.push(`start:${name}`)
         return engine(name)
       },
+      ...extra,
     })
   return { log, s, sup, fail: (r: string) => failScribe(r) }
 }
@@ -455,4 +456,61 @@ test('stopping the loop stops the engine and the retries', async () => {
   mock.timers.tick(120_000)
   await flush()
   assert.deepEqual(t.log, ['stop:browser1'])
+})
+
+test('a session the bridge accepts but whose capture fails at once does not redial for good: a few quick tries, the browser engine, then ever longer waits', async () => {
+  // Seen live on 06.12.2026: close 4011 (capture failed) right after each accepted session, redialled every 1–2 s for 53 minutes.
+  const t = supervisorRig({ reconnectDelays: [1000, 3000, 8000] })
+  await t.sup()
+  t.s.mode = 'wake'
+  const scribes = () => t.log.filter((l) => l.startsWith('start:scribe')).length
+  const failNow = async () => {
+    t.fail('capture')
+    await Promise.resolve()
+  }
+  await failNow()
+  for (const ms of [1000, 3000, 8000]) {
+    mock.timers.tick(ms)
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    await failNow()
+  }
+  assert.equal(scribes(), 4, 'the start and three quick tries, no more')
+  assert.equal(t.log.at(-1), 'start:browser1')
+  assert.equal(diag.engine, 'browser')
+  // Nothing more for a minute; the next try then fails the same way and the wait after it doubles.
+  mock.timers.tick(59_000)
+  for (let i = 0; i < 5; i++) await Promise.resolve()
+  assert.equal(scribes(), 4)
+  mock.timers.tick(1_000)
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(scribes(), 5, 'restored once after a minute')
+  await failNow()
+  for (const ms of [1000, 3000, 8000]) {
+    mock.timers.tick(ms)
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    await failNow()
+  }
+  assert.equal(scribes(), 8)
+  mock.timers.tick(60_000)
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(scribes(), 8, 'the second wait is two minutes, not one')
+  mock.timers.tick(60_000)
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(scribes(), 9)
+})
+
+test('a realtime engine that stays up forgets the earlier failures', async () => {
+  const t = supervisorRig({ reconnectDelays: [1000] })
+  await t.sup()
+  t.fail('capture')
+  mock.timers.tick(1000)
+  for (let i = 0; i < 5; i++) await Promise.resolve()
+  assert.equal(diag.engine, 'scribe', 'reconnected')
+  mock.timers.tick(30_000)
+  // steady now: a later drop gets its quick retry again instead of going to the browser engine
+  t.fail('closed')
+  mock.timers.tick(1000)
+  for (let i = 0; i < 5; i++) await Promise.resolve()
+  assert.equal(t.log.filter((l) => l.startsWith('start:browser')).length, 0)
+  assert.equal(diag.engine, 'scribe')
 })

@@ -81,13 +81,12 @@ const children = []
 async function boot(env = {}) {
   const home = mkdtempSync(join(tmpdir(), 'jarvis-core-'))
   homes.push(home)
-  // With a backup, the primary is signed in to an account of its own, as Claude Code records it
-  // (a backup on the primary's account, or on none recorded, is not used: settings.mjs).
-  if (env.JARVIS_CLAUDE_BACKUP_DIR) writeFileSync(join(home, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'core-primary' } }))
+  const profile = join(home, 'profile')
+  mkdirSync(profile)
   const port = await freePort()
   const child = spawn(process.execPath, ['--import', HOOK, 'bridge/server.mjs'], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_KB: '0', ...env },
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_KB: '0', ...env },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
   children.push(child)
@@ -142,6 +141,7 @@ async function boot(env = {}) {
   return {
     port,
     home,
+    profile,
     child,
     events,
     log: () => log,
@@ -216,13 +216,8 @@ const backupLogin = () => {
 const quiet = (ms = 300) => new Promise((resolve) => setTimeout(resolve, ms))
 
 let one
-let two
-let backupDir
 before(async () => {
-  backupDir = backupLogin()
-  homes.push(backupDir)
-  // `two` rotates on the limit (JARVIS_CLAUDE_SWITCH_ON_LIMIT=1), for 6 and 7; the default is checked on its own bridge.
-  ;[one, two] = await Promise.all([boot(), boot({ JARVIS_CLAUDE_BACKUP_DIR: backupDir, JARVIS_CLAUDE_SWITCH_ON_LIMIT: '1' })])
+  one = await boot()
 })
 
 after(async () => {
@@ -248,7 +243,7 @@ test('1, 8. a connection opens one session; init gives the page its id and the u
   const p = await connect(one)
   const q = one.events.find((e) => e.ev === 'query' && e.session === p.session)
   assert.equal(q.resume, null)
-  assert.equal(q.configDir, null, 'the primary login')
+  assert.equal(q.configDir, one.profile, 'the service profile')
   assert.ok(q.servers.includes('jarvis') && q.servers.includes('jarvis_eyes'))
   one.cmd({ cmd: 'emit', session: p.session, msg: init(S1) })
   await p.frame((f) => f.type === 'ready' && p.frames.indexOf(f) > 0)
@@ -298,7 +293,7 @@ test('3. resume of a session this bridge handed out, but with no transcript on d
 })
 
 test('2. resume with its transcript: a new session opened on it, the old one closed, "resumed" once it has started; questions go to it', async () => {
-  const transcript = transcriptPath(join(one.home, '.claude'), one.home, S1)
+  const transcript = transcriptPath(one.profile, one.home, S1)
   mkdirSync(dirname(transcript), { recursive: true })
   writeFileSync(transcript, '{}\n')
   const p = await connect(one)
@@ -344,25 +339,16 @@ test('4. a resumed session that will not start: the page is told no, and a fresh
   await p.close()
 })
 
-test('4b. a session that will not start on the primary, with a backup: the primary set aside, and the question goes to the backup', async () => {
-  const dir = backupLogin()
-  homes.push(dir)
-  const b = await boot({ JARVIS_CLAUDE_BACKUP_DIR: dir })
+test('4b. a session that will not start reports the failure without switching profiles', async () => {
+  const b = await boot()
   b.cmd({ cmd: 'next-init', fail: 'not logged in' })
   await b.event((e) => e.ev === 'next-init-set')
   const p = await connect(b)
-  await b.logLine(/agent session warm-up failed \(primary\): not logged in/)
-  await b.logLine(/login primary set aside for 15 min/)
-  const from = b.events.length
-  p.send({ type: 'ask', id: 'w1', text: 'Привет' })
-  // Between turns the session moves to the first login not held off.
-  const backup = await b.event((e) => e.ev === 'query' && e.configDir === dir, { from })
-  await b.logLine(/claude login primary -> backup \(primary held off\)/)
-  const user = await b.event((e) => e.ev === 'user', { from })
-  assert.equal(user.session, backup.session)
-  b.cmd({ cmd: 'emit', session: backup.session, msg: ok('Здравствуйте.') })
-  assert.deepEqual(await p.frame((f) => f.type === 'done'), { type: 'done', text: 'Здравствуйте.', costUsd: 0.002, ask: 'w1' })
-  await p.close()
+  await b.logLine(/agent session warm-up failed: not logged in/)
+  b.cmd({ cmd: 'fail', session: p.session, message: 'not logged in' })
+  assert.deepEqual(await p.frame((f) => f.type === 'error'), { type: 'error', message: 'not logged in' })
+  assert.notEqual(await p.closed(), null)
+  assert.deepEqual(b.events.filter((e) => e.ev === 'query').map((e) => e.configDir), [b.profile])
 })
 
 // -- 9. the stream ending under the socket ------------------------------------------------
@@ -384,61 +370,54 @@ test('9. the session\'s stream ending or throwing: an error frame, and the socke
   await c.close()
 })
 
-test('a backup directory signed in to the primary\'s own account is not a second login: the bridge starts on one, and says so by position', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-core-backup-'))
+test('legacy backup settings never change the configured profile', async () => {
+  const dir = backupLogin()
   homes.push(dir)
-  writeFileSync(join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'core-primary' } }))
   const b = await boot({ JARVIS_CLAUDE_BACKUP_DIR: dir })
-  await b.logLine(/JARVIS_CLAUDE_BACKUP_DIR is signed in to the primary login's account — backup login off/)
-  assert.doesNotMatch(b.log(), /claude logins:/, 'no second login')
-  assert.doesNotMatch(b.log(), /core-primary|jarvis-core-backup-/, 'neither the account nor the path in the log')
+  const p = await connect(b)
+  assert.deepEqual(b.events.filter((e) => e.ev === 'query').map((e) => e.configDir), [b.profile])
+  assert.doesNotMatch(b.log(), /core-backup|jarvis-core-backup-/, 'neither the account nor the path in the log')
+  await p.close()
 })
 
-// -- 6, 7. the usage limit with a backup login ---------------------------------------------
-
-test('6. a 429 on the primary: the same question asked again on the backup in a new session, the page never sees the limit', async () => {
-  const p = await connect(two)
-  await two.logLine(/claude logins: primary, backup\n/)
-  two.cmd({ cmd: 'emit', session: p.session, msg: init(S2) })
-  await p.frame((f) => f.type === 'ready' && p.frames.indexOf(f) > 0)
-  const at = p.frames.length
-  const from = two.events.length
+test('6. a 429 returns the limit even with legacy account rotation enabled', async () => {
+  const dir = backupLogin()
+  homes.push(dir)
+  const b = await boot({ JARVIS_CLAUDE_BACKUP_DIR: dir, JARVIS_CLAUDE_SWITCH_ON_LIMIT: '1' })
+  const p = await connect(b)
+  const from = b.events.length
   p.send({ type: 'ask', id: 'a1', text: 'Какая погода в Москве?' })
-  const first = await two.event((e) => e.ev === 'user' && e.session === p.session, { from })
-  two.cmd({ cmd: 'emit', session: p.session, msg: limited() })
-  const backup = await two.event((e) => e.ev === 'query' && e.configDir === backupDir, { from })
-  assert.equal(backup.resume, null, 'a new session: the conversation does not cross logins')
-  await two.event((e) => e.ev === 'close' && e.session === p.session, { from })
-  const again = await two.event((e) => e.ev === 'user' && e.session === backup.session, { from })
-  assert.equal(again.text, first.text, 'the same question')
-  await two.logLine(/claude login primary -> backup \(primary limited\)/)
-  await two.logLine(/ask a1 asked again on login backup/)
-  two.cmd({ cmd: 'emit', session: backup.session, msg: text('Солнечно.') })
-  two.cmd({ cmd: 'emit', session: backup.session, msg: ok('Солнечно.') })
-  await p.frame((f) => f.type === 'done', { from: at })
-  // An effort frame for each hand-over (one per session the question went into), and no error frame.
-  assert.deepEqual(types(p.frames.slice(at)), ['effort', 'effort', 'text', 'done'], 'no error frame between')
-  assert.equal(p.frames.at(-1).ask, 'a1')
-  p.backup = backup.session
-  two.socket = p
+  await b.event((e) => e.ev === 'user' && e.session === p.session, { from })
+  b.cmd({ cmd: 'emit', session: p.session, msg: limited() })
+  const err = await p.frame((f) => f.type === 'error')
+  assert.equal(err.kind, 'rate')
+  assert.equal(err.ask, 'a1')
+  await quiet()
+  assert.equal(b.events.filter((e) => e.ev === 'query').length, 1)
+  assert.equal(b.events.slice(from).filter((e) => e.ev === 'user').length, 1)
+  await p.close()
 })
 
-test('7. after a tool has been called, a 429 is never asked again on another login: the mid-turn sentence instead', async () => {
-  const p = two.socket
-  const session = p.backup
+test('7. after a tool has been called, a 429 reports the mid-turn limit without replay', async () => {
+  const b = await boot()
+  const p = await connect(b)
+  await p.frame((f) => f.type === 'ready')
   const at = p.frames.length
-  const from = two.events.length
+  const from = b.events.length
   p.send({ type: 'ask', id: 'a2', text: 'Найди новости про космос' })
-  await two.event((e) => e.ev === 'user' && e.session === session, { from })
-  two.cmd({ cmd: 'emit', session, msg: toolStart('t1', 'WebSearch') })
+  await b.event((e) => e.ev === 'user' && e.session === p.session, { from })
+  b.cmd({ cmd: 'emit', session: p.session, msg: toolStart('t1', 'WebSearch') })
+  b.cmd({ cmd: 'emit', session: p.session, msg: {
+    type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'result' }] },
+  } })
   await p.frame((f) => f.type === 'tool', { from: at })
-  two.cmd({ cmd: 'emit', session, msg: limited() })
+  b.cmd({ cmd: 'emit', session: p.session, msg: limited() })
   const err = await p.frame((f) => f.type === 'error', { from: at })
   assert.equal(err.ask, 'a2')
   assert.equal(err.kind, 'rate')
   assert.match(err.message, /^Лимит Claude исчерпан посреди запроса\./)
   await quiet(500)
-  const after = two.events.slice(from)
+  const after = b.events.slice(from)
   assert.equal(after.filter((e) => e.ev === 'query').length, 0, 'no new session')
   assert.equal(after.filter((e) => e.ev === 'user').length, 1, 'asked once')
   assert.deepEqual(types(p.frames.slice(at)), ['effort', 'tool', 'error'])
@@ -474,37 +453,34 @@ test('5. a stopped turn that never reports its end: after 30 s the session is re
   await p.close()
 })
 
-// -- failover between logins on the running bridge, rotating off (the default) ---------------
+// -- stopping and holding the service profile ---------------------------------------------
 
 const refusedResult = () => ({ type: 'result', subtype: 'success', is_error: true, api_error_status: 401, result: 'API Error: 401' })
 
-test('failover: a 401 on the primary — the same question once more on the backup in a new session, no failure shown', async () => {
+test('a 401 stops the configured profile and blocks the next question', async () => {
   const dir = backupLogin()
   homes.push(dir)
   const b = await boot({ JARVIS_CLAUDE_BACKUP_DIR: dir })
   const p = await connect(b)
-  b.cmd({ cmd: 'emit', session: p.session, msg: init(S2) })
-  await p.frame((f) => f.type === 'ready' && p.frames.indexOf(f) > 0)
-  const at = p.frames.length
   const from = b.events.length
   p.send({ type: 'ask', id: 'r1', text: 'Какая погода?' })
-  const first = await b.event((e) => e.ev === 'user' && e.session === p.session, { from })
+  await b.event((e) => e.ev === 'user' && e.session === p.session, { from })
   b.cmd({ cmd: 'emit', session: p.session, msg: refusedResult() })
-  const backup = await b.event((e) => e.ev === 'query' && e.configDir === dir, { from })
-  const again = await b.event((e) => e.ev === 'user' && e.session === backup.session, { from })
-  assert.equal(again.text, first.text, 'the same question')
-  await b.logLine(/login primary refused — set aside for 15 min/)
-  await b.logLine(/claude login primary -> backup \(primary refused\)/)
-  await b.logLine(/ask r1 asked again on login backup/)
-  b.cmd({ cmd: 'emit', session: backup.session, msg: ok('Ясно.') })
-  await p.frame((f) => f.type === 'done', { from: at })
-  assert.deepEqual(types(p.frames.slice(at)), ['effort', 'effort', 'done'], 'no error frame')
-  await quiet(300)
-  assert.equal(b.events.slice(from).filter((e) => e.ev === 'user').length, 2, 'asked twice in all, never a third time')
+  const err = await p.frame((f) => f.type === 'error' && f.ask === 'r1')
+  assert.equal(err.kind, 'unavailable')
+  assert.match(err.message, /401/)
+  await b.logLine(/\[model\] stopped: login-refused-401/)
+  p.send({ type: 'ask', id: 'r2', text: 'А сейчас?' })
+  const blocked = await p.frame((f) => f.type === 'error' && f.ask === 'r2')
+  assert.equal(blocked.message, err.message)
+  assert.equal(blocked.kind, 'unavailable')
+  await quiet()
+  assert.equal(b.events.filter((e) => e.ev === 'query').length, 1)
+  assert.equal(b.events.slice(from).filter((e) => e.ev === 'user').length, 1)
   await p.close()
 })
 
-test('failover: a 429 on the primary is not moved to the backup by default — the limit, and no session on the backup', async () => {
+test('a 429 holds subsequent questions on the service profile even when a legacy backup is configured', async () => {
   const dir = backupLogin()
   homes.push(dir)
   const b = await boot({ JARVIS_CLAUDE_BACKUP_DIR: dir })

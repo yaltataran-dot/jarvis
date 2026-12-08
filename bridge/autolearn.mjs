@@ -105,6 +105,7 @@ export function extract(text) {
 }
 
 const keyOf = (project, text) => createHash('sha1').update(`${project}|${questionKey(text)}`).digest('hex').slice(0, 16)
+export const autolearnSignature = (project, text) => `autolearn:${keyOf(project, text)}`
 const RETRY_MS = [2_000, 10_000, 60_000]
 
 /**
@@ -120,7 +121,9 @@ export function createAutoLearner({ mem, log = () => {}, retryMs = RETRY_MS, lat
   const inflight = new Set()
   let chain = Promise.resolve()
 
-  const mark = (project, key, summary, detail) => mem.episodes.add({ project, kind: 'status', summary, detail, signature: `autolearn:${key}`, outcome: 'ok' })
+  const mark = (project, text, summary, detail = '') => mem.episodes.add({
+    project, kind: 'status', summary, detail, signature: autolearnSignature(project, text), outcome: 'ok',
+  })
 
   /** One fact through the door of «запомни»; true = settled, false = worth retrying. */
   function keep(project, fact, key) {
@@ -146,17 +149,15 @@ export function createAutoLearner({ mem, log = () => {}, retryMs = RETRY_MS, lat
   function run({ project, text, handled }, attempt) {
     const key = keyOf(project, text)
     try {
-      if (handled) {
-        stats.skipped++
-        return
-      }
-      const { facts } = extract(text)
+      const { facts } = handled ? { facts: [] } : extract(text)
       if (!facts.length) {
+        mark(project, text, 'autolearn: no extraction needed')
+        seen.add(key)
         stats.skipped++
         return
       }
       const lines = facts.map((f) => keep(project, f, key).line)
-      mark(project, key, `autolearn: ${lines.length} read from an exchange`, lines.join('; '))
+      mark(project, text, `autolearn: ${lines.length} read from an exchange`, lines.join('; '))
       seen.add(key)
       stats.done++
       stats.lastAt = new Date().toISOString()
@@ -169,8 +170,6 @@ export function createAutoLearner({ mem, log = () => {}, retryMs = RETRY_MS, lat
       }
       stats.failed++
       log(`[autolearn] gave up (${stats.lastError}); the exchange stays in the history and recover() will pick it up`)
-    } finally {
-      if (attempt === 0 || attempt >= retryMs.length) inflight.delete(key)
     }
   }
 
@@ -178,13 +177,15 @@ export function createAutoLearner({ mem, log = () => {}, retryMs = RETRY_MS, lat
     /**
      * Queue one finished exchange. Returns at once; the reading happens behind the answer.
      * @param {{ project: string, text: string, handled?: boolean }} x
+     * @param {{ recheck?: boolean }} [options] Retention found no stored mark.
      */
-    enqueue(x) {
+    enqueue(x, { recheck = false } = {}) {
       const key = keyOf(x.project, x.text)
-      if (seen.has(key) || inflight.has(key)) return false
+      if (inflight.has(key) || (!recheck && seen.has(key))) return false
       inflight.add(key)
       stats.queued++
-      chain = chain.then(() => new Promise((ok) => setImmediate(ok))).then(() => run(x, 0)).catch(() => {})
+      // The retry promise keeps the exchange in flight until the whole run settles.
+      chain = chain.then(() => new Promise((ok) => setImmediate(ok))).then(() => run(x, 0)).finally(() => inflight.delete(key)).catch(() => {})
       return true
     },
     /** Resolves when everything queued so far is settled (tests; shutdown). */
@@ -199,8 +200,8 @@ export function createAutoLearner({ mem, log = () => {}, retryMs = RETRY_MS, lat
       const marked = new Set(mem.episodes.recent({ kind: 'status', limit: 500 }).map((e) => e.signature))
       let n = 0
       for (const e of mem.episodes.recent({ kind: 'request', limit })) {
-        if (e.at && e.at < since) continue
-        if (marked.has(`autolearn:${keyOf(e.project, e.summary)}`)) continue
+        if (e.createdAt < since) continue // Both timestamps use toISOString().
+        if (marked.has(autolearnSignature(e.project, e.summary))) continue
         if (extract(e.summary).facts.length && this.enqueue({ project: e.project, text: e.summary, handled: false })) n++
       }
       if (n) log(`[autolearn] recover: ${n} exchange(s) re-read`)

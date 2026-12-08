@@ -24,6 +24,12 @@ function agentsFrom(response) {
     ...(Number.isSafeInteger(agent.tasksCap) ? { tasksCap: agent.tasksCap, tasksToday: agent.tasksToday } : {}),
     ...(Number.isSafeInteger(agent.dailyCap) ? { imagesCap: agent.dailyCap, imagesToday: agent.imagesToday } : {}),
     queued: Number.isSafeInteger(agent.queued) ? agent.queued : 0,
+    // What the hub can prove about it (owner TZ 07.12.2026, §7); an older hub without it is «not checked».
+    verdict: typeof agent.verdict === 'string' && ID.test(agent.verdict) ? agent.verdict : 'unverified',
+    verdictText: typeof agent.verdictText === 'string' ? agent.verdictText.slice(0, 240) : 'статус не проверен',
+    lastRun: agent.lastRun && typeof agent.lastRun.at === 'string'
+      ? { at: agent.lastRun.at.slice(0, 30), ok: agent.lastRun.ok === true, jobId: typeof agent.lastRun.jobId === 'string' ? agent.lastRun.jobId.slice(0, 40) : null }
+      : null,
   }))
 }
 

@@ -3,6 +3,18 @@
    the root tsconfig carries no JSX setting for it to read. */
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { firstFault, formatFault, recordFault, type Fault, type FaultSource } from '../lib/faultLog'
+import { isDomConflict } from '../lib/domGuard'
+
+/**
+ * A DOM conflict (a page translator or an extension moved nodes React owns) is
+ * not a fault in the interface: the whole tree is mounted again by itself, and
+ * the voice loop comes back with it (App's mount effect restarts a powered
+ * loop). A few times a minute at most, so a conflict that keeps coming back
+ * ends on the recovery screen instead of a remount loop.
+ */
+export const AUTO_RETRY_MS = 300
+export const AUTO_RETRY_LIMIT = 3
+export const AUTO_RETRY_WINDOW_MS = 60_000
 
 interface Props {
   /** `ui` guards the whole interface; `scene` guards only the 3D canvas. */
@@ -31,6 +43,8 @@ interface State {
  */
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { fault: null, attempt: 0 }
+  private autoRetries: number[] = []
+  private autoTimer: ReturnType<typeof setTimeout> | undefined
 
   static getDerivedStateFromError(): Partial<State> {
     // The details are filled in by componentDidCatch, which is the only place
@@ -42,9 +56,25 @@ export class ErrorBoundary extends Component<Props, State> {
   componentDidCatch(error: unknown, info: ErrorInfo): void {
     const fault = recordFault(this.props.scope, error, info.componentStack ?? '')
     this.setState({ fault })
+    if (this.props.scope !== 'ui' || !isDomConflict(error) || this.autoTimer !== undefined) return
+    const now = Date.now()
+    this.autoRetries = this.autoRetries.filter((t) => now - t < AUTO_RETRY_WINDOW_MS)
+    if (this.autoRetries.length >= AUTO_RETRY_LIMIT) return
+    this.autoRetries.push(now)
+    this.autoTimer = setTimeout(() => {
+      this.autoTimer = undefined
+      this.retry()
+    }, AUTO_RETRY_MS)
+  }
+
+  componentWillUnmount(): void {
+    if (this.autoTimer !== undefined) clearTimeout(this.autoTimer)
+    this.autoTimer = undefined
   }
 
   retry = (): void => {
+    if (this.autoTimer !== undefined) clearTimeout(this.autoTimer)
+    this.autoTimer = undefined
     this.setState((s) => ({ fault: null, attempt: s.attempt + 1 }))
   }
 

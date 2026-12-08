@@ -187,10 +187,13 @@ async function reset() {
   engineAtPlay = {}
 }
 
-test('diagnostics name the engine that really spoke each line: Yandex, then Piper for the line that fell back', async () => {
+// The bridge no longer swaps voices line by line: a Yandex failure is a status, never another voice
+// (bridge/server.mjs /tts, ttsProvider.mjs). So audio in a voice other than the one the bridge named at
+// boot can only come from an older bridge still running behind the page, and is not played (tts.ts).
+test('diagnostics name the engine that really spoke each line; audio in a voice the bridge did not name is not played', async () => {
   await reset()
   const spk = tts.createSpeaker()
-  spk.push('Это сказал Яндекс. А это Пайпер. ')
+  spk.push('Это сказал чужой голос. А это Пайпер. ')
   await flush()
   assert.equal(calls.length, 2)
   calls[0].respond(50, { 'x-jarvis-tts': 'yandex' })
@@ -198,9 +201,9 @@ test('diagnostics name the engine that really spoke each line: Yandex, then Pipe
   const ended = spk.end()
   await advance(AUDIO_MS * 4)
   await ended
-  assert.equal(engineAtPlay['Это сказал Яндекс.'], 'yandex')
-  assert.equal(engineAtPlay['А это Пайпер.'], 'piper', 'not Yandex, which the health probe said')
-  assert.equal(tts.diag.voice.includes('Yandex'), false, 'the last line was Piper')
+  assert.equal(engineAtPlay['Это сказал чужой голос.'], undefined, 'the bridge named Piper at boot: Yandex audio is not played')
+  assert.equal(engineAtPlay['А это Пайпер.'], 'piper')
+  assert.equal(tts.diag.voice.includes('Yandex'), false, 'the voice that spoke was Piper')
 })
 
 test('an answer that names no engine keeps the engine the bridge reported at boot', async () => {

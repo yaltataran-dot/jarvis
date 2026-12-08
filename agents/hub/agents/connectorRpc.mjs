@@ -87,6 +87,22 @@ export async function listConnectorTools(rpc, threadId, serverName, observe = ()
   return tools
 }
 
+/** The sent message's MIME structure, when Gmail returned it (response field «payload»): for checking the files. */
+export function connectorPayload(result, expectedId) {
+  if (!result || result.isError) return null
+  const candidates = [result.structuredContent]
+  for (const block of result.content ?? []) {
+    if (block?.type !== 'text') continue
+    try { candidates.push(JSON.parse(block.text)) } catch {}
+  }
+  for (const candidate of candidates) {
+    const value = candidate?.data ?? candidate?.result ?? candidate
+    if (expectedId !== undefined && value?.id !== expectedId) continue
+    if (value?.payload && typeof value.payload === 'object') return value.payload
+  }
+  return null
+}
+
 export function connectorReceipt(result) {
   if (!result || result.isError) return null
   const candidates = [result.structuredContent]

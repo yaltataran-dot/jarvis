@@ -7,6 +7,9 @@ import { join } from 'node:path'
 import { openKnowledge } from '../bridge/knowledge.mjs'
 import { createMemory } from '../bridge/memory.mjs'
 import { createAutoLearner, extract } from '../bridge/autolearn.mjs'
+import { offerFact } from '../bridge/confirmedFacts.mjs'
+import { propose, shouldSkipRemember } from '../bridge/learn.mjs'
+import { createPending, step } from '../bridge/memoryCapture.mjs'
 import { formatRecall, recall } from '../bridge/recall.mjs'
 
 /** Learning from ordinary talk: what is kept, what is not, and that a failure loses neither history nor the retry. */
@@ -23,6 +26,42 @@ beforeEach(() => {
   lines = []
 })
 afterEach(() => { try { kb.close() } catch { /* closed by the test */ } rmSync(dir, { recursive: true, force: true }) })
+
+test('a fact proposal suppresses only the remember candidate from the user’s words', () => {
+  const fact = { category: 'price', subject: 'Грузия', content: 'Поездка в Грузию стоит 30 рублей за километр.' }
+  assert.equal(shouldSkipRemember('remember', fact), true)
+  assert.equal(shouldSkipRemember('remember', null), false)
+  for (const type of ['correction', 'decision', 'next', 'forget']) {
+    assert.equal(shouldSkipRemember(type, fact), false)
+  }
+  const text = `Джарвис, запомни цены: ${fact.content}`
+  assert.deepEqual(propose(mem, text, { factProposal: fact }), { action: 'none' })
+  assert.equal(live().length, 0)
+  assert.equal(propose(mem, text).action, 'candidate')
+})
+
+test('repeating an active unverified fact offers its original id and yes confirms only that id', () => {
+  const pending = createPending()
+  const fact = { category: 'price', subject: 'Грузия', content: 'Поездка в Грузию стоит 30 рублей за километр.' }
+  const otherFact = { ...fact, subject: 'Армения', content: 'Поездка в Армению стоит 40 рублей за километр.' }
+  const first = offerFact({ kb }, pending, fact, fact.content, { log })
+  const other = offerFact({ kb }, pending, otherFact, otherFact.content)
+  assert.equal(first.action, 'offered')
+  assert.equal(other.action, 'offered')
+  assert.notEqual(first.id, other.id)
+  const repeat = { ...fact, subject: 'Оплата пробега', content: fact.content.slice(0, -1) }
+  assert.deepEqual(offerFact({ kb }, pending, repeat, repeat.content, { log }), first)
+  assert.equal(live().length, 2)
+  assert.equal(pending.peek().id, first.id)
+  assert.deepEqual(lines, Array(2).fill(`[memory] event=fact-offered category=price id=${first.id}`))
+  assert.equal(kb.get(first.id).verified, false)
+  const confirmed = step({ kb, mem }, pending, 'да')
+  assert.equal(confirmed.action, 'saved')
+  assert.equal(confirmed.id, first.id)
+  assert.equal(kb.get(first.id).verified, true)
+  assert.equal(kb.get(other.id).verified, false)
+  assert.equal(pending.peek(), null)
+})
 
 test('an ordinary sentence with a rule in it is read as a candidate; the rest of the talk is not', () => {
   const r = extract('Слушай, диспетчерская принимает заказы с 8 до 20 по Москве. Мы всегда подтверждаем поездку водителю за час до выезда. Как там погода?')
@@ -62,8 +101,9 @@ test('a candidate is stored unconfirmed, with its source, and is not a fact unti
   assert.ok(rec.createdAt)
   assert.equal(kb.search('диспетчерская', { verifiedOnly: true }).length, 0, 'not a fact')
   const seen = recall(mem, 'до скольки диспетчерская принимает заказы', { project: 'yug-transfer' })
-  assert.match(formatRecall(seen), /не подтверждено/)
-  assert.match(formatRecall(seen), /с 8 до 20/)
+  // Stage 3 C keeps unconfirmed automatic learning out of the prompt.
+  assert.deepEqual(seen.knowledge, [])
+  assert.equal(formatRecall(seen), null)
   assert.equal(a.status().candidates, 1)
 })
 
@@ -114,6 +154,43 @@ test('a write that fails is retried and then kept; the history is untouched', as
   assert.ok(a.status().retries >= 1)
   assert.ok(lines.some((l) => /retry/.test(l)), 'told in the log')
   assert.equal(mem.episodes.recent({ kind: 'request' }).length, 1, 'the history stays')
+})
+
+test('a queued exchange stays in flight while waiting for a retry', async () => {
+  const x = { project: 'yug-transfer', text: 'Диспетчерская принимает заказы с 8 до 20 по Москве' }
+  mem.episodes.add({ project: x.project, kind: 'request', summary: x.text })
+  const realAdd = kb.add.bind(kb)
+  kb.add = () => { throw new Error('database is locked') }
+  let schedule
+  const scheduled = new Promise((resolve) => { schedule = resolve })
+  const a = learner({ later: schedule })
+  assert.equal(a.enqueue(x), true)
+  const retry = await scheduled
+  assert.equal(a.status().pending, 1)
+  assert.equal(a.enqueue(x), false)
+  assert.equal(a.recover(), 0)
+  kb.add = realAdd
+  retry()
+  await a.drain()
+  assert.equal(a.status().pending, 0)
+  assert.equal(a.status().done, 1)
+})
+
+test('recover reads only unmarked requests within its time window', async () => {
+  const now = Date.now()
+  let at = now - 7 * 3600_000
+  mem = createMemory(kb, { now: () => new Date(at) })
+  const project = 'yug-transfer'
+  mem.episodes.add({ project, kind: 'request', summary: 'Диспетчерская принимает заказы с 8 до 20 по Москве' })
+  at = now - 5 * 3600_000
+  mem.episodes.add({ project, kind: 'request', summary: 'Мы всегда подтверждаем поездку водителю за час до выезда' })
+
+  const a = learner()
+  assert.equal(a.recover(), 1)
+  await a.drain()
+  const records = live()
+  assert.equal(records.length, 1)
+  assert.match(records[0].answer, /подтверждаем поездку/)
 })
 
 test('a write that keeps failing is given up loudly; nothing is lost from the history, nothing is said to be saved', async () => {
@@ -180,8 +257,12 @@ test('a rule told in passing is found in a new dialog after a restart, once', ()
   `)
   assert.equal(second.n, 0, 'already marked')
   assert.equal(second.count, 1, 'one candidate')
-  assert.match(second.text, /подтверждаем поездку водителю за час/)
-  assert.match(second.text, /не подтверждено/)
+  // Stage 3 C: the candidate is not given as knowledge after a restart. The owner's own past words may still come
+  // back as history (stage 1 past-exchange recall), labelled so — never as a fact to rely on.
+  const lines = second.text.split('\n').slice(1)
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /^— Раньше спрашивал \(история\)/)
+  assert.doesNotMatch(second.text, /подтверждено пользователем|не подтверждено, может быть неверно/)
 })
 
 test('a crash before the learner ran: the next process finds the request and reads it, once', () => {

@@ -147,11 +147,14 @@ export function reviewText(offer) {
 /** On a reconnect, present the action again. A new socket cannot inherit an old spoken acknowledgement. */
 export function createOfferPresenter({ call, show, alive }) {
   let loaded
+  let shownOffer
   let pending
   let generation = 0
 
   return {
-    clear() { generation++; loaded = undefined; pending = undefined },
+    clear() { generation++; loaded = undefined; shownOffer = undefined; pending = undefined },
+    /** The letter last read to the owner on this socket: «Отправь» then means exactly that one (id + token). */
+    shown() { return shownOffer && shownOffer.to ? { id: shownOffer.id, token: shownOffer.token } : null },
     async present({ renew = false, details = false, restoreOnly = false, requestedEffect, subject, repeat = false } = {}) {
       if (!alive()) return { reason: 'closed' }
       if (!details && !repeat && loaded) return { shown: true }
@@ -175,6 +178,7 @@ export function createOfferPresenter({ call, show, alive }) {
         show(details ? reviewText(offer) : `Письмо для ${offer.to}. Тема: ${offer.subject}. Отправить?`,
           { ...offer, reviewed: true })
         loaded = offer.token
+        shownOffer = offer
         return { shown: true }
       })()
       pending = task

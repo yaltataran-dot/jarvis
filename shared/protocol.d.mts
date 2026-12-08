@@ -54,7 +54,7 @@ export declare const STT_CLOSE: Readonly<{
 export declare const PAGE_CLOSE_RANGE: Readonly<{ MIN: 4000; MAX: 4099 }>
 
 export type PageFrameType = (typeof PAGE_FRAMES)[keyof typeof PAGE_FRAMES]
-export type BridgeFrameType = (typeof BRIDGE_FRAMES)[keyof typeof BRIDGE_FRAMES]
+export type BridgeFrameType = (typeof BRIDGE_FRAMES)[keyof typeof BRIDGE_FRAMES] | 'panel_control'
 export type ErrorKind = (typeof ERROR_KINDS)[keyof typeof ERROR_KINDS]
 
 /**
@@ -67,7 +67,6 @@ export type ErrorKind = (typeof ERROR_KINDS)[keyof typeof ERROR_KINDS]
  * and is ignored, as before.
  */
 export type BridgeFrame = {
-  type?: BridgeFrameType
   delta?: string
   name?: string
   text?: string
@@ -93,7 +92,14 @@ export type BridgeFrame = {
   resetAt?: string | null
   /** On `resumed`: whether the bridge gave the conversation back. */
   ok?: boolean
-}
+} & (
+  | { type?: Exclude<BridgeFrameType, 'panel_control'> }
+  | {
+      type: 'panel_control'
+      id: string
+      steps: Array<{ action: string; section?: string; tab?: string }>
+    }
+)
 
 /** What the bridge sends on `/stt-stream`. Anything else is ignored. (Moved from src/lib/deepgramVoice.ts.) */
 export type SttMessage =

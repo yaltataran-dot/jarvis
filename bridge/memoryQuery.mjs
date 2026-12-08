@@ -415,13 +415,17 @@ const ASKS = /^(?:какая|какой|какое|какие|какую|как�
 const ABOUT_PRICE = /(?:^|\s)(?:цен\S*|тариф\S*|стоимост\S*|расценк\S*|прайс\S*|прейскурант\S*|почем|стоит|стоят|за\s+(?:километр|км)|сколько\s+бер\S*)(?=\s|$)/
 /** A sum to work out, or a thing that changes: the stored figures are for the model to use, not the answer. */
 const WORK = /(?:^|\s)(?:рассчит\S*|посчит\S*|пересчит\S*|расчет\S*|поездк\S*|маршрут\S*|заказ\S*|будет|сейчас|сегодня|завтра|вчера|из|через)(?=\s|$)/
+/** A distance in the question («сто двадцать километров», «300 км») is a sum to work out; «за километр» is still a rate. */
+const RATE = /(?:^|\s)за\s+(?:1\s+|один\s+)?(?:километр\S*|км)(?=\s|$)/g
+const DISTANCE = /(?:^|\s)(?:километр\S*|км)(?=\s|$)|\d\s*км(?=\s|$)/
+const distanceIn = (key) => DISTANCE.test(key.replace(RATE, ' '))
 /** What a question says about asking, not about what: none of it has to be in the record. */
 const ASKING = ['как', 'сколь', 'поче', 'назов', 'наз', 'скаж', 'напомн', 'покаж', 'перечисл', 'цен', 'тариф', 'стоим', 'стои', 'расцен', 'прайс', 'прейск', 'полит', 'сетк', 'рубл', 'кило', 'бер', 'наш', 'мои', 'мой', 'текущ', 'действ', 'подтв', 'сохран', 'запомн', 'пожал']
 const sameName = (t) => t.replace(/белоруссии|белоруссия|белоруссию|беларуси|беларусь/g, 'беларусь')
 
 function lookup({ kb }, text, at) {
   const key = sameName(questionKey(text).replace(ADDRESS, ''))
-  if (!key || key.length > 160 || !ASKS.test(key) || WORK.test(key)) return null
+  if (!key || key.length > 160 || !ASKS.test(key) || WORK.test(key) || distanceIn(key)) return null
   const price = ABOUT_PRICE.test(key)
   const rest = stems(key).filter((s) => !ASKING.some((a) => s.startsWith(a) || a.startsWith(s)))
   if (!price && rest.length < 2) return null

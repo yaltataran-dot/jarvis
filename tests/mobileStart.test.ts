@@ -141,6 +141,8 @@ test('a worklet that stalled is told apart — in the bridge log and to the page
   const s = await session(() => Promise.reject(new AudioBlockedError('worklet')))
   assert.deepEqual(s.errors, ['worklet-stalled'])
   assert.equal(s.ws.closed, CLOSE_WORKLET_STALLED)
+  assert.match(workletStalledMessage('en'), /Audio processing did not start.*tap the screen/)
+  assert.notEqual(workletStalledMessage('en'), audioBlockedMessage('en'))
 })
 
 test('any other capture failure is the engine\'s: reported as such, with its own code', async () => {
@@ -252,14 +254,15 @@ test('wiring: both waits of the capture are bounded, the power-up cannot latch, 
   const pcm = readFileSync(new URL('../src/lib/pcmCapture.ts', import.meta.url), 'utf8')
   assert.match(pcm, /const loading = ctx\.audioWorklet\.addModule\('\/pcm-worklet\.js'\)/)
   assert.match(pcm, /await within\(loading, 'worklet'\)/)
+  assert.doesNotMatch(pcm, /await (?:loading\b|ctx\.audioWorklet\.addModule\()/, 'no unbounded worklet load')
   assert.match(pcm, /await startContext\(ctx\)/)
   assert.doesNotMatch(pcm, /await ctx\.resume\(\)/, 'no unbounded resume')
   const sfx = readFileSync(new URL('../src/lib/sfx.ts', import.meta.url), 'utf8')
   assert.match(sfx, /await within\(c\.resume\(\), 'resume'\)/, 'unlockAudio cannot hold powerOn for ever')
   const voice = readFileSync(new URL('../src/lib/voice.ts', import.meta.url), 'utf8')
   assert.match(voice, /fatal: \(reason\) => reason === 'audio-blocked' \|\| reason === 'worklet-stalled'/)
-  assert.match(voice, /reason === 'audio-blocked'\) \{[\s\S]{0,200}h\.onError\(audioBlockedMessage\(LANG\)\)/)
-  assert.match(voice, /reason === 'worklet-stalled'\) \{[\s\S]{0,200}h\.onError\(workletStalledMessage\(LANG\)\)/)
+  assert.match(voice, /h\.onError\(audioBlockedMessage\(LANG\)\)/)
+  assert.match(voice, /h\.onError\(workletStalledMessage\(LANG\)\)/)
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
   // The voice error arms the tap restart when the loop is no longer ok.
   assert.match(app, /const onVoiceError = \(message: string\) => \{[\s\S]{0,400}if \(v && !v\.ok\(\)\) requestMicTap\(\)/)

@@ -79,3 +79,58 @@ test('the tools: no tool publishes, switches or schedules anything', () => {
     for (const n of names) assert.doesNotMatch(n, /publish|enable|schedule|autoqueue/i)
   }
 })
+
+test('Codex reviews are always read-only JARVIS jobs and report unavailability on 503', async () => {
+  const calls = []
+  const jobId = 'j-20261207-abcdef'
+  const error = 'Нет доступного помощника для проверки. Задачу выполняет Claude.'
+  const server = agentsServer({ call: async (...args) => {
+    calls.push(args)
+    return calls.length === 1 ? { ok: true, status: 201, body: { id: jobId } } : { ok: false, status: 503, body: { error } }
+  } })
+  const { handler } = server.instance._registeredTools.agent_codex_review
+  const task = 'Проверь состояние проекта JARVIS.'
+  const result = await handler({ task, readOnly: false, scope: 'other' }, {})
+  assert.deepEqual(calls[0], ['POST', '/api/jobs', { type: 'code', scope: 'jarvis', kind: 'review', readOnly: true, task, notify: true }])
+  const reply = JSON.parse(result.content[0].text.split('\n').slice(1).join('\n'))
+  assert.deepEqual(reply, { jobId, sayExactlyAndEndTheTurn: 'Задание передано Codex и находится в обработке. Отчёт сообщу, когда он будет готов.' })
+  const refusal = await handler({ task, kind: 'analyze' }, {})
+  assert.deepEqual(calls[1], ['POST', '/api/jobs', { type: 'code', scope: 'jarvis', kind: 'analyze', readOnly: true, task, notify: true }])
+  assert.deepEqual(refusal, { isError: true, content: [{ type: 'text', text: 'Codex сейчас недоступен (лимит, нет входа или дневной предел): проверка не поставлена. Повторите позже.' }] })
+})
+
+test('Codex review relays other hub refusals without the Claude fallback', async () => {
+  const error = 'Проверка отклонена.'
+  for (const suffix of ['', ' Задачу выполняет Claude.', ' задачу выполняет Claude']) {
+    const server = agentsServer({ call: async () => ({ ok: false, status: 400, body: { error: error + suffix } }) })
+    const { handler } = server.instance._registeredTools.agent_codex_review
+    const refusal = await handler({ task: 'Проверь состояние проекта JARVIS.' }, {})
+    assert.deepEqual(refusal, { isError: true, content: [{ type: 'text', text: error }] })
+  }
+})
+
+test('code review reports do not require picture items', () => {
+  const answer = 'Найдена одна ошибка.'
+  const brief = jobBrief({ type: 'code', doneBy: 'codex', status: 'done', kind: 'review', readOnly: true, answer })
+  assert.equal(brief.agent, 'Codex')
+  assert.equal(brief.summary, answer)
+  assert.ok(!('answer' in brief))
+})
+
+test('agent_job_status returns a saved code document and summary without the answer', async () => {
+  const id = 'j-20261207-abcdef'
+  const job = { id, type: 'code', status: 'done', answer: 'Кратко: Найдена ошибка.\n\nПолный отчёт.' }
+  const name = `otchet-codex-2026-12-07-${id}.md`
+  const server = agentsServer({ call: async () => ({ ok: true, body: job }) }, null, {
+    saveReport: (full) => {
+      assert.equal(full, job)
+      return { name }
+    },
+  })
+  const response = await server.instance._registeredTools.agent_job_status.handler({ jobId: id })
+  const raw = response.content[0].text
+  const result = JSON.parse(raw.slice(raw.indexOf("{")))
+  assert.equal(result.summary, 'Найдена ошибка.')
+  assert.equal(result.document, name)
+  assert.ok(!('answer' in result))
+})

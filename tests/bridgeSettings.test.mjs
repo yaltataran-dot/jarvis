@@ -56,7 +56,7 @@ async function boot({ env = {}, claudeJson } = {}) {
   const port = await freePort()
   const child = spawn(process.execPath, ['bridge/server.mjs'], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0', ...env },
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let log = ''
@@ -186,19 +186,21 @@ test('voice keys: nothing configured is the browser\'s engines', () => {
   assert.equal(plain.health.stt, false)
   assert.equal(plain.health.sttRealtime, false)
   assert.equal(plain.health.sttEngine, null)
-  assert.match(plain.log(), /\[jarvis\] recognition browser engine \(no Deepgram or ElevenLabs key\)/)
+  assert.equal(plain.health.ttsEngine, null)
+  assert.match(plain.log(), /\[jarvis\] recognition browser engine \(no Deepgram or Scribe key\)/)
 })
 
-test('voice keys: the ElevenLabs key is borrowed from the elevenlabs MCP server\'s config', () => {
-  assert.equal(configured.health.stt, true)
-  assert.equal(configured.health.ttsEngine, 'elevenlabs')
-  assert.equal(configured.health.sttEngine, 'elevenlabs')
-  assert.match(configured.log(), /\[jarvis\] recognition elevenlabs\n/)
+test('voice keys: the ElevenLabs MCP server key is not used for recognition', () => {
+  assert.equal(configured.health.stt, false)
+  assert.equal(configured.health.sttRealtime, false)
+  assert.equal(configured.health.sttEngine, null)
+  assert.equal(configured.health.ttsEngine, null)
+  assert.match(configured.log(), /\[jarvis\] recognition browser engine \(no Deepgram or Scribe key\)/)
 })
 
-test('voice keys: with both keys in the environment, Deepgram recognises and ElevenLabs speaks', () => {
+test('voice keys: Deepgram handles realtime, Scribe handles segments, and speech is independent', () => {
   assert.equal(envKeys.health.stt, true)
-  assert.equal(envKeys.health.ttsEngine, 'elevenlabs')
+  assert.equal(envKeys.health.ttsEngine, plain.health.ttsEngine)
   assert.equal(envKeys.health.sttRealtime, true)
   assert.equal(envKeys.health.sttEngine, 'deepgram')
   assert.match(envKeys.log(), /\[jarvis\] recognition deepgram\n/)

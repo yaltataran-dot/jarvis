@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import * as fs from 'node:fs/promises'
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -130,6 +131,138 @@ test('an unwritable log directory costs lines, never throws', async () => {
     const log = createTurnLog({ dir: join(dir, 'file', 'logs') }) // a directory under a plain file
     assert.doesNotThrow(() => log.add('x', {}))
     await log.idle()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('failed rotation truncates the active trace or drops lines until rotation recovers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'jarvis-log-'))
+  try {
+    let canTruncate = true
+    let truncations = 0
+    const denied = async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) }
+    const log = createTurnLog({ dir, maxBytes: 120, fsImpl: {
+      ...fs, rename: denied, truncate: async (path, size) => {
+        if (!canTruncate) return denied()
+        truncations++
+        await fs.truncate(path, size)
+      },
+    }, logError: () => {} })
+    for (let i = 0; i < 10; i++) log.add('x', { data: 'one event' }, i)
+    await log.idle()
+    assert.ok(truncations > 0)
+    assert.ok((await stat(log.path)).size <= 120)
+    canTruncate = false
+    for (let i = 0; i < 10; i++) log.add('x', { data: 'one event' }, i)
+    await log.idle()
+    const { lost } = log.health()
+    assert.ok(lost > 0)
+    assert.ok((await stat(log.path)).size <= 120)
+    canTruncate = true
+    log.add('recovered', {})
+    await log.idle()
+    assert.equal(JSON.parse((await readFile(log.path, 'utf8')).trim()).lost, lost)
+    assert.equal(log.health().ok, true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('failed appends report each error code at most once per ten minutes and carry losses forward', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'jarvis-log-'))
+  try {
+    let now = 0
+    let code = 'ENOSPC'
+    const errors: string[] = []
+    const log = createTurnLog({ dir, now: () => now, logError: (message) => errors.push(message),
+      fsImpl: { ...fs, appendFile: async (path, data) => {
+        if (code) throw Object.assign(new Error('write failed'), { code })
+        await fs.appendFile(path, data)
+      } },
+    })
+    for (const [at, errorCode] of [[0, 'ENOSPC'], [1, 'EIO'], [599_999, 'ENOSPC'], [600_000, 'ENOSPC']] as const) {
+      now = at
+      code = errorCode
+      assert.doesNotThrow(() => log.add('lost', {}))
+      await log.idle()
+    }
+    assert.deepEqual(errors.map((message) => message.split(' ').at(-1)), ['ENOSPC', 'EIO', 'ENOSPC'])
+    assert.deepEqual(log.health(), { ok: false, lastError: 'ENOSPC', lastErrorAt: 600_000, lost: 4 })
+    code = ''
+    log.add('recovered', {})
+    log.add('next', {})
+    await log.idle()
+    const lines = (await readFile(log.path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(lines.map(({ step, lost }) => [step, lost]), [['recovered', 4], ['next', undefined]])
+    assert.deepEqual(log.health(), { ok: true, lastError: 'ENOSPC', lastErrorAt: 600_000, lost: 0 })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a failed rename with successful truncation is visible until the next successful append', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'jarvis-log-'))
+  try {
+    let now = 0
+    const errors: string[] = []
+    const duringAppend: ReturnType<ReturnType<typeof createTurnLog>['health']>[] = []
+    const log = createTurnLog({ dir, maxBytes: 40, now: () => now,
+      logError: (message) => errors.push(message),
+      fsImpl: {
+        rename: async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) },
+        appendFile: async (path, data) => {
+          duringAppend.push(log.health())
+          await fs.appendFile(path, data)
+        },
+      },
+    })
+    log.add('initial', {}, 0)
+    await log.idle()
+    for (const at of [0, 599_999, 600_000]) {
+      now = at
+      log.add('rotated', {}, at)
+      await log.idle()
+      assert.deepEqual(duringAppend.at(-1), { ok: false, lastError: 'EACCES', lastErrorAt: at, lost: 0 })
+      assert.deepEqual(log.health(), { ok: true, lastError: 'EACCES', lastErrorAt: at, lost: 0 })
+      assert.deepEqual(JSON.parse(await readFile(log.path, 'utf8')), { t: at, step: 'rotated' })
+    }
+    assert.equal(errors.length, 2)
+    for (const message of errors) assert.match(message, /rotation failed: EACCES/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a partial append is separated from recovered JSON lines, including the loss count', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'jarvis-log-'))
+  try {
+    let fail = false
+    const log = createTurnLog({ dir, logError: () => {}, fsImpl: {
+      appendFile: async (path, data) => {
+        if (fail) {
+          await fs.appendFile(path, data.slice(0, Math.floor(data.length / 2)))
+          throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+        }
+        await fs.appendFile(path, data)
+      },
+    } })
+    log.add('before', {}, 0)
+    await log.idle()
+    fail = true
+    log.add('partial', {}, 1)
+    await log.idle()
+    fail = false
+    log.add('recovered', {}, 2)
+    log.add('next', {}, 3)
+    await log.idle()
+    const lines = (await readFile(log.path, 'utf8')).split('\n').filter(Boolean)
+    assert.throws(() => JSON.parse(lines[1]), SyntaxError)
+    assert.deepEqual(lines.filter((_, i) => i !== 1).map((line) => JSON.parse(line)), [
+      { t: 0, step: 'before' },
+      { t: 2, step: 'recovered', lost: 1 },
+      { t: 3, step: 'next' },
+    ])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

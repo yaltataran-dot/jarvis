@@ -5,22 +5,32 @@
  *   the bridge reaches it as root. Nothing else on the machine can.
  * - One task runs per agent at a time; the queue is a file, so a restart loses nothing. A task that was running when the
  *   hub stopped becomes «interrupted» and is NOT started again by itself.
- * - It never retries. A limit or a refused sign-in stops the task and puts the agent on hold until the owner clears it.
+ * - It never retries a task on the same agent. A refused sign-in puts the agent on hold until the owner clears it; a limit
+ *   rests it until the limit's end (told by the agent, or an hour doubled on each limit in a row, at most a day), after which
+ *   it takes tasks again by itself.
+ * - Development tasks of the lead developer (Claude, type «code»): the hub picks the helper (Codex or Antigravity) by the kind of
+ *   task, its limits and whether it is free, and hands the task to the other one — once each — when one stops on a limit or a
+ *   failure. Each task works in its own folder, a copy of only the files Claude gave; Claude reviews and applies the result.
  * - It publishes nothing and does not know the Instagram queue: it makes JPEG files and keeps them. A job made «for the Instagram
  *   queue» (target instagram-photo) only says so: the courier (agents/courier, a separate service without network)
  *   takes its finished pictures to the queue's own channel and writes back here what the queue answered (item.queue).
  */
 import { createServer } from 'node:http'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { chmodSync, chownSync, closeSync, copyFileSync, fsyncSync, openSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { resolve, join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AGENTS, byId, registerAgent } from './agents/index.mjs'
+import { AGENTS, LOCAL_MODELS, byId, registerAgent } from './agents/index.mjs'
+import { statusOf } from './agentState.mjs'
+import { memoryPackOf, memoryRefsOf } from './jobMemory.mjs'
+import { createMailFiles } from './mailFiles.mjs'
 import { composeTool, createWorkflows, selectTool } from './workflows.mjs'
 import { createDot } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
 import { DEFAULT_COPY, bannerPrompt, checkCopy, copyWords, guardCaption, guardTheme, imagePrompt, parseCopy } from './images.mjs'
+import { holdOver, limitHold } from './agents/limits.mjs'
+import { buildReviewInbox, REVIEW_ROOT, ReviewSnapshotError, validateBridgeCodeBody } from './jarvisReview.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DATA = resolve(process.env.HUB_DATA || './data/hub')
@@ -32,6 +42,30 @@ const DAILY_TEXT = Number(process.env.HUB_DAILY_TEXT || 30)
 const TASK_MAX = 2000
 const KEEP_JOBS = 200
 const FAILS_IN_ROW = 2
+/** Development tasks (type code): where Claude puts a task's files before asking, their order of helpers by kind, and day caps. */
+const TEAM_IN = join(DATA, 'team-in')
+const CODE_KINDS = {
+  code: ['codex', 'antigravity'],
+  fix: ['codex', 'antigravity'],
+  test: ['codex', 'antigravity'],
+  review: ['antigravity', 'codex'],
+  research: ['antigravity', 'codex'],
+  diagnose: ['antigravity', 'codex'],
+  // text work that needs no commands: local models lead (agents/local-models.json), Codex backs them up
+  analyze: ['antigravity', 'codex'],
+  docs: ['codex'],
+  text: ['codex'],
+}
+/** The helpers of a kind in turn: the local models that lead it, the base order, the local models that back it up. */
+function kindOrder(kind) {
+  if (!CODE_KINDS[kind]) return null
+  const lead = LOCAL_MODELS.filter((m) => m.lead?.includes(kind)).map((m) => m.id)
+  const backup = LOCAL_MODELS.filter((m) => m.backup?.includes(kind) && !lead.includes(m.id)).map((m) => m.id)
+  return [...new Set([...lead, ...CODE_KINDS[kind], ...backup])]
+}
+const DAILY_CODE = { codex: Number(process.env.HUB_DAILY_CODE_CODEX || 40), antigravity: Number(process.env.HUB_DAILY_CODE_AGY || 60), ...Object.fromEntries(LOCAL_MODELS.map((m) => [m.id, m.dailyCap ?? 300])) }
+const CODE_ACTIVE_MAX = 8
+const CODE_TASK_MAX = 100_000
 /** Where finished pictures may be taken. Only one place exists: the photo queue of Yug-Transfer's Instagram. */
 const TARGETS = ['instagram-photo']
 /** What the queue answered for a picture, final or not. */
@@ -86,6 +120,24 @@ const save = () => {
 const now = () => new Date().toISOString()
 const today = () => new Date().toLocaleDateString('sv', { timeZone: 'Europe/Moscow' })
 
+/** The agent's hold, if any; a limit whose rest is over is lifted here (kept as lastLimit: a limit again soon rests longer). */
+function holdOf(id) {
+  const h = state.agents[id]?.hold ?? null
+  if (h && holdOver(h)) {
+    state.agents[id] = { hold: null, lastLimit: h }
+    save()
+    log(`${id}: the limit rest is over (${h.until}); it takes tasks again`)
+    return null
+  }
+  return h
+}
+/** The hold for what an agent answered: a limit rests until its end, a refused sign-in waits for the owner. */
+const holdFor = (id, res) => res.kind === 'limit'
+  ? limitHold(res.error, res.detail ?? res.error, state.agents[id]?.lastLimit ?? state.agents[id]?.hold ?? null)
+  // a local service that does not answer: ten minutes, then it is tried again (once per task, as always)
+  : res.kind === 'down' ? { kind: 'down', reason: res.error, at: now(), until: new Date(Date.now() + 10 * 60_000).toISOString() }
+  : { kind: res.kind, reason: res.error, at: now() }
+
 // A job that was running when the hub stopped: say so, do not run it again.
 for (const j of state.jobs) {
   if (j.status === 'running' && !j.workflow) {
@@ -120,6 +172,7 @@ function publicJob(j) {
     id: j.id,
     agent: j.agent,
     type: j.type,
+    ...(j.memoryRefs?.length ? { memoryRefs: j.memoryRefs } : {}),
     ...(j.research ? { research: true } : {}),
     ...(j.workflow ? { workflow: true, ...(j.workflowWait ? { workflowWait: true, workflowStep: j.workflow.next } : {}) } : {}),
     theme: j.theme,
@@ -139,27 +192,59 @@ function publicJob(j) {
     by: j.by,
     queue: queueSummary(j),
     // a text task (GPT): what was asked, the answer, its spoken summary and the tools it called
-    ...(j.type === 'text' ? { task: j.task, answer: j.items[0]?.text ?? null, summary: j.items[0]?.summary ?? null, tools: j.items[0]?.tools ?? [] } : {}),
+    ...(j.type === 'text' ? { task: j.task, answer: j.items[0]?.text ?? null, summary: j.items[0]?.summary ?? null, tools: j.items[0]?.tools ?? [], doneBy: j.status === 'done' ? j.doneBy ?? j.agent : null } : {}),
+    // a development task of Claude: who tried it in turn, who did it, the helper's report and the notes of one that stopped
+    ...(j.type === 'code' ? { kind: j.kind, readOnly: Boolean(j.readOnly), order: j.order, tried: j.tried, doneBy: j.doneBy ?? null, answer: j.items[0]?.text ?? null, partial: j.partial ?? null, work: `jobs/${j.id}/work` } : {}),
     items: j.items.map((i) => ({ n: i.n, status: i.status, seconds: i.seconds ?? null, error: i.error ?? null, file: i.jpg ? `jobs/${j.id}/${i.n}.jpg` : null, width: i.width ?? null, height: i.height ?? null, bytes: i.bytes ?? null, queue: i.queue ?? null })),
   }
 }
 
+/**
+ * What can honestly be said about a helper (owner TZ 07.12.2026, §7): a registry entry or a sign-in file is not
+ * «available». The verdict rests on facts the hub has — its hold, the sign-in/installation check, its daily cap,
+ * and the last REAL job it finished and how. Nothing here calls the helper.
+ */
+const RESPONDED_MS = 24 * 3600_000
+function lastRunOf(id) {
+  let last = null
+  for (const j of state.jobs) {
+    if ((j.doneBy ?? j.agent) !== id || !j.finishedAt || !['done', 'failed', 'error'].includes(j.status)) continue
+    if (!last || j.finishedAt > last.finishedAt) last = j
+  }
+  return last ? { jobId: last.id, at: last.finishedAt, ok: last.status === 'done', error: last.status === 'done' ? null : String(last.error ?? last.note ?? '').slice(0, 160) } : null
+}
+function verdictOf(a, { status, st, underCap, hold }) {
+  const lastRun = lastRunOf(a.id)
+  const when = (iso) => iso ? new Date(iso).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''
+  const said = (verdict, verdictText) => ({ verdict, verdictText, lastRun })
+  if (st?.error) return said('unverified', `статус не проверен: ${String(st.error).slice(0, 80)}`)
+  if (status === 'busy') return said('busy', 'выполняет задачу')
+  if (status === 'unknown') return said('unverified', 'статус не проверен: помощник не сообщил ни о входе, ни о доступности')
+  if (status === 'limited' || !underCap) return said('limit', `исчерпан лимит${hold?.until ? ` до ${when(hold.until)}` : ' на сегодня'}`)
+  if (status === 'unauthorized') return said('auth-error', 'ошибка авторизации: нужен вход')
+  if (status === 'unavailable' || status === 'down') return said('unavailable', `временно недоступен${hold?.reason ? `: ${hold.reason}` : ''}`)
+  if (a.role === 'primary') return said(status === 'ready' ? 'responding' : 'unverified', status === 'ready' ? 'основная модель, на связи' : 'статус не проверен')
+  if (lastRun && !lastRun.ok) return said('integration-fault', `последний запуск ${when(lastRun.at)} завершился ошибкой: ${lastRun.error || 'без описания'}`)
+  // within the last 24 h and not in the future (a wrong clock or record must not make a helper «answering»)
+  const age = lastRun ? Date.now() - Date.parse(lastRun.at) : NaN
+  if (age >= 0 && age <= RESPONDED_MS) return said('responding', `доступен и отвечает: последний успешный запуск ${when(lastRun.at)}`)
+  if (status === 'ready') return said('connected', `подключён${lastRun ? `, последний успешный запуск ${when(lastRun.at)}` : ', реальных запусков не было'}; отклик сейчас не проверялся`)
+  return said('registered', 'зарегистрирован, подключение не подтверждено')
+}
+
 async function agentView(a) {
-  const hold = state.agents[a.id]?.hold ?? null
+  const hold = holdOf(a.id)
   const st = await a.status().catch((e) => ({ error: e.message }))
   const r = running.get(a.id)
   const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued').length
-  let status = 'ready'
-  if (hold) status = hold.kind === 'unauthorized' ? 'unauthorized' : 'limited'
-  else if (a.role === 'primary') status = st.state === 'connected' ? 'ready' : st.reachable === false || st.error ? 'down' : st.state ?? 'unknown'
-  else if (st.loggedIn === false) status = 'unauthorized'
-  else if (st.available === false || st.reachable === false || st.error) status = 'down'
-  else if (r || toolRunning.has(a.slot ?? a.id)) status = 'busy'
-  const delegation = a.role === 'executor' && typeof a.run === 'function' ? a.delegation ?? [] : []
+  const status = statusOf(a, st, { hold, busy: Boolean(r || toolRunning.has(a.slot ?? a.id)) })
+  const delegation = a.role === 'executor' && (typeof a.run === 'function' || typeof a.code === 'function') ? a.delegation ?? [] : []
   const underCap = (a.id !== 'gpt' || (state.dailyText?.[today()] ?? 0) < DAILY_TEXT)
     && (a.id !== 'codex' || (state.daily[today()] ?? 0) < DAILY_IMAGES)
+    && (a.id !== 'antigravity' || codeToday(a.id) < DAILY_CODE.antigravity)
   const routable = delegation.length > 0 && underCap && ['ready', 'busy'].includes(status)
-  return { id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, hold, busy: status === 'busy', runningJob: r?.jobId ?? null, queued, detail: st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}) }
+  const { verdict, verdictText, lastRun } = verdictOf(a, { status, st, underCap, hold })
+  return { id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, verdict, verdictText, lastRun, hold, busy: status === 'busy', runningJob: r?.jobId ?? null, queued, detail: st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}), ...(a.id in DAILY_CODE ? { codeToday: codeToday(a.id), codeCap: DAILY_CODE[a.id] } : {}) }
 }
 
 /**
@@ -280,7 +365,7 @@ async function runImages(job) {
       it.status = 'failed'
       it.error = res.error
       if (res.kind === 'limit' || res.kind === 'unauthorized') {
-        state.agents[job.agent] = { hold: { kind: res.kind, reason: res.error, at: now() } }
+        state.agents[job.agent] = { hold: holdFor(job.agent, res) }
         job.status = res.kind === 'limit' ? 'limit' : 'unauthorized'
         job.note = `${res.error} Остальные картинки не запущены, повторов не будет.`
         for (const r of job.items) if (r.status === 'queued') r.status = 'skipped'
@@ -354,7 +439,7 @@ async function runText(job) {
   }
   it.status = 'running'
   save()
-  const res = await agent.run(job.research ? { job } : { prompt: taskPrompt(job.task) }, { onChild: (c) => (slot.child = c) })
+  const res = await agent.run(job.research ? { job } : { prompt: taskPrompt(job.task + (job.memoryPack ?? '')) }, { onChild: (c) => (slot.child = c) })
   if (running.get(job.agent)?.cancelled) {
     it.status = 'cancelled'
     job.status = 'cancelled'
@@ -365,7 +450,7 @@ async function runText(job) {
     it.error = res.error
     if (res.receipt) job.dotReceipt = res.receipt
     if (res.kind === 'limit' || res.kind === 'unauthorized') {
-      state.agents[job.agent] = { hold: { kind: res.kind, reason: res.error, at: now() } }
+      state.agents[job.agent] = { hold: holdFor(job.agent, res) }
       job.status = res.kind === 'limit' ? 'limit' : 'unauthorized'
       job.note = `${res.error} Повторов не будет.`
     } else {
@@ -393,6 +478,8 @@ async function workflowInventory(wanted) {
 
 const workflows = createWorkflows({
   state, save, inventory: workflowInventory,
+  // the letters' files, kept by their SHA-256 apart from the job state (owner TZ 07.12.2026, item 4)
+  files: createMailFiles(join(DATA, 'mail-files')),
   spawnResearch(agentId, task, parent) {
     const agent = byId(agentId)
     return createTextJob(agent, { task, by: 'jarvis', notify: false, research: agent.callbackJobs === true, parent }).job
@@ -431,34 +518,43 @@ async function pump() {
   pumping = true
   try {
     for (const a of AGENTS) {
-      if (!a.run || running.has(a.id) || toolRunning.has(a.slot ?? a.id)) continue
+      if (!(a.run || a.code) || running.has(a.id) || toolRunning.has(a.slot ?? a.id)) continue
       // agents on one sign-in (Codex and GPT: one ChatGPT Plus) never run at the same time
       const slotOf = (x) => x?.slot ?? x?.id
       if ([...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))) continue
-      if (state.agents[a.id]?.hold) continue
-      const job = state.jobs.find((j) => j.agent === a.id && j.status === 'queued' && !j.workflow)
+      if (holdOf(a.id)) continue
+      const job = state.jobs.find((j) => j.agent === a.id && j.status === 'queued' && !j.workflow) ?? codeJobFor(a)
       if (!job) continue
-      if (job.parent && (await agentView(a)).status !== 'ready') {
+      // A child job needs a ready helper; any other non-code job is not started on a helper whose state is unknown
+      // (it reported no sign of being signed in or available — codex re-audit 07.12.2026). Code jobs have their own
+      // order of helpers and move on to the next one.
+      const view = job.parent || job.type !== 'code' ? await agentView(a) : null
+      if (view && (job.parent ? view.status !== 'ready' : view.status === 'unknown')) {
         job.status = 'failed'
         job.items[0].status = 'failed'
-        job.note = 'Подключение исполнителя недоступно.'
+        job.note = view.status === 'unknown' ? 'Исполнитель не сообщил о подключении: статус не проверен, задача не запущена.' : 'Подключение исполнителя недоступно.'
         job.finishedAt = now()
         save()
         continue
       }
       if (job.status !== 'queued' || toolRunning.has(a.slot ?? a.id)) continue
       running.set(a.id, { jobId: job.id, child: null, cancelled: false })
+      if (job.type === 'code') {
+        job.agent = a.id
+        job.tried.push({ agent: a.id, at: now() })
+      }
       job.status = 'running'
       job.startedAt = now()
       save()
-      log(`job ${job.id} started on ${a.id}: ${job.type === 'text' ? 'text task' : `${job.count} image(s)`}`)
-      ;(job.type === 'text' ? runText(job) : runImages(job))
+      log(`job ${job.id} started on ${a.id}: ${job.type === 'text' ? 'text task' : job.type === 'code' ? `development task (${job.kind})` : `${job.count} image(s)`}`)
+      ;(job.type === 'text' ? runText(job) : job.type === 'code' ? runCode(job) : runImages(job))
         .catch((e) => {
           job.status = 'failed'
           job.note = `Внутренняя ошибка: ${String(e?.message ?? e).slice(0, 200)}`
         })
         .finally(() => {
-          job.finishedAt = now()
+          // a development task handed to the next helper is not over
+          if (job.status !== 'queued') job.finishedAt = now()
           running.delete(a.id)
           log(`job ${job.id} ${job.status}`)
           const recent = new Set(state.jobs.slice(-KEEP_JOBS))
@@ -475,12 +571,13 @@ async function pump() {
 }
 
 /** A text task for GPT: the owner's words, plain text, at most TASK_MAX characters. */
-function createTextJob(a, { task, by, notify, research = false, parent }) {
+
+function createTextJob(a, { task, by, notify, research = false, parent, memoryRefs = [], memoryPack = '' }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
   if (t.length < 3) return { error: 'Нужен текст задачи.', code: 400 }
   if (t.length > TASK_MAX) return { error: `Задача длиннее ${TASK_MAX} знаков.`, code: 422 }
-  const hold = state.agents[a.id]?.hold
-  if (hold) return { error: `${a.title} на паузе: ${hold.reason} Нужно снять паузу владельцу.`, code: 409 }
+  const hold = holdOf(a.id)
+  if (hold) return { error: `${a.title} на паузе: ${hold.reason} ${hold.until ? `Снова доступен с ${hold.until}.` : 'Нужно снять паузу владельцу.'}`, code: 409 }
   if (a.id === 'gpt' && (state.dailyText?.[today()] ?? 0) >= DAILY_TEXT) return { error: `Дневной предел ${DAILY_TEXT} заданий GPT исчерпан.`, code: 429 }
   if (state.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length >= 5) return { error: 'В очереди уже пять задач.', code: 429 }
   const job = {
@@ -491,6 +588,8 @@ function createTextJob(a, { task, by, notify, research = false, parent }) {
     theme: t.slice(0, 300),
     task: t,
     count: 1,
+    ...(memoryRefsOf(memoryRefs).length ? { memoryRefs: memoryRefsOf(memoryRefs) } : {}),
+    ...(memoryRefsOf(memoryRefs).length && memoryPackOf(memoryPack) ? { memoryPack: memoryPackOf(memoryPack) } : {}),
     ...(notify === true ? { notify: true } : {}),
     status: 'queued',
     by,
@@ -507,10 +606,10 @@ function createTextJob(a, { task, by, notify, research = false, parent }) {
   return { job }
 }
 
-function createJob({ agent, type, theme, count, by, target = null, scenes = null, caption = null, notify = false, task = null }) {
+function createJob({ agent, type, theme, count, by, target = null, scenes = null, caption = null, notify = false, task = null, memoryRefs = [], memoryPack = '' }) {
   const a = byId(agent || 'codex')
   if (!a || !a.run) return { error: 'Нет такого исполнителя.', code: 400 }
-  if (type === 'text') return a.capabilities.includes('text') ? createTextJob(a, { task, by, notify }) : { error: 'Этот агент не выполняет текстовые задачи.', code: 400 }
+  if (type === 'text') return a.capabilities.includes('text') ? createTextJob(a, { task, by, notify, memoryRefs, memoryPack }) : { error: 'Этот агент не выполняет текстовые задачи.', code: 400 }
   if (!a.capabilities.includes('images') && a.capabilities.includes('text')) return { error: 'Этот агент выполняет только текстовые задачи (type: text).', code: 400 }
   if (type !== 'images') return { error: 'Этот агент умеет только: images.', code: 400 }
   if (!a.capabilities.includes('images')) return { error: 'Агент не умеет создавать картинки.', code: 400 }
@@ -537,8 +636,8 @@ function createJob({ agent, type, theme, count, by, target = null, scenes = null
     if (!gc.ok) return { error: gc.error, code: 422 }
     text = gc.caption
   }
-  const hold = state.agents[a.id]?.hold
-  if (hold) return { error: `${a.title} на паузе: ${hold.reason} Нужно снять паузу владельцу.`, code: 409 }
+  const hold = holdOf(a.id)
+  if (hold) return { error: `${a.title} на паузе: ${hold.reason} ${hold.until ? `Снова доступен с ${hold.until}.` : 'Нужно снять паузу владельцу.'}`, code: 409 }
   if ((state.daily[today()] ?? 0) + n > DAILY_IMAGES) return { error: `Дневной предел ${DAILY_IMAGES} картинок: сегодня уже ${state.daily[today()] ?? 0}.`, code: 429 }
   if (state.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length >= 5) return { error: 'В очереди уже пять задач.', code: 429 }
   const job = {
@@ -574,27 +673,236 @@ function createJob({ agent, type, theme, count, by, target = null, scenes = null
   return { job }
 }
 
+// -- development tasks of the lead developer (Claude): type «code»
+
+const codeToday = (id) => state.dailyCode?.[today()]?.[id] ?? 0
+const codeAgents = () => AGENTS.filter((a) => a.delegation?.includes('code') && typeof a.code === 'function')
+const slotOf = (a) => a?.slot ?? a?.id
+/** Could this helper take a task now, as far as the hub knows without asking it: signed in, not resting, under its day cap. */
+const codeCanTake = (a) => Boolean(a) && a.canRun?.() !== false && !holdOf(a.id) && codeToday(a.id) < (DAILY_CODE[a.id] ?? 40)
+const codeFreeNow = (a) => codeCanTake(a) && !running.has(a.id) && !toolRunning.has(slotOf(a)) && ![...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))
+
+/**
+ * The development task this helper takes now, if any: the oldest that has it in its order and that it has not tried. A task
+ * whose better helper (earlier in its order) is free right now is left to that one — the same pump gives it there.
+ */
+function codeJobFor(a) {
+  if (!a.delegation?.includes('code') || !codeCanTake(a)) return null
+  return state.jobs.find((j) => {
+    if (j.type !== 'code' || j.status !== 'queued' || j.agent) return false
+    if (!j.order.includes(a.id) || j.tried.some((t) => t.agent === a.id)) return false
+    const better = j.order.slice(0, j.order.indexOf(a.id)).filter((id) => !j.tried.some((t) => t.agent === id)).map(byId)
+    return !better.some((b) => b && codeFreeNow(b))
+  }) ?? null
+}
+
+function codePrompt(job, files, agent) {
+  const review = job.by === 'jarvis'
+    ? 'Проведи только аудит проекта JARVIS по предоставленному снимку. Не меняй файлы и не запускай команды проекта. Ответь по-русски. Начни первую строку ответа с «Кратко: » и в этой строке дай итог в 1–3 предложениях для голосового сообщения владельцу, без ссылок и путей. Далее приведи полный отчёт с выводами, файлами и открытыми вопросами.'
+    : ''
+  const before = job.tried.slice(0, -1)
+  const handover = before.length
+    ? `\nANOTHER HELPER STARTED THIS TASK AND STOPPED (${before.map((t) => `${t.agent}: ${t.result ?? 'stopped'}`).join('; ')}).\n` +
+      'The files may already hold its partial changes. Check their current state and continue from there; do not redo what is done.\n' +
+      (job.partial ? `Its notes:\n${job.partial.slice(-4000)}\n` : '')
+    : ''
+  // a local model gets the material before this (agents/ollama.mjs) and the task itself last, in the task's language
+  if (agent?.local) {
+    const ru = /[а-яё]/i.test(job.task)
+    return [
+      review,
+      job.task,
+      handover,
+      job.outFile ? (ru ? `Весь ответ будет сохранён как файл ${job.outFile}: пиши только его содержимое.` : `Your whole answer will be saved as the file ${job.outFile}: write only its content.`) : '',
+    ].filter(Boolean).join('\n\n')
+  }
+  return [
+    review || 'You are a helper engineer on a team led by Claude, the lead developer. Claude gave you one task and only the files it needs.',
+    'Rules:',
+    '- Work only inside the current directory (a copy of the files). Do not look for or change anything outside it.',
+    '- Keep changes minimal and in the existing style. Do not reformat, rename or restructure what the task does not need.',
+    '- No package installs, no network downloads, no git commits.',
+    job.readOnly ? '- READ-ONLY task: change no files.' : '- Edit the files in place; create new files only if the task needs them.',
+    ...(review ? [] : [
+      job.verify ? `- Verify with: ${job.verify}` : '- If a test or check can be run here, run it.',
+      '- Finish with a short report in English, at most 20 lines: what you changed (file names), how you verified it and the result, what is left open or uncertain. Do not paste whole files.',
+    ]),
+    handover,
+    `Kind of task: ${job.kind}`,
+    `Files given (${files.length}): ${files.slice(0, 200).join(', ')}${files.length > 200 ? ', …' : ''}`,
+    '',
+    'TASK:',
+    job.task,
+  ].join('\n')
+}
+
+/** One helper's run of a development task; on a limit or a failure, the task goes to the next helper that has not tried it. */
+async function runCode(job) {
+  const agent = byId(job.agent)
+  const it = job.items[0]
+  const slot = running.get(job.agent)
+  const dir = join(DATA, 'jobs', job.id)
+  const work = join(dir, 'work')
+  let files = []
+  try {
+    files = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).files.map((f) => f.path)
+  } catch {}
+  it.status = 'running'
+  save()
+  const res = await agent.code({ prompt: codePrompt(job, files, agent), work, last: join(dir, `last-${agent.id}.txt`), readOnly: job.readOnly, outFile: job.outFile }, { onChild: (c) => (slot.child = c) })
+  const attempt = job.tried.at(-1)
+  Object.assign(attempt, { seconds: res.seconds ?? null, result: res.ok ? 'done' : res.kind, ...(res.ok ? {} : { error: res.error }) })
+  if (running.get(job.agent)?.cancelled) {
+    it.status = 'cancelled'
+    job.status = 'cancelled'
+    return
+  }
+  // what a helper did counts against its day, done or not
+  state.dailyCode = { [today()]: { ...(state.dailyCode?.[today()] ?? {}), [agent.id]: codeToday(agent.id) + 1 } }
+  if (res.ok) {
+    if (state.agents[agent.id]?.lastLimit) state.agents[agent.id] = { hold: null }
+    writeFileSync(join(dir, 'answer.md'), res.text ?? '', { mode: 0o600 })
+    Object.assign(it, { status: 'done', seconds: res.seconds, usage: res.usage, text: res.text })
+    job.status = 'done'
+    job.doneBy = agent.id
+    job.note = null
+    return
+  }
+  // what it wrote before it stopped goes with the task: the next helper continues, it does not start over
+  if (res.text) job.partial = `${job.partial ? `${job.partial}\n\n` : ''}[${agent.id}] ${res.text}`.slice(-8000)
+  // a limit rests it; a refused sign-in or Google refusing the account waits for the owner — asking again would change nothing
+  if (['limit', 'unauthorized', 'ineligible', 'down'].includes(res.kind)) state.agents[agent.id] = { hold: holdFor(agent.id, res) }
+  const next = job.order.map(byId).find((b) => b && !job.tried.some((t) => t.agent === b.id) && codeCanTake(b))
+  if (next) {
+    job.status = 'queued'
+    job.agent = null
+    it.status = 'queued'
+    job.note = `${res.error} Задача передана: ${next.title}.`
+    log(`job ${job.id}: ${agent.id} stopped (${res.kind}); handed to ${next.id}`)
+    return
+  }
+  it.status = 'failed'
+  it.error = res.error
+  job.status = res.kind === 'limit' ? 'limit' : 'failed'
+  job.note = `${res.error} Других доступных помощников нет: задачу выполняет Claude.`
+}
+
+/** A code task with its files staged in team-in/<inbox>/ (work/, manifest.json, task.md). */
+function createCodeJob(body, by = 'claude') {
+  const kind = typeof body.kind === 'string' ? body.kind : 'code'
+  if (!kindOrder(kind)) return { error: `Вид задачи: ${Object.keys(CODE_KINDS).join(', ')}.`, code: 400 }
+  if (typeof body.inbox !== 'string' || !/^[0-9a-f]{24}$/.test(body.inbox)) return { error: 'Нужна папка задачи (inbox).', code: 400 }
+  const inbox = join(TEAM_IN, body.inbox)
+  let task = ''
+  let manifest
+  try {
+    task = readFileSync(join(inbox, 'task.md'), 'utf8').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim()
+    manifest = JSON.parse(readFileSync(join(inbox, 'manifest.json'), 'utf8'))
+    if (!statSync(join(inbox, 'work')).isDirectory()) throw new Error('no work')
+  } catch {
+    return { error: 'Папка задачи не найдена или неполна.', code: 400 }
+  }
+  if (task.length < 10) return { error: 'Нужен текст задачи.', code: 400 }
+  if (task.length > CODE_TASK_MAX) return { error: `Задача длиннее ${CODE_TASK_MAX} знаков.`, code: 422 }
+  const known = codeAgents().map((a) => a.id)
+  const asked = Array.isArray(body.only) ? body.only.filter((id) => known.includes(id)) : null
+  if (asked && !asked.length) return { error: 'Нет таких помощников.', code: 400 }
+  let order = kindOrder(kind).filter((id) => known.includes(id) && (!asked || asked.includes(id)))
+  if (typeof body.prefer === 'string' && order.includes(body.prefer)) order = [body.prefer, ...order.filter((id) => id !== body.prefer)]
+  // Qwen (local 3B) only for simple work Claude chose it for (owner TZ 06.12.2026): explicitly named, a simple kind,
+  // no code changes — and never as a fallback for anything else, sensitive work included.
+  const qwenChosen = body.prefer === 'qwen' || (asked?.includes('qwen') ?? false)
+  const qwenSimple = ['analyze', 'docs', 'text', 'research'].includes(kind) && (body.readOnly === true || ['docs', 'text'].includes(kind))
+  if (!qwenChosen || !qwenSimple) order = order.filter((id) => id !== 'qwen')
+  if (!order.length) return { error: 'Нет помощника, которому можно поручить эту задачу.', code: 400 }
+  const views = order.map((id) => ({ id, canTake: codeCanTake(byId(id)), hold: holdOf(id), today: codeToday(id), cap: DAILY_CODE[id] ?? 40, signedIn: byId(id).canRun?.() !== false }))
+  if (!views.some((v) => v.canTake)) return { error: 'Нет доступного помощника: все на лимите, без входа или исчерпали дневной предел. Задачу выполняет Claude.', code: 503, helpers: views }
+  if (state.jobs.filter((j) => j.type === 'code' && (j.status === 'queued' || j.status === 'running')).length >= CODE_ACTIVE_MAX)
+    return { error: `Уже ${CODE_ACTIVE_MAX} задач разработки в работе.`, code: 429 }
+  const id = `j-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex')}`
+  const dir = join(DATA, 'jobs', id)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  renameSync(join(inbox, 'work'), join(dir, 'work'))
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 })
+  writeFileSync(join(dir, 'task.md'), task, { mode: 0o600 })
+  rmSync(inbox, { recursive: true, force: true })
+  const verify = typeof body.verify === 'string' ? body.verify.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300) : ''
+  const outFile = typeof body.out === 'string' && /^[\w.\/-]{1,120}$/.test(body.out) && !body.out.split('/').includes('..') && !body.out.startsWith('/') ? body.out : null
+  if (body.out !== undefined && !outFile) return { error: 'Имя файла результата: относительный путь из букв, цифр, . _ - /.', code: 400 }
+  const job = {
+    id,
+    agent: null,
+    type: 'code',
+    kind,
+    readOnly: body.readOnly === true,
+    ...(verify ? { verify } : {}),
+    ...(outFile ? { outFile } : {}),
+    theme: task.slice(0, 300),
+    task,
+    order,
+    tried: [],
+    count: 1,
+    status: 'queued',
+    by,
+    ...(by === 'jarvis' ? { notify: true } : {}),
+    createdAt: now(),
+    items: [{ n: 1, status: 'queued' }],
+  }
+  state.jobs.push(job)
+  save()
+  setImmediate(pump)
+  return { job, helpers: views }
+}
+
 const send = (res, code, body, type = 'application/json') => {
   const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body)
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
   res.end(data)
 }
 
+/**
+ * Who is calling. The socket is shared with the helpers' own user (jarvis-codex), so a header alone proves nothing:
+ * the roles that may approve mail, read workflows or speak for Claude (bridge, claude, courier — all root services)
+ * must also present the caller secret, which only root can read (./config/hub-caller-token). The hub keeps only its
+ * SHA-256 (HUB_CALLER_HASH, default caller-token.sha256 here). No hash file → those roles are refused (fail closed).
+ * Codex audit 06.12.2026.
+ */
+const PRIVILEGED_CLIENTS = new Set(['bridge', 'claude', 'courier'])
+const CALLER_HASH_FILE = process.env.HUB_CALLER_HASH || join(HERE, 'caller-token.sha256')
+const callerHash = (() => {
+  try {
+    const hex = readFileSync(CALLER_HASH_FILE, 'utf8').trim()
+    return /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : null
+  } catch { return null }
+})()
+if (!callerHash) console.warn(`[hub] no caller hash at ${CALLER_HASH_FILE}: bridge, claude and courier requests are refused`)
+function clientOf(req) {
+  const named = req.headers['x-jarvis-client']
+  if (typeof named !== 'string' || !named) return undefined
+  if (!PRIVILEGED_CLIENTS.has(named)) return named
+  const token = req.headers['x-jarvis-hub-token']
+  if (!callerHash || typeof token !== 'string' || !token) return null
+  return timingSafeEqual(createHash('sha256').update(token).digest(), callerHash) ? named : null
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', 'http://hub')
+    const client = clientOf(req)
+    // A privileged role named without its secret is a forgery, not a lesser caller.
+    if (client === null) return send(res, 403, { error: 'Нет доступа.' })
     const path = url.pathname
     if (path === '/mcp' && dot) return await dot.handle(req, res, send,
       (id) => state.jobs.find((job) => job.id === id), () => running.get('dot')?.cancelled)
     const mutating = req.method === 'POST'
     // A page of another site cannot add this header without our allowing it: the cross-site cases fail here.
-    if (mutating && !req.headers['x-jarvis-client']) return send(res, 403, { error: 'Нет доступа.' })
-    if (mutating && req.headers.origin && req.headers.origin !== process.env.HUB_WEB_ORIGIN) return send(res, 403, { error: 'Нет доступа.' })
+    if (mutating && !client) return send(res, 403, { error: 'Нет доступа.' })
+    if (mutating && req.headers.origin && req.headers.origin !== 'https://jarvis.example.invalid') return send(res, 403, { error: 'Нет доступа.' })
 
     if (req.method === 'GET' && (path === '/' || path === '/index.html')) return send(res, 200, readFileSync(join(HERE, 'ui.html')), 'text/html; charset=utf-8')
     if (req.method === 'GET' && path === '/api/agents') return send(res, 200, { agents: await Promise.all(AGENTS.map(agentView)) })
     if (path.startsWith('/api/workflows')) {
-      if (req.headers['x-jarvis-client'] !== 'bridge') return send(res, 403, { error: 'Нет доступа.' })
+      if (client !== 'bridge') return send(res, 403, { error: 'Нет доступа.' })
       if (req.method === 'GET' && path === '/api/workflows/connector-diagnostics') {
         return send(res, 200, byId('gpt')?.connectorDiagnostics() ?? { stage: 'no-adapter' })
       }
@@ -644,7 +952,8 @@ const server = createServer(async (req, res) => {
       let size = 0
       for await (const chunk of req) {
         size += chunk.length
-        if (size > 65536) return send(res, 413, { error: 'Слишком длинный запрос.' })
+        // a new letter may carry its files (base64, at most 10 MB of files); every other workflow request stays small
+        if (size > (path === '/api/workflows' ? 15 * 1024 * 1024 : 65536)) return send(res, 413, { error: 'Слишком длинный запрос.' })
         parts.push(chunk)
       }
       try {
@@ -662,9 +971,17 @@ const server = createServer(async (req, res) => {
           if (result.id) setImmediate(workflows.tick)
           return send(res, result.id ? 200 : 409, result)
         }
+        if (path === '/api/workflows/send-pending') {
+          const heard = typeof body.id === 'string' && typeof body.token === 'string' ? { id: body.id, token: body.token } : null
+          // A half binding (id without token or the reverse) is refused, never read as «no binding» (codex audit).
+          if (!heard && (body.id !== undefined || body.token !== undefined)) return send(res, 409, { reason: 'changed' })
+          const result = workflows.sendPending(typeof body.subject === 'string' ? body.subject : undefined, heard)
+          if (result.id) setImmediate(workflows.tick)
+          return send(res, result.id ? 200 : 409, result)
+        }
         if (path !== '/api/workflows') return send(res, 404, { error: 'Нет такого пути.' })
         const count = state.jobs.length
-        const job = workflows.create(body.task, body.steps)
+        const job = workflows.create(body.task, body.steps, { sendNow: body.sendNow === true })
         const existing = state.jobs.length === count
         setImmediate(workflows.tick)
         return send(res, existing ? 200 : 201, { ...publicJob(job), existing })
@@ -677,19 +994,21 @@ const server = createServer(async (req, res) => {
       // ?pending=announce: JARVIS's jobs that are over for good and not yet told (the bridge's notices)
       if (url.searchParams.get('pending') === 'announce') return send(res, 200, { jobs: state.jobs.filter((j) => j.notify && !j.announcedAt && (!busyJob(j) || j.workflowWait)).slice(0, limit).map(j => ({
         ...publicJob(j),
-        ...(j.status === 'waiting-confirmation' && req.headers['x-jarvis-client'] === 'bridge'
+        ...(j.status === 'waiting-confirmation' && client === 'bridge'
           ? { confirmation: { code: j.workflow.confirmation.code, effect: j.workflow.confirmation.effect,
             app: j.workflow.confirmation.app, ...(j.workflow.confirmation.mail ? {
               to: j.workflow.confirmation.args.to, subject: j.workflow.confirmation.args.subject,
             } : {}) } } : {}),
       })) })
       // ?active=1: what is waiting or under way now, oldest first, with the agent's state
-      if (url.searchParams.get('active') === '1') return send(res, 200, { jobs: state.jobs.filter(j => busyJob(j) || j.status === 'waiting-confirmation').map(publicJob) })
-      return send(res, 200, { jobs: state.jobs.slice(-limit).reverse().map(publicJob) })
+      // JARVIS's own view (the bridge) leaves out Claude's development tasks: they are not the owner's errands
+      const seen = client === 'bridge' ? state.jobs.filter((j) => j.by !== 'claude') : state.jobs
+      if (url.searchParams.get('active') === '1') return send(res, 200, { jobs: seen.filter(j => busyJob(j) || j.status === 'waiting-confirmation').map(publicJob) })
+      return send(res, 200, { jobs: seen.slice(-limit).reverse().map(publicJob) })
     }
     const told = /^\/api\/jobs\/(j-\d{8}-[0-9a-f]{6})(-a[0-9]{6}|-w[0-7])?\/announced$/.exec(path)
     if (told && mutating) {
-      if (req.headers['x-jarvis-client'] !== 'bridge') return send(res, 403, { error: 'Нет доступа.' })
+      if (client !== 'bridge') return send(res, 403, { error: 'Нет доступа.' })
       const j = state.jobs.find((x) => x.id === told[1])
       if (!j) return send(res, 404, { error: 'Нет такой задачи.' })
       const suffix = j.status === 'waiting-confirmation' ? `-a${j.workflow.confirmation.code}` : j.workflowWait ? `-w${j.workflow.next}` : undefined
@@ -724,7 +1043,7 @@ const server = createServer(async (req, res) => {
       const m = refMeta()
       return send(res, 200, { reference: m ? { sha256: m.sha256, type: m.type, bytes: m.bytes, at: m.at } : null })
     }
-    if ((req.method === 'POST' || req.method === 'DELETE') && path === '/api/reference' && req.headers['x-jarvis-client'] !== 'courier') return send(res, 403, { error: 'Референс задаётся только в панели Юг-Трансфера.' })
+    if ((req.method === 'POST' || req.method === 'DELETE') && path === '/api/reference' && client !== 'courier') return send(res, 403, { error: 'Референс задаётся только в панели Юг-Трансфера.' })
     if (req.method === 'DELETE' && path === '/api/reference') {
       rmSync(REF_META, { force: true })
       if (existsSync(REF_DIR)) for (const f of readdirSync(REF_DIR)) if (/^current\./.test(f)) rmSync(join(REF_DIR, f), { force: true })
@@ -770,7 +1089,7 @@ const server = createServer(async (req, res) => {
     }
     m = /^\/api\/jobs\/(j-\d{8}-[0-9a-f]{6})\/items\/(\d{1,2})\/queue$/.exec(path)
     if (m && mutating) {
-      if (req.headers['x-jarvis-client'] !== 'courier') return send(res, 403, { error: 'Нет доступа.' })
+      if (client !== 'courier') return send(res, 403, { error: 'Нет доступа.' })
       const j = state.jobs.find((x) => x.id === m[1])
       const it = j?.items.find((x) => x.n === Number(m[2]))
       if (!j?.target || !it || it.status !== 'done') return send(res, 404, { error: 'Нет такой картинки для очереди.' })
@@ -825,7 +1144,33 @@ const server = createServer(async (req, res) => {
       } catch {
         return send(res, 400, { error: 'Нужен JSON.' })
       }
-      const fromJarvis = req.headers['x-jarvis-client'] === 'bridge'
+      // Code tasks come straight to the socket from Claude or the authenticated bridge.
+      if (body?.type === 'code') {
+        if ((client !== 'claude' && client !== 'bridge') || req.headers['x-forwarded-for'] || req.headers.origin) return send(res, 403, { error: 'Нет доступа.' })
+        let r
+        if (client === 'bridge') {
+          if ('x-forwarded-for' in req.headers || 'origin' in req.headers) return send(res, 403, { error: 'Нет доступа.' })
+          const review = validateBridgeCodeBody(body)
+          if (!review.ok) return send(res, review.code, { error: review.error })
+          let inbox
+          try {
+            inbox = buildReviewInbox({ root: REVIEW_ROOT, teamIn: TEAM_IN, task: review.task })
+          } catch (error) {
+            if (error instanceof ReviewSnapshotError) return send(res, 422, { error: error.message })
+            console.error('[hub] review snapshot failed:', error.message)
+            return send(res, 500, { error: 'Не удалось подготовить снимок проекта JARVIS.' })
+          }
+          try {
+            r = createCodeJob({ type: 'code', kind: review.kind, readOnly: true, inbox }, 'jarvis')
+          } finally {
+            rmSync(join(TEAM_IN, inbox), { recursive: true, force: true })
+          }
+        } else {
+          r = createCodeJob(body)
+        }
+        return r.error ? send(res, r.code, { error: r.error, ...(r.helpers ? { helpers: r.helpers } : {}) }) : send(res, 201, { ...publicJob(r.job), helpers: r.helpers })
+      }
+      const fromJarvis = client === 'bridge'
       const namedAgent = body?.agent ? byId(body.agent) : null
       if (namedAgent?.delegation?.includes('research')) return send(res, 403, { error: 'Исполнитель выбирается автоматически.' })
       if (body?.research !== undefined) {
@@ -835,7 +1180,7 @@ const server = createServer(async (req, res) => {
         const route = selectTool(await workflowInventory('research.public'), { tool: 'research.public', effect: 'read' })[0]
         if (!route) return send(res, 503, { error: 'Сейчас нет доступного исполнителя исследования.' })
         const selected = byId(route.agent.id)
-        const r = createTextJob(selected, { task: body.task, by: 'jarvis', notify: body.notify === true, research: selected.callbackJobs === true })
+        const r = createTextJob(selected, { task: body.task, by: 'jarvis', notify: body.notify === true, research: selected.callbackJobs === true, memoryRefs: body.memoryRefs })
         return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, publicJob(r.job))
       }
       const target = namedAgent ?? (!body.agent ? byId('codex') : null)
@@ -844,7 +1189,7 @@ const server = createServer(async (req, res) => {
         if (!view.routable && ['down', 'unknown', 'unauthorized'].includes(view.status) && !view.hold)
           return send(res, 503, { error: 'Выбранный исполнитель сейчас недоступен.' })
       }
-      const r = createJob({ agent: body.agent, type: body.type ?? 'images', theme: body.theme, count: body.count ?? 1, target: body.target ?? null, scenes: body.scenes ?? null, caption: body.caption ?? null, task: body.task ?? null, notify: fromJarvis && body.notify === true, by: fromJarvis ? 'jarvis' : 'owner-ui' })
+      const r = createJob({ agent: body.agent, type: body.type ?? 'images', theme: body.theme, count: body.count ?? 1, target: body.target ?? null, scenes: body.scenes ?? null, caption: body.caption ?? null, task: body.task ?? null, notify: fromJarvis && body.notify === true, by: fromJarvis ? 'jarvis' : 'owner-ui', memoryRefs: fromJarvis ? body.memoryRefs : [], memoryPack: fromJarvis ? body.memoryPack : '' })
       return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, publicJob(r.job))
     }
     m = /^\/api\/jobs\/(j-\d{8}-[0-9a-f]{6})\/cancel$/.exec(path)
@@ -893,6 +1238,8 @@ server.listen(SOCKET, () => {
   }
   log(`listening on ${SOCKET}; agents: ${AGENTS.map((a) => a.id).join(', ')}`)
   setImmediate(pump)
+  // a helper whose limit rest is over takes its waiting tasks again without anyone asking
+  setInterval(pump, 60_000).unref()
   setInterval(workflows.tick, 2000).unref()
   setImmediate(workflows.tick)
 })
