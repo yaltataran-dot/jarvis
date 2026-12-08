@@ -355,8 +355,10 @@ const saveReport = (job) => writeCodeReport(join(knowledgeDir(), 'docs'), job)
 // The results of the agents' background jobs, told by voice when they are over (agentNotices.mjs): the hub keeps what is not
 // yet told; every page gets it, the first one to have said it in full marks it told.
 const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, saveReport, log: (line) => console.log(line),
-  // A finished task that carried memory: note which offered records the helper says it used (not a success yet).
-  onFinished: (job) => { try { DELEGATION_MEMORY?.finished(job.id, job.answer) } catch (err) { console.warn(`[memory] delegation: ${safeError(err)}`) } } }) : null
+  onFinished: (job) => {
+    try { DELEGATION_MEMORY?.finished(job.id, job.answer) } catch (err) { console.warn(`[memory] delegation: ${safeError(err)}`) }
+    DELEGATION_MEMORY?.proposals(job)
+  } }) : null
 AGENT_NOTICES?.start()
 // Vse-Zakazy statistics of «Юг-Трансфер» (bridge/vseZakazyOrch.mjs): aggregates over the panel's socket, reading only.
 // Without JARVIS_VZ_ORCH_SOCKET there is no such server and nothing here changes.

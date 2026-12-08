@@ -53,6 +53,28 @@ const sock = () => {
   return { readyState: 1, got, send: (s) => got.push(JSON.parse(s)) }
 }
 
+test('completed text proposals without memory refs are discovered in job details and handed off once', async () => {
+  const summary = job({ type: 'text', agent: 'dot' })
+  const experience = job({ id: 'j-20261201-bbbbbb', type: 'text', agent: 'gpt' })
+  const full = { ...summary, proposals: [{ type: 'fact', project: 'tech', text: 'Example finding' }] }
+  const withAnswer = { ...experience, answer: '```experience\n{"proposals":[{"type":"fact","text":"Example finding"}]}\n```' }
+  const seen = []
+  let detailCalls = 0
+  const notices = createAgentNotices({
+    hub: { call: async (_method, path) => {
+      if (path.includes('?')) return { ok: true, body: { jobs: [summary, experience] } }
+      if (++detailCalls === 1) return { ok: false, status: 503 }
+      return { ok: true, body: path.endsWith(summary.id) ? full : withAnswer }
+    } },
+    onFinished: (j) => seen.push(j),
+  })
+  await notices.look()
+  await notices.look()
+  await notices.look()
+  assert.deepEqual(seen, [withAnswer, full])
+  assert.equal(detailCalls, 3)
+})
+
 test('every page gets what is pending, once per connection; a reconnect gets it again; nothing when nothing is over', async () => {
   const hub = fakeHub([])
   const n = createAgentNotices({ hub })
@@ -254,4 +276,12 @@ test('a code notice links to the saved document after a detail failure and a sav
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a finished research or text task is said without source links or markup', async () => {
+  const { noticeText } = await import('../bridge/agentNotices.mjs')
+  const summary = 'Active LTS — **Node.js v26**. [Релиз](https://nodejs.org/en/blog/release/v26) · [Расписание](https://github.com/nodejs/Release/blob/main/sched'
+  assert.equal(noticeText({ research: true, status: 'done', summary }), 'Исследование завершено. Active LTS — Node.js v26.')
+  assert.equal(noticeText({ type: 'text', agent: 'gpt', status: 'done', summary: 'Сайт: https://www.python.org/downloads/. Это [официальный](https://x.invalid/a) адрес.' }),
+    'GPT выполнил задачу. Сайт: www.python.org. Это официальный адрес.')
 })

@@ -16,8 +16,9 @@ export const DEFAULT_PRINCIPALS = Object.freeze([
   principal('owner', 'owner', PROJECTS, PROJECTS, PROJECTS),
   principal('claude', 'lead', leadProjects, leadProjects, ['tech', 'helpers']),
   ...['codex', 'qwen', 'gpt'].map((id) => principal(id, 'agent', leadProjects, agentProjects)),
+  principal('dot', 'agent', ['tech', 'helpers'], ['tech', 'helpers']),
   ...['instagram', 'yug-dev'].map((id) => principal(id, 'agent', ['yug-transfer'], ['yug-transfer'])),
-  principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity']),
+  principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity', 'dot']),
 ])
 
 // Solutions are question/answer records; recommendations are notes until reviewed.

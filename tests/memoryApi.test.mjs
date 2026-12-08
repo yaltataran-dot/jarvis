@@ -38,6 +38,7 @@ test('default rights matrix for search, submission, review and the review queue'
     codex: [['jarvis', 'tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
     qwen: [['jarvis', 'tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
     gpt: [['jarvis', 'tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
+    dot: [['tech', 'helpers'], ['tech', 'helpers'], []],
     instagram: [['yug-transfer'], ['yug-transfer'], []],
     'yug-dev': [['yug-transfer'], ['yug-transfer'], []],
   }
@@ -87,6 +88,8 @@ test('search filters by one project before limiting and hides unconfirmed memory
 test('a gateway uses only configured agents on its allowlist and records both identities', () => {
   assert.equal(api.submit(gateway('codex'), fact('tech')).ok, true)
   assert.deepEqual([audit()[0].principal, audit()[0].via], ['codex', 'hub'])
+  assert.equal(api.search(gateway('dot'), { project: 'tech', text: 'fixture' }).ok, true)
+  deny(api.search(gateway('dot'), { project: 'yug-transfer', text: 'fixture' }), 'no-read')
   for (const id of ['instagram', 'owner', 'claude', 'antigravity', 'unknown']) {
     deny(api.search(gateway(id), { project: 'tech' }), 'no-principal')
   }

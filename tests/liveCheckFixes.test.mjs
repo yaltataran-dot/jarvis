@@ -136,13 +136,102 @@ test('§3/§12 delegation: GPT gets the confirmed records it may read, offered i
   assert.deepEqual(usedRefs('used: knowledge#1'), [], 'a plain claim without the block is not counted')
 })
 
-test('§3 delegation: Dot has no memory rights (stage 4), and a pack never pushes a task over the hub’s limit', () => {
-  confirmed({ project: 'tech', question: 'Как перезапустить мост JARVIS', answer: 'systemctl restart jarvis-bridge' })
+test('§3 delegation: Dot gets only tech and helpers, and a pack respects its budget', () => {
+  const tech = confirmed({ project: 'tech', question: 'Как перезапустить мост', answer: 'systemctl restart jarvis-bridge' })
+  const helpers = confirmed({ project: 'helpers', question: 'Как перезапустить помощника', answer: 'Use the supervisor' })
+  const yug = confirmed({ project: 'yug-transfer', question: 'Как перезапустить Юг-Трансфер', answer: 'Use the transfer dashboard' })
   const d = createDelegationMemory({ api, usage })
-  assert.equal(readerFor('dot'), null)
-  assert.deepEqual(d.pack('как перезапустить мост JARVIS', 'dot', 2000).refs, [])
+  const task = 'как перезапустить Юг-Трансфер'
+  assert.equal(readerFor('dot'), 'dot')
+  assert.ok(d.pack(task, 'gpt', 2000).refs.includes(`knowledge#${yug.id}`))
+  const dot = d.pack(task, 'dot', 2000)
+  assert.deepEqual(dot.refs, [`knowledge#${helpers.id}`, `knowledge#${tech.id}`])
+  assert.doesNotMatch(dot.text, /transfer dashboard/)
   const tight = d.pack('как перезапустить мост JARVIS', 'gpt', 50)
   assert.deepEqual([tight.text, tight.refs], ['', []])
+})
+
+test('Dot redacts every record field before truncation, leaving the task and other helpers alone', () => {
+  const task = 'Check /home/user/file'
+  const publicUrl = 'https://nodejs.org/etc/manual/with/several/path/segments'
+  const secret = 'ab0123456789cdef'.repeat(2)
+  const prefix = 'Check the build. '.repeat(10)
+  const items = [
+    { target: 'knowledge', id: 1, question: 'Where is "/home/user/file"?', answer: `https://docs.jarvis.example.invalid:8080/a?q=b example.invalid/path ${publicUrl}` },
+    { target: 'lesson', id: 2, problem: 'Contact user@example.org or +7 (999) 123-45-67', fix: 'Use 8 999 123 45 67 or 192.0.2.42' },
+    { target: 'skill', id: 3, name: `Token ${secret}`, steps: [
+      '/opt /etc/a /var/cache /run/a /srv/b /home/c /tmp',
+      prefix + '/tmp/' + 'a'.repeat(100),
+      'Use ABCDEFGHijklmnop01234567+/ABCDEF==',
+    ] },
+  ]
+  const d = createDelegationMemory({ api: { search: (_who, { text }) => {
+    assert.equal(text, task)
+    return { ok: true, items }
+  } } })
+  const records = (executor) => JSON.parse(d.pack(task, executor).text.match(/```json\n([\s\S]*?)\n```/)[1])
+  assert.deepEqual(records('dot'), [
+    { ref: 'knowledge#1', question: 'Where is "‹путь сервера›"?', answer: `‹домен› ‹домен› ${publicUrl}` },
+    { ref: 'lesson#2', problem: 'Contact ‹email› or ‹телефон›', fix: 'Use ‹телефон› or ‹ip›' },
+    { ref: 'skill#3', name: 'Token ‹скрыто›', steps: [
+      Array(7).fill('‹путь сервера›').join(' '),
+      prefix + '‹путь сервера›',
+      'Use ‹скрыто›',
+    ] },
+  ])
+  for (const executor of ['gpt', 'codex', 'qwen']) {
+    assert.deepEqual(records(executor), items.map(({ target, id, ...fields }) => ({
+      ref: `${target}#${id}`, ...fields, ...(fields.steps ? { steps: fields.steps.map((step) => step.slice(0, 200)) } : {}),
+    })))
+  }
+})
+
+test('the delegation pack asks for optional proposals and experience submits their evidence to tech', () => {
+  const d = createDelegationMemory({ api, usage })
+  const pack = d.pack('Review build recovery', 'codex')
+  assert.match(pack.text, /"proposals":\[\{"type":"fact\|solution\|recommendation","question":"\.\.\.","text":"\.\.\.","evidence":"source"\}\]/)
+  assert.match(pack.text, /optional proposals field is for up to 3 verified new findings/)
+  const evidence = 'Build recovery test passed'
+  const answer = '```experience\n' + JSON.stringify({ result: 'checked', used: [], proposals: [
+    { type: 'recommendation', question: 'What should the build check?', text: 'Check the cache age before reusing artifacts', evidence },
+  ] }) + '\n```'
+  assert.equal(d.proposals({ id: 'j-20261208-cccccc', status: 'done', agent: 'codex', answer }), 1)
+  assert.deepEqual(Object.values(kb[DB].prepare('SELECT project, confidence, evidence FROM knowledge').get()),
+    ['tech', 'unverified', evidence])
+})
+
+test('delegated proposals stay unverified, use stable keys and are capped at three', () => {
+  const { proposals } = createDelegationMemory({ api, usage })
+  const job = { id: 'j-20261208-aaaaaa', status: 'done', agent: 'qwen', doneBy: 'dot',
+    proposals: ['solution', 'recommendation', 'fact', 'fact'].map((type, i) => ({
+      type, project: i === 1 ? 'helpers' : 'tech', question: `Example ${i}`, text: `Candidate ${i}`,
+    })) }
+  assert.equal(proposals(job), 3)
+  const rows = () => kb[DB].prepare('SELECT confidence, source, evidence FROM knowledge ORDER BY id').all()
+  assert.deepEqual(rows().map((r) => [r.confidence, r.source, r.evidence]),
+    Array.from({ length: 3 }, () => ['unverified', 'agent:dot', `отчёт задачи ${job.id}`]))
+  const restarted = createDelegationMemory({ api: createMemoryApi({ kb, mem, now }), usage })
+  assert.equal(restarted.proposals({ ...job, proposals: job.proposals.map((p) => ({ ...p, text: `${p.text} revised` })) }), 0)
+  assert.equal(rows().length, 3)
+})
+
+test('delegated proposals validate type, project, size and executor and can come from experience', () => {
+  const { proposals } = createDelegationMemory({ api, usage })
+  const valid = { type: 'fact', project: 'tech', text: 'A proposed observation' }
+  const job = { id: 'j-20261208-bbbbbb', agent: 'gpt', status: 'done' }
+  for (const agent of ['qwen', 'unknown']) assert.equal(proposals({ ...job, agent, proposals: [valid] }), 0)
+  assert.equal(proposals({ ...job, status: 'failed', proposals: [valid] }), 0)
+  assert.equal(proposals({ ...job, proposals: [
+    { ...valid, type: 'owner-instruction' }, { ...valid, project: 'yug-transfer' }, { ...valid, text: 'x'.repeat(4001) },
+  ] }), 0)
+  const answer = '```experience\n' + JSON.stringify({ proposals: [
+    { type: 'lesson', project: 'shared', question: 'Build recovery', text: 'Clear the stale cache', fix: 'Rebuild afterward' },
+    { type: 'garbage', text: 'Invalid proposal' },
+  ] }) + '\n```'
+  assert.equal(proposals({ ...job, proposals: [], answer }), 0)
+  assert.equal(proposals({ ...job, agent: 'codex', answer }), 1)
+  assert.deepEqual(kb[DB].prepare('SELECT kind, project, confidence FROM knowledge').all().map((r) => Object.values(r)),
+    [['qa', 'tech', 'unverified']])
 })
 
 test('§9 project status comes from the dated file, and its absence is said, not guessed', () => {
