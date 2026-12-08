@@ -18,7 +18,12 @@ export function unregisterAgent(id) {
 }
 export const byId = (id) => AGENTS.find((a) => a.id === id) ?? null
 
-for (const agent of [claude, codex, gpt, antigravity]) registerAgent(agent)
+const chatgpt = {
+  id: 'chatgpt', title: 'ChatGPT', role: 'executor', capabilities: ['text'],
+  status: async () => ({ state: 'waiting', note: 'ждёт, пока ChatGPT сам заберёт задание' }),
+}
+
+for (const agent of [claude, codex, gpt, antigravity, chatgpt]) registerAgent(agent)
 
 /**
  * Local models (Ollama on this machine): one entry each in local-models.json — id, title, model, the kinds of task it leads (an entry with "enabled": false is kept but not used)

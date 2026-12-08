@@ -136,7 +136,7 @@ test('§3/§12 delegation: GPT gets the confirmed records it may read, offered i
   assert.deepEqual(usedRefs('used: knowledge#1'), [], 'a plain claim without the block is not counted')
 })
 
-test('§3 delegation: Dot gets only tech and helpers, and a pack respects its budget', () => {
+test('§3 delegation: Dot gets transfer knowledge, tech and helpers, and a pack respects its budget', () => {
   const tech = confirmed({ project: 'tech', question: 'Как перезапустить мост', answer: 'systemctl restart jarvis-bridge' })
   const helpers = confirmed({ project: 'helpers', question: 'Как перезапустить помощника', answer: 'Use the supervisor' })
   const yug = confirmed({ project: 'yug-transfer', question: 'Как перезапустить Юг-Трансфер', answer: 'Use the transfer dashboard' })
@@ -145,8 +145,8 @@ test('§3 delegation: Dot gets only tech and helpers, and a pack respects its bu
   assert.equal(readerFor('dot'), 'dot')
   assert.ok(d.pack(task, 'gpt', 2000).refs.includes(`knowledge#${yug.id}`))
   const dot = d.pack(task, 'dot', 2000)
-  assert.deepEqual(dot.refs, [`knowledge#${helpers.id}`, `knowledge#${tech.id}`])
-  assert.doesNotMatch(dot.text, /transfer dashboard/)
+  assert.deepEqual(dot.refs, [`knowledge#${yug.id}`, `knowledge#${helpers.id}`, `knowledge#${tech.id}`])
+  assert.match(dot.text, /transfer dashboard/)
   const tight = d.pack('как перезапустить мост JARVIS', 'gpt', 50)
   assert.deepEqual([tight.text, tight.refs], ['', []])
 })
@@ -222,7 +222,7 @@ test('delegated proposals validate type, project, size and executor and can come
   for (const agent of ['qwen', 'unknown']) assert.equal(proposals({ ...job, agent, proposals: [valid] }), 0)
   assert.equal(proposals({ ...job, status: 'failed', proposals: [valid] }), 0)
   assert.equal(proposals({ ...job, proposals: [
-    { ...valid, type: 'owner-instruction' }, { ...valid, project: 'yug-transfer' }, { ...valid, text: 'x'.repeat(4001) },
+    { ...valid, type: 'owner-instruction' }, { ...valid, project: 'jarvis' }, { ...valid, text: 'x'.repeat(4001) },
   ] }), 0)
   const answer = '```experience\n' + JSON.stringify({ proposals: [
     { type: 'lesson', project: 'shared', question: 'Build recovery', text: 'Clear the stale cache', fix: 'Rebuild afterward' },

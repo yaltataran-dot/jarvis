@@ -4,7 +4,7 @@
  * - Listens on a unix socket only (no port). Caddy reaches it for https://jarvis.example.invalid/agents/ behind the site's password;
  *   the bridge reaches it as root. Nothing else on the machine can.
  * - One task runs per agent at a time; the queue is a file, so a restart loses nothing. A task that was running when the
- *   hub stopped keeps a saved answer or becomes «interrupted», without restarting by itself.
+ *   hub restart keeps saved answers and can requeue read-only text work.
  * - It never retries a task on the same agent. A refused sign-in puts the agent on hold until the owner clears it; a limit
  *   rests it until the limit's end (told by the agent, or an hour doubled on each limit in a row, at most a day), after which
  *   it takes tasks again by itself.
@@ -23,12 +23,12 @@ import { resolve, join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AGENTS, LOCAL_MODELS, byId, registerAgent } from './agents/index.mjs'
 import { statusOf } from './agentState.mjs'
-import { queueFields, phaseOf, nextQueued, expireJob, findRequestJob, canRetryTextFailure, textBackup, tryTextAgent, handOffText, recoverJob } from './jobQueue.mjs'
+import { queueFields, phaseOf, nextQueued, expireJob, refreshInboxJob, findRequestJob, canRetryTextFailure, publicForDot, dotAccessNote, dotBackupDenied, textBackup, tryTextAgent, recordTextFailure, useDotBackupMemory, handOffText, recoverJob } from './jobQueue.mjs'
 import { memoryPackOf, memoryRefsOf } from './jobMemory.mjs'
 import { createMailFiles } from './mailFiles.mjs'
 import { composeTool, createWorkflows, selectTool } from './workflows.mjs'
 import { hasScope, loadClients } from './clients.mjs'
-import { createDot } from './agents/dot.mjs'
+import { createDot, validProposals } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
 import { DEFAULT_COPY, bannerPrompt, checkCopy, copyWords, guardCaption, guardTheme, imagePrompt, parseCopy } from './images.mjs'
 import { holdOver, limitHold } from './agents/limits.mjs'
@@ -152,7 +152,12 @@ for (const j of state.jobs) {
   if (j.acceptedAt === undefined && j.agent !== 'dot') j.acceptedAt = j.startedAt ?? null
   recoverJob(j, now(), () => {
     try { return readFileSync(join(DATA, 'jobs', j.id, 'answer.md'), 'utf8') } catch { return null }
-  }, summaryOf)
+  }, summaryOf, byId)
+  // A queued handoff persisted by an older hub must pass the same Dot checks before dispatch.
+  if (j.status === 'queued' && j.type === 'text' && j.agent === 'dot' && j.tried?.[0]?.agent === 'gpt') {
+    if (publicForDot(j.task)) useDotBackupMemory(j)
+    else failDotBackup(j, now())
+  }
 }
 save()
 
@@ -248,6 +253,11 @@ async function agentView(a) {
   const st = await a.status().catch((e) => ({ error: e.message }))
   const r = running.get(a.id)
   const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued').length
+  if (a.id === 'chatgpt') return {
+    id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation: [],
+    routable: false, underCap: true, status: st.state, verdict: 'registered', verdictText: st.note,
+    lastRun: lastRunOf(a.id), hold, busy: false, runningJob: null, queued, detail: st,
+  }
   const status = statusOf(a, st, { hold, busy: Boolean(r || toolRunning.has(a.slot ?? a.id)) })
   const delegation = a.role === 'executor' && (typeof a.run === 'function' || typeof a.code === 'function') ? a.delegation ?? [] : []
   const underCap = (a.id !== 'gpt' || (state.dailyText?.[today()] ?? 0) < DAILY_TEXT)
@@ -284,6 +294,7 @@ const runCmd = (cmd, args, { input = null, ms = 60_000 } = {}) =>
     const t = setTimeout(() => c.kill('SIGKILL'), ms)
     c.on('error', () => (clearTimeout(t), resolve({ code: -1, out })))
     c.on('close', (code) => (clearTimeout(t), resolve({ code, out })))
+    c.stdin?.on('error', () => {})
     if (input !== null) c.stdin.end(input)
   })
 async function composeBanner(png, jpg, copy, dir, n) {
@@ -463,15 +474,21 @@ async function availableTextBackup(job) {
   return view.underCap && ['ready', 'busy'].includes(view.status) ? backup : null
 }
 
-async function reassignText(job, reason, expectedStatus) {
+function failDotBackup(job, at) {
+  recordTextFailure(job, at, 'access', dotAccessNote)
+  Object.assign(job, { status: 'failed', finishedAt: at, note: dotAccessNote })
+  Object.assign(job.items[0], { status: 'failed', error: dotAccessNote })
+}
+
+async function reassignText(job, kind, reason, expectedStatus) {
   const backup = await availableTextBackup(job)
   if (job.status !== expectedStatus || (expectedStatus === 'running' && running.get(job.agent)?.cancelled)) return false
   if (expireJob(job, now())) {
     save()
     return false
   }
-  if (!backup) return false
-  handOffText(job, backup, now(), reason)
+  if (dotBackupDenied(job)) failDotBackup(job, now())
+  else if (!backup || !handOffText(job, backup, now(), kind, reason)) return false
   save()
   setImmediate(pump)
   return true
@@ -484,11 +501,12 @@ async function runText(job) {
   const slot = running.get(job.agent)
   if (agent.id === 'gpt' && (state.dailyText?.[today()] ?? 0) >= DAILY_TEXT) {
     const reason = `Дневной предел JARVIS: ${DAILY_TEXT} заданий GPT.`
-    if (await reassignText(job, reason, 'running') || job.status !== 'running') return
+    if (await reassignText(job, 'limit', reason, 'running') || job.status !== 'running') return
     if (slot.cancelled) {
       it.status = job.status = 'cancelled'
       return
     }
+    recordTextFailure(job, now(), 'limit', reason)
     it.status = 'skipped'
     job.status = 'limit'
     job.note = reason
@@ -514,12 +532,13 @@ async function runText(job) {
     if (held) state.agents[job.agent] = { hold: holdFor(job.agent, res) }
     if (expireJob(job, now())) return
     if (canRetryTextFailure(res.kind)) {
-      if (await reassignText(job, res.error, 'running') || job.status !== 'running') return
+      if (await reassignText(job, res.kind, res.error, 'running') || job.status !== 'running') return
     }
     if (slot.cancelled) {
       it.status = job.status = 'cancelled'
       return
     }
+    recordTextFailure(job, now(), res.kind ?? 'failed', res.error)
     Object.assign(it, { status: 'failed', error: res.error })
     job.status = held ? res.kind : 'failed'
     job.note = held ? `${res.error} Повторов не будет.` : res.error
@@ -588,7 +607,8 @@ async function pump() {
     const at = now()
     let expired = false
     for (const job of state.jobs) {
-      if (!job.workflow && job.status === 'queued' && expireJob(job, at)) expired = true
+      if (job.agent === 'chatgpt' ? refreshInboxJob(job, at)
+        : !job.workflow && job.status === 'queued' && expireJob(job, at)) expired = true
     }
     if (expired) save()
     for (const a of AGENTS) {
@@ -598,8 +618,14 @@ async function pump() {
       if ([...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))) continue
       const hold = holdOf(a.id)
       if (hold) {
-        const job = nextQueued(state.jobs, j => j.agent === a.id && j.status === 'queued' && textBackup(j))
-        if (job) await reassignText(job, hold.reason, 'queued')
+        const queuedHere = j => j.agent === a.id && j.status === 'queued' && !j.resumeDot
+        const denied = nextQueued(state.jobs, j => queuedHere(j) && dotBackupDenied(j))
+        if (denied) {
+          failDotBackup(denied, now())
+          save()
+        }
+        const job = nextQueued(state.jobs, j => queuedHere(j) && textBackup(j))
+        if (job) await reassignText(job, hold.kind, hold.reason, 'queued')
         continue
       }
       const codeJob = codeJobFor(a)
@@ -617,11 +643,13 @@ async function pump() {
       const unavailable = view && (job.parent ? view.status !== 'ready' : view.status === 'unknown'
         || (job.type === 'text' && ['gpt', 'dot'].includes(a.id) && ['down', 'unauthorized', 'limited'].includes(view.status)))
       if (unavailable) {
+        if (job.resumeDot && a.id === 'dot') continue
         const reason = view.status === 'unknown' ? 'Исполнитель не сообщил о подключении: статус не проверен, задача не запущена.' : 'Подключение исполнителя недоступно.'
-        if (await reassignText(job, reason, 'queued') || job.status !== 'queued') {
+        if (await reassignText(job, view.status, reason, 'queued') || job.status !== 'queued') {
           save()
           continue
         }
+        if (job.tried && job.type === 'text') recordTextFailure(job, now(), view.status, reason)
         job.status = 'failed'
         job.items[0].status = 'failed'
         job.note = reason
@@ -635,6 +663,7 @@ async function pump() {
         job.agent = a.id
         job.tried.push({ agent: a.id, at: now() })
       }
+      if (job.resumeDot) delete job.resumeDot
       job.status = 'running'
       job.startedAt = now()
       save()
@@ -652,6 +681,7 @@ async function pump() {
           const recent = new Set(state.jobs.slice(-KEEP_JOBS))
           const children = new Set(state.jobs.map(j => j.workflow?.child).filter(Boolean))
           state.jobs = state.jobs.filter((j) => recent.has(j) || children.has(j.id) || (j.requestKey && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000) || busyJob(j)
+            || (j.by === 'chatgpt-gateway' && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000)
             || j.status === 'waiting-confirmation' || (j.notify && !j.announcedAt))
           save()
           setImmediate(pump)
@@ -664,14 +694,17 @@ async function pump() {
 
 /** A text task for GPT: the owner's words, plain text, at most TASK_MAX characters. */
 
-function createTextJob(a, { task, by, notify, research = false, parent, memoryRefs = [], memoryPack = '', memoryAudience, queue = {}, initialBackup = null }) {
+function createTextJob(a, { task, by, notify, research = false, parent, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
   if (t.length < 3) return { error: 'Нужен текст задачи.', code: 400 }
   if (t.length > TASK_MAX) return { error: `Задача длиннее ${TASK_MAX} знаков.`, code: 422 }
   const hold = holdOf(a.id)
-  if (hold && !initialBackup) return { error: `${a.title} на паузе: ${hold.reason} ${hold.until ? `Снова доступен с ${hold.until}.` : 'Нужно снять паузу владельцу.'}`, code: 409 }
-  if (!initialBackup && a.id === 'gpt' && (state.dailyText?.[today()] ?? 0) >= DAILY_TEXT) return { error: `Дневной предел ${DAILY_TEXT} заданий GPT исчерпан.`, code: 429 }
+  const accessDenied = initialFailure && dotBackupDenied({ type: 'text', agent: a.id, task: t })
+  if (hold && !initialBackup && !accessDenied) return { error: `${a.title} на паузе: ${hold.reason} ${hold.until ? `Снова доступен с ${hold.until}.` : 'Нужно снять паузу владельцу.'}`, code: 409 }
+  if (!initialBackup && !accessDenied && a.id === 'gpt' && (state.dailyText?.[today()] ?? 0) >= DAILY_TEXT) return { error: `Дневной предел ${DAILY_TEXT} заданий GPT исчерпан.`, code: 429 }
   if (state.jobs.filter((j) => j.status === 'queued' || j.status === 'running').length >= 5) return { error: 'В очереди уже пять задач.', code: 429 }
+  backupMemoryRefs = memoryRefsOf(backupMemoryRefs)
+  backupMemoryPack = memoryPackOf(backupMemoryPack)
   const job = {
     id: `j-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex')}`,
     agent: a.id,
@@ -683,8 +716,11 @@ function createTextJob(a, { task, by, notify, research = false, parent, memoryRe
     count: 1,
     ...(memoryRefsOf(memoryRefs).length ? { memoryRefs: memoryRefsOf(memoryRefs) } : {}),
     ...(memoryRefsOf(memoryRefs).length && memoryPackOf(memoryPack) ? { memoryPack: memoryPackOf(memoryPack) } : {}),
+    ...(backupMemoryRefs.length ? { backupMemoryRefs } : {}),
+    ...(backupMemoryRefs.length && backupMemoryPack ? { backupMemoryPack } : {}),
     ...(notify === true ? { notify: true } : {}),
     status: 'queued',
+    acceptedAt: null,
     by,
     createdAt: now(),
     items: [{ n: 1, status: 'queued' }],
@@ -695,17 +731,18 @@ function createTextJob(a, { task, by, notify, research = false, parent, memoryRe
     job.readOnlyResearch = parent.workflow.steps[parent.workflow.next]?.effect === 'read'
   }
   Object.assign(job, queueFields({ ...job, ...queue }), queue)
-  if (initialBackup) handOffText(job, initialBackup, now(), hold?.reason ?? 'Выбранный исполнитель сейчас недоступен.')
+  if (accessDenied) failDotBackup(job, now())
+  else if (initialBackup) handOffText(job, initialBackup, now(), initialFailure ?? hold?.kind ?? 'down', hold?.reason ?? 'Выбранный исполнитель сейчас недоступен.')
   state.jobs.push(job)
   save()
   setImmediate(pump)
   return { job }
 }
 
-function createJob({ agent, type, theme, count, by, target = null, scenes = null, caption = null, notify = false, task = null, memoryRefs = [], memoryPack = '', queue, initialBackup }) {
+function createJob({ agent, type, theme, count, by, target = null, scenes = null, caption = null, notify = false, task = null, memoryRefs = [], memoryPack = '', backupMemoryRefs, backupMemoryPack, queue, initialBackup, initialFailure }) {
   const a = byId(agent || 'codex')
   if (!a || !a.run) return { error: 'Нет такого исполнителя.', code: 400 }
-  if (type === 'text') return a.capabilities.includes('text') ? createTextJob(a, { task, by, notify, memoryRefs, memoryPack, queue, initialBackup }) : { error: 'Этот агент не выполняет текстовые задачи.', code: 400 }
+  if (type === 'text') return a.capabilities.includes('text') ? createTextJob(a, { task, by, notify, memoryRefs, memoryPack, backupMemoryRefs, backupMemoryPack, queue, initialBackup, initialFailure }) : { error: 'Этот агент не выполняет текстовые задачи.', code: 400 }
   if (!a.capabilities.includes('images') && a.capabilities.includes('text')) return { error: 'Этот агент выполняет только текстовые задачи (type: text).', code: 400 }
   if (type !== 'images') return { error: 'Этот агент умеет только: images.', code: 400 }
   if (!a.capabilities.includes('images')) return { error: 'Агент не умеет создавать картинки.', code: 400 }
@@ -1022,7 +1059,9 @@ const server = createServer(async (req, res) => {
     if ((mutating || req.method === 'DELETE') && req.headers.origin && req.headers.origin !== 'https://jarvis.example.invalid') return deny()
     const can = (scope) => hasScope(caller, scope)
     const canReadJobs = can('view') || can('jobs:read')
-    const visible = (job) => client !== 'bridge' || job.by !== 'claude'
+    const visible = (job) => client === 'chatgpt-gateway' ? job.by === client
+      : client !== 'bridge' || job.by !== 'claude'
+    const visibleNotice = job => visible(job) || (client === 'bridge' && job.agent === 'chatgpt' && job.notify)
     const findVisibleJob = (id) => state.jobs.find((job) => job.id === id && visible(job))
     const recheck = (scope) => hasScope(clientOf(req, true), scope)
     const checkEmptyAction = async (scope) => {
@@ -1037,6 +1076,72 @@ const server = createServer(async (req, res) => {
       if (recheck(scope)) return true
       deny()
       return false
+    }
+
+    const inboxAction = /^\/api\/inbox\/(j-\d{8}-[0-9a-f]{6})\/(claim|result)$/.exec(path)
+    if ((req.method === 'GET' && path === '/api/inbox') || (mutating && inboxAction)) {
+      if (client !== 'chatgpt-gateway' || !can('inbox')) return deny()
+      if (!inboxAction) {
+        const at = now()
+        let changed = false
+        const jobs = []
+        for (const job of state.jobs) {
+          if (job.agent !== 'chatgpt') continue
+          if (refreshInboxJob(job, at)) changed = true
+          if (job.status === 'queued') {
+            const { id, task, createdAt, deadlineAt } = job
+            jobs.push({ id, task, createdAt, deadlineAt })
+          }
+        }
+        if (changed) save()
+        return send(res, 200, { jobs })
+      }
+      const [, id, action] = inboxAction
+      const parts = []
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > (action === 'claim' ? 4096 : 300_000))
+          return send(res, 413, { error: 'Слишком длинный запрос.' })
+        parts.push(chunk)
+      }
+      if (!recheck('inbox')) return deny()
+      const unavailable = () => send(res, 404, { error: 'Нет такой задачи.' })
+      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt')
+      if (!job) return unavailable()
+      const at = now()
+      if (refreshInboxJob(job, at)) save()
+      let body
+      try { body = JSON.parse(Buffer.concat(parts).toString('utf8')) } catch {}
+      const invalid = () => send(res, 400, { error: 'Некорректный запрос.' })
+      if (action === 'claim') {
+        if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).length) return invalid()
+        if (job.status !== 'queued') return send(res, 200, { claimed: false })
+        const claim = randomBytes(32).toString('hex')
+        Object.assign(job, { inboxClaim: claim, status: 'running', startedAt: at, acceptedAt: at, attempts: job.attempts + 1 })
+        saveClaim(job)
+        return send(res, 200, { claimed: true, claim, task: job.task })
+      }
+      if (typeof body?.claim !== 'string' || body.claim !== job.inboxClaim) return unavailable()
+      const { outcome, report, proposals } = body
+      if (!['done', 'failed'].includes(outcome) || typeof report !== 'string' || !report.length
+          || [...report].length > 40000 || (proposals !== undefined && !validProposals(proposals))) return invalid()
+      const receipt = createHash('sha256').update(JSON.stringify([outcome, report, proposals?.map(p =>
+        Object.fromEntries(Object.entries(p).sort(([a], [b]) => a.localeCompare(b))))])).digest('hex')
+      if (job.inboxReceipt === receipt) {
+        save()
+        return send(res, 200, { accepted: true })
+      }
+      if (job.status !== 'running') return send(res, 409, { error: 'Задача уже закончена.' })
+      const dir = join(DATA, 'jobs', id)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeAnswer(dir, report)
+      Object.assign(job, { inboxReceipt: receipt, status: outcome, finishedAt: at,
+        note: outcome === 'failed' ? 'ChatGPT сообщил об ошибке.' : null })
+      if (proposals !== undefined) job.proposals = proposals
+      Object.assign(job.items[0], { status: outcome, text: report, summary: summaryOf(report), error: job.note })
+      save()
+      return send(res, 200, { accepted: true })
     }
 
     if (req.method === 'GET' && (path === '/' || path === '/index.html'))
@@ -1143,7 +1248,7 @@ const server = createServer(async (req, res) => {
       // ?pending=announce: JARVIS's jobs that are over for good and not yet told (the bridge's notices)
       const seen = state.jobs.filter(visible)
       if (url.searchParams.get('pending') === 'announce' && !can('notices')) return deny()
-      if (url.searchParams.get('pending') === 'announce') return send(res, 200, { jobs: seen.filter((j) => j.notify && !j.announcedAt && (!busyJob(j) || j.workflowWait)).slice(0, limit).map(j => ({
+      if (url.searchParams.get('pending') === 'announce') return send(res, 200, { jobs: state.jobs.filter((j) => visibleNotice(j) && j.notify && !j.announcedAt && (!busyJob(j) || j.workflowWait)).slice(0, limit).map(j => ({
         ...publicJob(j),
         ...(j.status === 'waiting-confirmation' && j.workflow?.confirmation
           ? { confirmation: { code: j.workflow.confirmation.code, effect: j.workflow.confirmation.effect,
@@ -1159,7 +1264,7 @@ const server = createServer(async (req, res) => {
     if (told && mutating) {
       if (!can('notices')) return deny()
       if (!await checkEmptyAction('notices')) return
-      const j = findVisibleJob(told[1])
+      const j = state.jobs.find(job => job.id === told[1] && visibleNotice(job))
       if (!j) return send(res, 404, { error: 'Нет такой задачи.' })
       const suffix = j.status === 'waiting-confirmation' ? `-a${j.workflow.confirmation.code}` : j.workflowWait ? `-w${j.workflow.next}` : undefined
       if (told[2] !== suffix) return send(res, 409, { error: 'Уведомление уже изменилось.' })
@@ -1292,7 +1397,8 @@ const server = createServer(async (req, res) => {
       return createReadStream(f).pipe(res)
     }
     if (req.method === 'POST' && path === '/api/jobs') {
-      if (!can('jobs:create') && !can('jobs:code')) return deny()
+      const gateway = client === 'chatgpt-gateway'
+      if (gateway ? !can('jobs:research') : !can('jobs:create') && !can('jobs:code')) return deny()
       const parts = []
       let size = 0
       for await (const c of req) {
@@ -1320,6 +1426,39 @@ const server = createServer(async (req, res) => {
         }
       }
       const invalidFields = () => send(res, 400, { error: 'Некорректные поля задачи: project, priority, deadlineAt или requestKey.' })
+      if (gateway) {
+        if (body.type !== 'text' || !['standard', 'deep'].includes(body.research) || !publicForDot(body.task)
+            || Object.keys(body).some(key => !['type', 'research', 'task', 'requestKey'].includes(key))) return deny()
+        if (!recheck('jobs:research')) return deny()
+        const queue = requestFields()
+        if (!queue) return invalidFields()
+        const existing = () => findRequestJob(state.jobs, client, body.requestKey)
+        const atCap = () => state.jobs.filter(j => j.by === client && j.createdAt.slice(0, 10) === now().slice(0, 10)).length >= 20
+        const capped = () => send(res, 429, { error: 'Дневной предел 20 задач исчерпан.' })
+        let job = existing()
+        if (job) return send(res, 200, publicJob(job))
+        if (atCap()) return capped()
+        const route = selectTool(await workflowInventory('research.public'), { tool: 'research.public', effect: 'read' })[0]
+        if (!recheck('jobs:research')) return deny()
+        job = existing()
+        if (job) return send(res, 200, publicJob(job))
+        if (atCap()) return capped()
+        if (!route) return send(res, 503, { error: 'Сейчас нет доступного исполнителя исследования.' })
+        const selected = byId(route.agent.id)
+        const r = createTextJob(selected, { task: body.task, by: client, research: selected.callbackJobs === true, queue })
+        return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, publicJob(r.job))
+      }
+      if (body.agent === 'chatgpt') {
+        if (!['bridge', 'claude'].includes(client) || !can('jobs:create') || !recheck('jobs:create')) return deny()
+        if (body.type !== 'text' || body.research !== undefined) return send(res, 400, { error: 'Нужна текстовая задача.' })
+        const queue = requestFields()
+        if (!queue) return invalidFields()
+        delete queue.deadlineAt
+        const existing = findRequestJob(state.jobs, client, body.requestKey)
+        if (existing) return send(res, 200, publicJob(existing))
+        const r = createTextJob(byId('chatgpt'), { task: body.task, by: client === 'bridge' ? 'jarvis' : client, notify: body.notify, queue })
+        return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, publicJob(r.job))
+      }
       const directCode = (client === 'claude' || client === 'bridge') && can('jobs:code')
         && !req.headers['x-forwarded-for'] && !req.headers.origin
         && (client !== 'bridge' || !('x-forwarded-for' in req.headers || 'origin' in req.headers))
@@ -1365,6 +1504,10 @@ const server = createServer(async (req, res) => {
       if (!queue) return invalidFields()
       if (repeat()) return
       const fromJarvis = client === 'bridge'
+      const memory = fromJarvis ? {
+        memoryRefs: body.memoryRefs, memoryPack: body.memoryPack,
+        backupMemoryRefs: body.backupMemoryRefs, backupMemoryPack: body.backupMemoryPack,
+      } : {}
       const namedAgent = body?.agent ? byId(body.agent) : null
       if (namedAgent?.delegation?.includes('research')) return send(res, 403, { error: 'Исполнитель выбирается автоматически.' })
       if (body?.research !== undefined) {
@@ -1376,22 +1519,26 @@ const server = createServer(async (req, res) => {
         if (repeat()) return
         if (!route) return send(res, 503, { error: 'Сейчас нет доступного исполнителя исследования.' })
         const selected = byId(route.agent.id)
-        const r = createTextJob(selected, { task: body.task, by: 'jarvis', notify: body.notify === true, research: selected.callbackJobs === true, memoryRefs: body.memoryRefs, memoryPack: body.memoryPack, memoryAudience: 'dot', queue })
+        const r = createTextJob(selected, { task: body.task, by: 'jarvis', notify: body.notify === true, research: selected.callbackJobs === true, ...memory, memoryAudience: 'dot', queue })
         return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, publicJob(r.job))
       }
       const target = namedAgent ?? (!body.agent ? byId('codex') : null)
       let initialBackup = null
+      let initialFailure = null
       if ((fromJarvis && target?.delegation?.length) || (body.type === 'text' && target?.id === 'gpt')) {
         const view = await agentView(target)
         const unavailable = !view.routable && ['down', 'unknown', 'unauthorized'].includes(view.status) && !view.hold
-        if (body.type === 'text' && (unavailable || view.hold || !view.underCap))
-          initialBackup = await availableTextBackup({ type: 'text', agent: target.id })
+        const candidate = { type: 'text', agent: target.id, task: body.task }
+        if (body.type === 'text' && (unavailable || view.hold || !view.underCap)) {
+          initialFailure = view.hold?.kind ?? (!view.underCap ? 'limit' : view.status)
+          initialBackup = await availableTextBackup(candidate)
+        }
         if (!recheck('jobs:create')) return deny()
         if (repeat()) return
-        if (fromJarvis && unavailable && !initialBackup)
+        if (fromJarvis && unavailable && !initialBackup && !(initialFailure && dotBackupDenied(candidate)))
           return send(res, 503, { error: 'Выбранный исполнитель сейчас недоступен.' })
       }
-      const r = createJob({ agent: body.agent, type: body.type ?? 'images', theme: body.theme, count: body.count ?? 1, target: body.target ?? null, scenes: body.scenes ?? null, caption: body.caption ?? null, task: body.task ?? null, notify: fromJarvis && body.notify === true, by: fromJarvis ? 'jarvis' : client === 'ui' ? 'owner-ui' : client, memoryRefs: fromJarvis ? body.memoryRefs : [], memoryPack: fromJarvis ? body.memoryPack : '', queue, initialBackup })
+      const r = createJob({ agent: body.agent, type: body.type ?? 'images', theme: body.theme, count: body.count ?? 1, target: body.target ?? null, scenes: body.scenes ?? null, caption: body.caption ?? null, task: body.task ?? null, notify: fromJarvis && body.notify === true, by: fromJarvis ? 'jarvis' : client === 'ui' ? 'owner-ui' : client, ...memory, queue, initialBackup, initialFailure })
       return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, publicJob(r.job))
     }
     m = /^\/api\/jobs\/(j-\d{8}-[0-9a-f]{6})\/cancel$/.exec(path)
@@ -1400,9 +1547,11 @@ const server = createServer(async (req, res) => {
       if (!await checkEmptyAction('jobs:cancel')) return
       const j = findVisibleJob(m[1])
       if (!j || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
+      if (refreshInboxJob(j, now())) save()
       if (j.workflow) return workflows.cancel(j.id) ? send(res, 200, publicJob(j))
         : send(res, 409, { error: 'Поручение завершено или отправка уже началась.' })
-      if (j.status === 'queued') {
+      if (j.status === 'queued' || (j.agent === 'chatgpt' && j.status === 'running')) {
+        delete j.inboxClaim
         j.status = 'cancelled'
         j.finishedAt = now()
         for (const i of j.items) i.status = 'cancelled'

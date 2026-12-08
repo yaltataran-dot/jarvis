@@ -17,7 +17,7 @@ const proposalSchema = {
   type: 'object',
   properties: {
     type: { enum: ['solution', 'recommendation', 'fact'] },
-    project: { enum: ['tech', 'helpers'] },
+    project: { enum: ['tech', 'helpers', 'yug-transfer'] },
     question: { type: 'string', maxLength: 300 },
     text: { type: 'string', minLength: 1, maxLength: 1500 },
     evidence: { type: 'string', minLength: 1, maxLength: 300 },
@@ -27,7 +27,7 @@ const proposalSchema = {
 }
 const proposalsSchema = { type: 'array', maxItems: 3, items: proposalSchema }
 const resultSchema = schema({ job_id: jobSchema, claim: { type: 'string' }, outcome: { enum: ['done', 'failed'] }, report: { type: 'string', maxLength: 40000 } })
-function validProposals(proposals) {
+export function validProposals(proposals) {
   return Array.isArray(proposals) && proposals.length <= proposalsSchema.maxItems && proposals.every((proposal) => {
     if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)
         || !proposalSchema.required.every((key) => Object.hasOwn(proposal, key))) return false

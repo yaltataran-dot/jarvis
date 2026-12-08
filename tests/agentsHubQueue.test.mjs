@@ -92,8 +92,8 @@ test('research queues a budgeted Dot memory pack and logs it only after successf
   } }, undefined, { memory: {
     pack(input, executor, budget) {
       assert.equal(executor, 'dot')
-      assert.equal(input.length + budget, 2000)
-      return budget ? { text: 'Confirmed data', refs } : { text: '', refs: [] }
+      assert.equal(budget, 2000, 'the pack travels apart from the task and has its own limit')
+      return input.length < 2000 ? { text: 'Confirmed data', refs } : { text: '', refs: [] }
     },
     offered: (...args) => offered.push(args),
   } })
