@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto'
+import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 /**
  * Results of background agent jobs, told by voice without being asked.
@@ -50,8 +52,49 @@ const ready = (n) => plural(n, 'готова', 'готовы', 'готовы')
 const added = (n) => plural(n, 'добавлена', 'добавлены', 'добавлены')
 const clip = (s, n = 160) => (typeof s === 'string' ? s.replace(/\s+/g, ' ').trim().slice(0, n) : '')
 
+export function codeSummary(answer) {
+  const clean = (text) => text.replace(/^\s*#{1,6}\s*/gm, '').replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*|__|`/g, '').replace(/(?<!\w)([*_])([^*_]+)\1(?!\w)/g, '$2').replace(/\s+/g, ' ').trim()
+  const text = String(answer ?? '').trim()
+  const brief = text.match(/^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?Кратко(?:\*\*)?:([^\r\n]*)/mi)
+  const paragraph = text.replace(/^(?:#{1,6}[ \t]+[^\r\n]+\r?\n\s*)+/, '').split(/\r?\n[ \t]*\r?\n/, 1)[0]
+  const summary = clean(brief?.[1] || paragraph || text)
+  if (summary.length <= 400) return summary
+  const prefix = summary.slice(0, 401)
+  const sentences = [...prefix.matchAll(/[.!?…](?=\s)/g)]
+  const end = sentences.at(-1)?.index
+  return summary.slice(0, end === undefined ? Math.max(0, prefix.lastIndexOf(' ')) : Math.min(end + 1, 400))
+}
+
+function reportTitle(id) {
+  const date = id.replace(/^j-(\d{4})(\d{2})(\d{2})-.*$/, '$1-$2-$3')
+  return { date, title: `Отчёт Codex ${date} (${id})` }
+}
+
+export function writeCodeReport(dir, job) {
+  if (!/^j-\d{8}-[0-9a-f]{6}$/.test(job.id) || typeof job.answer !== 'string') return null
+  const { date, title } = reportTitle(job.id)
+  const name = `otchet-codex-${date}-${job.id}.md`
+  const file = join(dir, name)
+  try {
+    if (lstatSync(file).isFile()) return { name }
+    throw new Error('Report path is not a regular file')
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  mkdirSync(dir, { recursive: true })
+  const temp = `${file}.${randomBytes(12).toString('hex')}.tmp`
+  try {
+    writeFileSync(temp, `# ${title}\n\n${job.task ?? job.theme ?? ''}\n\n${job.answer}`, { mode: 0o600, flag: 'wx' })
+    renameSync(temp, file)
+  } finally {
+    rmSync(temp, { force: true })
+  }
+  return { name }
+}
+
 /** What he says when a job is over: what was asked, what came out, where it is — and the reason when it failed. */
-export function noticeText(j) {
+export function noticeText(j, report = null) {
   if (j.workflow) {
     if (j.confirmation) {
       const { to, subject, effect, app } = j.confirmation
@@ -71,7 +114,14 @@ export function noticeText(j) {
   }
   if (j.type === 'code') {
     const who = AGENT_NAMES[j.doneBy] ?? AGENT_NAMES[j.agent] ?? AGENT_NAMES.codex
-    if (j.status === 'done') return `${who} завершил проверку. ${clip(j.answer, 600) || 'Отчёт доступен в хабе.'}`
+    if (j.status === 'done') {
+      const summary = codeSummary(j.answer)
+      const spoken = summary ? ` ${summary}${/[.!?…]$/.test(summary) ? '' : '.'}` : ''
+      const where = report?.name
+        ? 'Полный отчёт сохранён в документах. Скажите «покажи отчёт Codex», чтобы открыть его на экране.'
+        : `Полный отчёт доступен в хабе по номеру задачи${j.id ? ` ${j.id}` : ''}.`
+      return `${who} завершил проверку.${spoken} ${where}`
+    }
     if (j.status === 'cancelled') return `Проверка ${who} отменена.`
     const reason = clip(j.note, 200) || clip(j.error, 200) || clip(j.items?.find((i) => i.error)?.error, 200)
     return `Проверка ${who} не выполнена${reason ? `: ${reason}` : '.'}`
@@ -116,15 +166,18 @@ export function noticeText(j) {
 }
 
 /**
- * @param {{ hub: { call: Function }, intervalMs?: number, log?: (line: string) => void }} o
+ * @param {{ hub: { call: Function }, intervalMs?: number, log?: (line: string) => void,
+ *   logError?: (line: string) => void, onFinished?: (job: object) => void,
+ *   saveReport?: (job: object) => ({ name: string } | null) }} o
  */
-export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onFinished = null }) {
+export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onFinished = null, saveReport = null, logError = console.error }) {
   /** jobs already handed to onFinished (a finished text task that carried memory refs) */
   const finishedSeen = new Set()
   /** connected page sockets → the notice ids already sent on each */
   const sockets = new Map()
   /** id → text of what is pending now, as the hub last said */
   let pending = new Map()
+  const reportFailures = new Map()
   const reviews = new Map()
   const confirmationNotices = new Set()
   /** ids a page has spoken but the hub has not yet taken as told (a failed call): asked again on the next look */
@@ -172,12 +225,30 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
       for (const j of r.body.jobs) {
         if (!/^j-\d{8}-[0-9a-f]{6}$/.test(j.id)) continue
         const id = j.id + (j.confirmation ? `-a${j.confirmation.code}` : j.workflowWait ? `-w${j.workflowStep}` : '')
-        let noticeJob = j
-        if (j.type === 'code' && j.status === 'done' && typeof j.answer !== 'string' && !pending.has(id) && !toTell.has(id)) {
-          const full = await hub.call('GET', `/api/jobs/${j.id}`)
-          if (full.ok && full.body) noticeJob = { ...j, ...full.body }
+        if (j.type === 'code' && pending.has(id)) {
+          next.set(id, pending.get(id))
+        } else if (j.type === 'code' && j.status === 'done' && !toTell.has(id)) {
+          let full = j
+          let report = null
+          try {
+            const result = await hub.call('GET', `/api/jobs/${j.id}`)
+            if (!result.ok || !result.body) throw new Error(`hub detail status ${result.status}`)
+            full = { ...j, ...result.body, answer: result.body.answer }
+            report = await saveReport?.(full)
+            if (saveReport && !report?.name) throw new Error('Empty or invalid report')
+          } catch (error) {
+            logError(`[agents] report ${j.id}: ${error?.message ?? error}`)
+            const failures = (reportFailures.get(id) ?? 0) + 1
+            if (failures < 3) {
+              reportFailures.set(id, failures)
+              continue
+            }
+          }
+          reportFailures.delete(id)
+          next.set(id, noticeText(full, report))
+        } else {
+          next.set(id, noticeText(j))
         }
-        next.set(id, pending.has(id) && j.type === 'code' ? pending.get(id) : noticeText(noticeJob))
         if (onFinished && j.status === 'done' && j.type === 'text' && j.memoryRefs?.length && !finishedSeen.has(j.id)) {
           finishedSeen.add(j.id)
           // The list may not carry the answer: read the job once, whole.

@@ -61,7 +61,7 @@ import { calendarServer } from './calendar.mjs'
 import { createOrchClient, instagramServer } from './instagramOrch.mjs'
 import { agentsServer, createHubClient } from './agentsHub.mjs'
 import { createLiveRegistry, registryInterval } from './liveRegistry.mjs'
-import { createAgentNotices } from './agentNotices.mjs'
+import { createAgentNotices, writeCodeReport } from './agentNotices.mjs'
 import { approvalIntent, createOfferPresenter, createVoiceApproval, isVoiceActionStatus, selectedMailSubject } from './voiceApproval.mjs'
 import { vseZakazyServer } from './vseZakazyOrch.mjs'
 import { dispatcherStoreServer, loadDispatcherReader } from './dispatcherStore.mjs'
@@ -76,7 +76,7 @@ import { createMemoryApi } from './memoryApi.mjs'
 import { createMemoryHttp, tokenStore } from './memoryHttp.mjs'
 import { createUsageLog, memoryMetrics } from './memoryUsage.mjs'
 import { createDelegationMemory } from './delegationMemory.mjs'
-import { createMemoryOwner, createMemoryOwnerHttp, listDocs, offerMemoryDecision, prepareMemoryDecision, readDoc, readProjectStatus, settleMemoryDecision, siteVerified } from './memoryOwner.mjs'
+import { accessMode, createMemoryOwner, createMemoryOwnerHttp, listDocs, offerMemoryDecision, prepareMemoryDecision, readDoc, readProjectStatus, settleMemoryDecision, siteVerified } from './memoryOwner.mjs'
 import { answerExcerpt, carryOverNote, memoryState, memoryStateLog, profileNote, safeError } from './carryOver.mjs'
 import { persistSessions, trialRun, vzTurnKeep, VZ_SAID } from './vzPrivacy.mjs'
 import { formatRecall, projectFor, recall, recallLog } from './recall.mjs'
@@ -186,14 +186,10 @@ function devOrigin(origin) {
  * Who may use the bridge (owner TZ 06.12.2026, closing stage 3). Origin and Host are headers any local process can
  * send, so on their own they prove nothing. In production Caddy checks the site password and adds the secret
  * X-Jarvis-Site (overwriting any client value); every request but /health and the token-guarded /memory/* must carry
- * it. Dev pages (vite, the SSH tunnel) keep working where no site secret is configured (a dev machine) or when
- * JARVIS_DEV_ACCESS=1 is set on purpose — production sets neither.
+ * it. Dev pages (vite, the SSH tunnel) require JARVIS_DEV_ACCESS=1.
  */
-// Fail closed (codex audit j-20261206-c2bf06): a bridge configured for the production site never falls back to dev
-// access because its secret is missing — it refuses everyone but /health until the secret is there.
-const PRODUCTION_SITE = EXTRA_ORIGINS.has('https://jarvis.example.invalid')
-const DEV_ACCESS = process.env.JARVIS_DEV_ACCESS === '1' || (!process.env.JARVIS_SITE_SECRET && !PRODUCTION_SITE)
-if (PRODUCTION_SITE && !process.env.JARVIS_SITE_SECRET) console.error('[jarvis] JARVIS_SITE_SECRET missing on the production site: only /health is served')
+const { dev: DEV_ACCESS, closed: ACCESS_CLOSED } = accessMode(process.env)
+if (ACCESS_CLOSED) console.error('[jarvis] JARVIS_SITE_SECRET missing: only /health is served')
 if (DEV_ACCESS && process.env.JARVIS_SITE_SECRET) console.warn('[jarvis] JARVIS_DEV_ACCESS=1: dev origins admitted without the site secret')
 const viaSite = (req) => siteVerified(req, { allowDev: false })
 // In dev mode the bridge behaves as it always did (its Origin/Host checks still apply); in production only the site.
@@ -355,9 +351,10 @@ const IG_ORCH = IG_ORCH_SOCKET ? createOrchClient(IG_ORCH_SOCKET) : null
 // JARVIS_AGENTS_SOCKET there is no such server and nothing here changes.
 const AGENTS_SOCKET = process.env.JARVIS_AGENTS_SOCKET?.trim() || null
 const AGENTS_HUB = AGENTS_SOCKET ? createHubClient(AGENTS_SOCKET) : null
+const saveReport = (job) => writeCodeReport(join(knowledgeDir(), 'docs'), job)
 // The results of the agents' background jobs, told by voice when they are over (agentNotices.mjs): the hub keeps what is not
 // yet told; every page gets it, the first one to have said it in full marks it told.
-const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, log: (line) => console.log(line),
+const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, saveReport, log: (line) => console.log(line),
   // A finished task that carried memory: note which offered records the helper says it used (not a success yet).
   onFinished: (job) => { try { DELEGATION_MEMORY?.finished(job.id, job.answer) } catch (err) { console.warn(`[memory] delegation: ${safeError(err)}`) } } }) : null
 AGENT_NOTICES?.start()
@@ -1478,6 +1475,11 @@ const handleRequest = async (req, res) => {
     return res.end('forbidden')
   }
   const cors = corsFor(req)
+
+  if (ACCESS_CLOSED && !(req.method === 'GET' && req.url === '/health')) {
+    res.writeHead(403, { ...cors, 'cache-control': 'no-store' })
+    return res.end('forbidden')
+  }
 
   if (await MEMORY_HTTP(req, res)) return
 
@@ -2725,7 +2727,7 @@ wss.on('connection', (socket, req) => {
             // Instagram of «Юг-Трансфер», read only (queue, history, statistics), through the orchestrator's socket; built only when it is given.
             ...(IG_ORCH ? { jarvis_instagram: instagramServer(IG_ORCH) } : {}),
             // Helper agents (Codex pictures): through the agents hub's socket; built only when it is given.
-            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY, docsDir: join(knowledgeDir(), 'docs') }) } : {}),
+            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY, saveReport, docsDir: join(knowledgeDir(), 'docs') }) } : {}),
             // Vse-Zakazy statistics: the ten approved aggregates; built only when its socket is given.
             ...(VZ_ORCH ? { jarvis_vse_zakazy: vseZakazyServer(VZ_ORCH) } : {}),
             // The dispatcher's permanent store (cards, comments, clients, drivers); built only when its reader is given.

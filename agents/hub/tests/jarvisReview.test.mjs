@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync, chownSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { buildReviewInbox, ReviewSnapshotError, validateBridgeCodeBody } from '../jarvisReview.mjs'
@@ -20,7 +20,7 @@ function fixture(t) {
     writeFileSync(file, data)
     return file
   }
-  return { root, teamIn, put, build: () => buildReviewInbox({ root, teamIn, task }) }
+  return { root, teamIn, put, build: (trustedOwner) => buildReviewInbox({ root, teamIn, task, trustedOwner }) }
 }
 
 test('snapshot copies only allowlisted regular files and records source mode and SHA-256', (t) => {
@@ -55,9 +55,12 @@ test('snapshot copies only allowlisted regular files and records source mode and
     })),
     skipped: [],
     withheld: ['bridge/.env.mjs', 'bridge/cert.pem', 'bridge/mySecret.mjs', 'bridge/private.key', 'bridge/secret-folder', 'bridge/session-TOKEN.mjs', 'src/credentials-local.ts'],
+    links: ['bridge/link.mjs', 'bridge/linked-dir'],
   })
   // The helper is told what was left out on purpose, so it does not report it as missing from the project.
-  assert.equal(readFileSync(join(dir, 'task.md'), 'utf8'), task + `\nНамеренно не переданы (возможные секреты, это не ошибка проекта): ${manifest.withheld.map((p) => JSON.stringify(p)).join(', ')}\n`)
+  assert.equal(readFileSync(join(dir, 'task.md'), 'utf8'), task +
+    `\nНамеренно не переданы (возможные секреты, это не ошибка проекта): ${manifest.withheld.map((p) => JSON.stringify(p)).join(', ')}\n` +
+    '\nНе переданы (символические ссылки): "bridge/link.mjs", "bridge/linked-dir"\n')
   for (const path of [teamIn, dir, work, join(work, 'browser/nested')]) assert.equal(statSync(path).mode & 0o777, 0o700)
   for (const path of [join(dir, 'task.md'), join(dir, 'manifest.json'), ...allowed.map(path => join(work, path))]) {
     assert.equal(statSync(path).mode & 0o777, 0o600)
@@ -66,6 +69,81 @@ test('snapshot copies only allowlisted regular files and records source mode and
     .filter(entry => entry.isFile()).map(entry => join(entry.parentPath ?? entry.path, entry.name).slice(work.length + 1)).sort(), allowed)
   assert.equal(readFileSync(join(work, 'bridge/main.mjs'), 'utf8'), 'bridge/main.mjs')
   assert.equal(existsSync(join(work, 'bridge/linked-dir')), false)
+})
+
+test('snapshot walks a trusted top-level symlink under its project path and reports nested links', (t) => {
+  const { root, teamIn, put, build } = fixture(t)
+  put('modules/main.mjs', 'export {}')
+  put('modules/secret.mjs')
+  put('modules/dist/ignored.mjs')
+  const links = Array.from({ length: 21 }, (_, i) => `browser/link-${10 + i}.mjs`)
+  for (const path of links) symlinkSync('main.mjs', join(root, path.replace('browser/', 'modules/')))
+  symlinkSync('modules', join(root, 'browser'))
+
+  const dir = join(teamIn, build(() => true))
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+  assert.deepEqual(manifest.files.map(file => file.path), ['browser/main.mjs'])
+  assert.deepEqual(manifest.withheld, ['browser/secret.mjs'])
+  assert.deepEqual(manifest.links, links)
+  assert.deepEqual(readdirSync(join(dir, 'work/browser')), ['main.mjs'])
+  assert.equal(readFileSync(join(dir, 'work/browser/main.mjs'), 'utf8'), 'export {}')
+  assert.equal(readFileSync(join(dir, 'task.md'), 'utf8').trimEnd().split('\n').at(-1),
+    `Не переданы (символические ссылки): ${links.slice(0, 20).map(path => JSON.stringify(path)).join(', ')}`)
+})
+
+test('snapshot reports top-level links with disallowed targets', (t) => {
+  const { root, teamIn, put, build } = fixture(t)
+  put('modules/main.mjs')
+  put('dist/modules/main.mjs')
+  put('writable/modules/main.mjs')
+  chmodSync(join(root, 'writable'), 0o777)
+  const untrusted = statSync(join(root, 'modules'))
+  const trustedOwner = (stat) => stat.dev !== untrusted.dev || stat.ino !== untrusted.ino
+  symlinkSync('modules', join(root, 'browser'))
+  symlinkSync('modules/main.mjs', join(root, 'bridge'))
+  symlinkSync('dist/modules', join(root, 'dispatcher'))
+  symlinkSync('writable/modules', join(root, 'scripts'))
+  symlinkSync('modules/main.mjs', join(root, 'package.json'))
+
+  const dir = join(teamIn, build(trustedOwner))
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+  assert.deepEqual(manifest.files, [])
+  assert.deepEqual(manifest.links, ['bridge', 'browser', 'dispatcher', 'package.json', 'scripts'])
+  assert.equal(readFileSync(join(dir, 'task.md'), 'utf8'),
+    `${task}\nНе переданы (символические ссылки): "bridge", "browser", "dispatcher", "package.json", "scripts"\n`)
+})
+
+test('a group-writable link target is never trusted, whatever the group', { skip: process.getuid?.() !== 0 && 'needs root to set group ids' }, (t) => {
+  const { root, teamIn, put, build } = fixture(t)
+  put('rootgroup/main.mjs')
+  put('othergroup/main.mjs')
+  chmodSync(join(root, 'rootgroup'), 0o775)
+  chmodSync(join(root, 'othergroup'), 0o775)
+  chownSync(join(root, 'rootgroup'), 0, 0)
+  chownSync(join(root, 'othergroup'), 0, 1)
+  symlinkSync('rootgroup', join(root, 'browser'))
+  symlinkSync('othergroup', join(root, 'dispatcher'))
+
+  const dir = join(teamIn, build(() => true))
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+  assert.deepEqual(manifest.files, [])
+  assert.deepEqual(manifest.links, ['browser', 'dispatcher'])
+})
+
+test('the browser login profile is never part of the snapshot', (t) => {
+  const { root, teamIn, put } = fixture(t)
+  put('browser/main.mjs')
+  put('browser/profile/cookies.mjs')
+  const dir = join(teamIn, buildReviewInbox({ root, teamIn, task, trustedOwner: () => true }))
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
+  assert.ok(!manifest.files.some((file) => file.path.startsWith('browser/profile/')), 'the browser profile is never copied')
+  assert.ok(manifest.files.some((file) => file.path === 'browser/main.mjs'))
+})
+
+test('the JARVIS code prompt requests a voice summary before the full report', () => {
+  const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8')
+  const review = source.match(/function codePrompt\(job, files, agent\) \{\s*const review = job\.by === 'jarvis'\s*\? '([^']+)'/)?.[1]
+  assert.match(review, /первую строку ответа с «Кратко: ».*1–3 предложениях для голосового сообщения владельцу, без ссылок и путей\. Далее приведи полный отчёт/)
 })
 
 test('snapshot records unreadable files and lists at most 20 in the task', (t) => {

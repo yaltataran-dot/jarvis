@@ -1,13 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve, sep } from 'node:path'
 
 export const REVIEW_ROOT = process.env.HUB_REVIEW_ROOT || '.'
 const FILE_MAX = 2 * 1024 * 1024
 const TOTAL_MAX = 30 * 1024 * 1024
 const FILE_COUNT_MAX = 3000
 const DIRECTORY_DEPTH_MAX = 12
-const SKIP_DIRS = new Set(['node_modules', 'dist', 'data', 'logs', '.git'])
+// profile: the browser's login profile (cookies, sessions) — never part of a code snapshot.
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'data', 'logs', '.git', 'profile'])
 const SUBTREES = new Map([
   ['bridge', /\.mjs$/], ['browser', /\.mjs$/], ['dispatcher', /\.mjs$/], ['scripts', /\.mjs$/],
   ['tests', /\.(mjs|ts)$/], ['shared', /\.(mjs|ts|mts)$/], ['src', /\.(ts|tsx|css)$/],
@@ -32,7 +33,7 @@ export function validateBridgeCodeBody(body) {
 
 export class ReviewSnapshotError extends Error {}
 
-export function buildReviewInbox({ root, teamIn, task }) {
+export function buildReviewInbox({ root, teamIn, task, trustedOwner = (stat) => stat.uid === 0 }) {
   root = resolve(root)
   if (!lstatSync(root).isDirectory()) throw new ReviewSnapshotError('Корень проекта JARVIS должен быть обычным каталогом.')
   mkdirSync(teamIn, { recursive: true, mode: 0o700 })
@@ -44,7 +45,26 @@ export function buildReviewInbox({ root, teamIn, task }) {
   const skipped = []
   // Left out on purpose by name (secrets): told to the helper, so it does not report them as missing.
   const withheld = []
+  const links = []
   let total = 0
+
+  const trustedTarget = (source) => {
+    try {
+      const target = realpathSync(source)
+      const parts = target.split(sep).filter(Boolean)
+      if (parts.some((part) => SKIP_DIRS.has(part.toLowerCase()))) return
+      let path = sep
+      // Check ancestors before looking up their children.
+      for (const part of ['', ...parts]) {
+        path = join(path, part)
+        const stat = lstatSync(path)
+        if (!stat.isDirectory() || !trustedOwner(stat) || (stat.mode & 0o022)) return
+      }
+      return target
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) throw error
+    }
+  }
 
   const checkSize = (size, path) => {
     if (size > FILE_MAX) throw new ReviewSnapshotError(`Файл ${path} превышает 2 МБ.`)
@@ -87,20 +107,42 @@ export function buildReviewInbox({ root, teamIn, task }) {
 
   const walk = (source, prefix = '', subtree = '', depth = 0) => {
     if (depth > DIRECTORY_DEPTH_MAX) throw new ReviewSnapshotError(`Каталог ${prefix} превышает предельную глубину ${DIRECTORY_DEPTH_MAX}.`)
-    const fd = openSync(source, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    let fd
+    try {
+      fd = openSync(source, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    } catch (error) {
+      // A directory the hub user may not read is told to the helper, like an unreadable file; the root itself must open.
+      if (!prefix || (error.code !== 'EACCES' && error.code !== 'EPERM')) throw error
+      skipped.push(prefix)
+      return
+    }
     try {
       // Anchor child lookups to the open directory on Linux, even if its pathname changes.
       const current = `/proc/self/fd/${fd}`
       for (const name of readdirSync(current).sort()) {
-        if (excludedName(name)) {
-          if (subtree) withheld.push(prefix ? `${prefix}/${name}` : name)
-          continue
-        }
-        if (SKIP_DIRS.has(name.toLowerCase())) continue
+        const excluded = excludedName(name)
+        const skippedDir = SKIP_DIRS.has(name.toLowerCase())
+        if (!subtree && (excluded || skippedDir)) continue
         if (!subtree && !SUBTREES.has(name) && !allowedFile(name, subtree)) continue
         const child = join(current, name)
         const path = prefix ? `${prefix}/${name}` : name
-        const stat = lstatSync(child)
+        if (excluded && subtree) withheld.push(path)
+        let stat
+        try {
+          stat = lstatSync(child)
+        } catch (error) {
+          // A directory the hub user may list but not enter: its entries are told as unreadable, the snapshot goes on.
+          if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error
+          skipped.push(path)
+          continue
+        }
+        if (stat.isSymbolicLink()) {
+          const target = !subtree && SUBTREES.has(name) && trustedTarget(child)
+          if (target) walk(target, path, name, depth + 1)
+          else links.push(path)
+          continue
+        }
+        if (excluded || skippedDir) continue
         if (stat.isDirectory() && (subtree || SUBTREES.has(name))) walk(child, path, subtree || name, depth + 1)
         if (stat.isFile() && allowedFile(name, subtree)) copy(child, path)
       }
@@ -117,8 +159,9 @@ export function buildReviewInbox({ root, teamIn, task }) {
     const quoted = (list) => list.slice(0, 20).map((p) => JSON.stringify(p)).join(', ')
     if (withheld.length) task += `\nНамеренно не переданы (возможные секреты, это не ошибка проекта): ${quoted(withheld)}\n`
     if (skipped.length) task += `\nНе удалось прочитать (нет прав): ${quoted(skipped)}\n`
+    if (links.length) task += `\nНе переданы (символические ссылки): ${quoted(links)}\n`
     writeFileSync(join(dir, 'task.md'), task, { mode: 0o600 })
-    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ root, files, skipped, withheld }), { mode: 0o600 })
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ root, files, skipped, withheld, links }), { mode: 0o600 })
     return inbox
   } catch (error) {
     rmSync(dir, { recursive: true, force: true })

@@ -504,7 +504,7 @@ async function bridgeOn(dir, extraEnv) {
     cwd: join(import.meta.dirname, '..'),
     env: {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LOCALAPPDATA: home, HOME: home, USERPROFILE: home,
-      JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB_DIR: dir, ...extraEnv,
+      JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB_DIR: dir, ...extraEnv,
     },
   })
   let log = ''

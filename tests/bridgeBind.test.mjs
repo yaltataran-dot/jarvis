@@ -36,7 +36,7 @@ async function boot(extraEnv = {}) {
   const port = await freePort()
   const child = spawn(process.execPath, ['bridge/server.mjs'], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0', ...extraEnv },
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let log = ''

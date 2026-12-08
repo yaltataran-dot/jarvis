@@ -1,4 +1,4 @@
-import { appendFile, mkdir, rename, rm, stat } from 'node:fs/promises'
+import * as fs from 'node:fs/promises'
 import { join } from 'node:path'
 
 /**
@@ -53,54 +53,96 @@ export function recordTrace(msg, { on, dialog, turnLog }) {
   }
 }
 
-export function createTurnLog({ dir, maxBytes = 2 * 1024 * 1024, files = 3, dialog = false, maxQueue = 2000 }) {
+export function createTurnLog({ dir, maxBytes = 2 * 1024 * 1024, files = 3, dialog = false, maxQueue = 2000,
+  fsImpl = {}, now = Date.now, logError = console.error }) {
+  const io = { ...fs, ...fsImpl }
   const base = join(dir, 'trace.jsonl')
   const nth = (i) => (i === 0 ? base : `${base}.${i}`)
   let queue = []
-  let dropped = 0
+  let lost = 0
   let flushing = null
   let size = null
+  let needsRotation = false
+  let needsNewline = false
+  let ok = true
+  let lastError = null
+  let lastErrorAt = null
+  const reportedAt = new Map()
+
+  const reportError = (error, operation) => {
+    ok = false
+    lastError = error?.code ?? 'UNKNOWN'
+    lastErrorAt = now()
+    if (lastErrorAt - (reportedAt.get(lastError) ?? -Infinity) >= 600_000) {
+      reportedAt.set(lastError, lastErrorAt)
+      logError(`[trace] turn log ${operation} failed: ${lastError}`)
+    }
+  }
 
   const rotate = async () => {
-    await rm(nth(files - 1), { force: true })
-    for (let i = files - 2; i >= 0; i--) {
-      await rename(nth(i), nth(i + 1)).catch(() => {})
+    needsRotation = true
+    try {
+      await io.rm(nth(files - 1), { force: true })
+      for (let i = files - 2; i > 0; i--) {
+        await io.rename(nth(i), nth(i + 1)).catch(() => {})
+      }
+      if (files > 1) await io.rename(base, nth(1))
+    } catch (error) {
+      await io.truncate(base, 0)
+      reportError(error, 'rotation')
     }
+    needsRotation = false
+    needsNewline = false
     size = 0
   }
 
-  const flush = async () => {
-    await mkdir(dir, { recursive: true })
-    if (size === null) size = await stat(base).then((s) => s.size, () => 0)
-    while (queue.length) {
-      const batch = queue
-      queue = []
-      let chunk = ''
-      for (const line of batch) {
-        if ((size > 0 || chunk) && size + Buffer.byteLength(chunk) + Buffer.byteLength(line) > maxBytes) {
-          if (chunk) await appendFile(base, chunk)
-          chunk = ''
-          await rotate()
+  const flush = async (batch) => {
+    let written = 0
+    try {
+      await io.mkdir(dir, { recursive: true })
+      if (size === null) {
+        size = await io.stat(base).then((s) => s.size, (error) => {
+          if (error.code === 'ENOENT') return 0
+          throw error
+        })
+      }
+      while (written < batch.length) {
+        const carried = lost
+        const first = carried ? `${batch[written].slice(0, -2)},"lost":${carried}}\n` : batch[written]
+        let bytes = Buffer.byteLength(first)
+        if (needsRotation || (size > 0 && size + bytes + Number(needsNewline) > maxBytes)) await rotate()
+        const chunk = [needsNewline ? '\n' + first : first]
+        bytes += Number(needsNewline)
+        let end = written + 1
+        for (; end < batch.length; end++) {
+          const nextBytes = Buffer.byteLength(batch[end])
+          if (size + bytes + nextBytes > maxBytes) break
+          bytes += nextBytes
+          chunk.push(batch[end])
         }
-        chunk += line
+        needsNewline = true // An append may write only part of its data before failing.
+        await io.appendFile(base, chunk.join(''))
+        needsNewline = false
+        size += bytes
+        written = end
+        lost -= carried
+        ok = true
       }
-      if (chunk) {
-        await appendFile(base, chunk)
-        size += Buffer.byteLength(chunk)
-      }
+    } catch (error) {
+      size = null // An append may have written some bytes before failing.
+      lost += batch.length - written
+      reportError(error, 'write')
     }
   }
 
   const kick = () => {
-    if (flushing) return
-    flushing = flush()
-      .catch(() => {
-        queue = []
-      })
-      .finally(() => {
-        flushing = null
-        if (queue.length) kick()
-      })
+    if (flushing || !queue.length) return
+    const batch = queue
+    queue = []
+    flushing = flush(batch).finally(() => {
+      flushing = null
+      kick()
+    })
   }
 
   return {
@@ -108,16 +150,20 @@ export function createTurnLog({ dir, maxBytes = 2 * 1024 * 1024, files = 3, dial
     add(step, info, at = Date.now()) {
       if (typeof step !== 'string') return
       if (queue.length >= maxQueue) {
-        dropped++
+        lost++
         return
       }
-      const lost = dropped
-      dropped = 0
-      const line = { t: at, step: cleanValue(step, false).slice(0, 40), ...cleanInfo(info, dialog), ...(lost ? { lost } : {}) }
-      queue.push(`${JSON.stringify(line)}\n`)
-      kick()
+      try {
+        const line = { t: at, step: cleanValue(step, false).slice(0, 40), ...cleanInfo(info, dialog) }
+        delete line.lost
+        queue.push(`${JSON.stringify(line)}\n`)
+        kick()
+      } catch {
+        lost++
+      }
     },
-    /** Resolves when everything queued so far is on disk. For tests and shutdown. */
+    health: () => ({ ok, lastError, lastErrorAt, lost }),
+    /** Resolves when queued writes and loss accounting have finished. */
     async idle() {
       while (flushing) await flushing
     },

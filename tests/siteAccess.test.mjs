@@ -7,6 +7,7 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import WebSocket from 'ws'
+import { accessMode, siteVerified } from '../bridge/memoryOwner.mjs'
 
 /**
  * Production access to the bridge (owner TZ 06.12.2026, closing stage 3): with a site secret configured, a request
@@ -64,6 +65,8 @@ test('health stays open; other routes need the site secret', async () => {
   assert.equal(await get('/scribe-token', { Origin: 'http://localhost:15173' }), 403, 'a dev origin from a local process')
   assert.equal(await get('/scribe-token', { Origin: 'https://jarvis.example.invalid', Host: 'jarvis.example.invalid', 'X-Forwarded-For': '192.0.2.1' }), 403, 'forged proxy headers')
   assert.equal(await get('/scribe-token', { Origin: 'https://jarvis.example.invalid', 'X-Jarvis-Site': 'x'.repeat(48) }), 403, 'a wrong secret')
+  assert.equal(await get('/scribe-token', { 'X-Jarvis-Site': '' }), 403)
+  assert.equal(await get('/scribe-token', { 'X-Jarvis-Site': SECRET.slice(1) }), 403)
   assert.notEqual(await get('/scribe-token', { Origin: 'https://jarvis.example.invalid', 'X-Jarvis-Site': SECRET }), 403, 'through the site')
 })
 
@@ -74,26 +77,45 @@ test('the dialog socket needs the site secret: a forged origin no longer opens i
   assert.match(log, /not through the site/)
 })
 
-test('a production bridge whose secret is missing fails closed: dev origins do not get in', async () => {
-  const p2 = await freePort()
-  const h2 = mkdtempSync(join(tmpdir(), 'jarvis-site2-'))
-  const c2 = spawn(process.execPath, ['bridge/server.mjs'], {
-    cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: h2, JARVIS_BRIDGE_PORT: String(p2), JARVIS_DRY_ASK: '1', JARVIS_KB: '0',
-      JARVIS_ALLOWED_ORIGINS: 'https://jarvis.example.invalid,http://localhost:15173' },
-    stdio: 'ignore',
-  })
-  try {
-    const at = (path, headers) => new Promise((resolve) => {
-      const req = http.request({ host: '127.0.0.1', port: p2, path, headers: { Host: 'localhost', ...headers } }, (res) => { res.resume(); resolve(res.statusCode) })
-      req.on('error', () => resolve(0))
-      req.end()
+for (const origins of ['https://jarvis.example.invalid,http://localhost:15173', 'http://localhost:15173']) {
+  test(`a bridge without a secret fails closed with allowed origins ${origins}`, async () => {
+    const p2 = await freePort()
+    const h2 = mkdtempSync(join(tmpdir(), 'jarvis-site2-'))
+    const c2 = spawn(process.execPath, ['bridge/server.mjs'], {
+      cwd: ROOT,
+      env: { PATH: process.env.PATH, HOME: h2, JARVIS_BRIDGE_PORT: String(p2), JARVIS_DRY_ASK: '1', JARVIS_KB: '0',
+        JARVIS_ALLOWED_ORIGINS: origins },
+      stdio: 'ignore',
     })
-    for (let i = 0; i < 100 && await at('/health', {}) !== 200; i++) await new Promise((r) => setTimeout(r, 100))
-    assert.equal(await at('/health', {}), 200)
-    assert.equal(await at('/scribe-token', { Origin: 'http://localhost:15173' }), 403)
-  } finally {
-    c2.kill()
-    rmSync(h2, { recursive: true, force: true })
+    try {
+      const at = (path, headers) => new Promise((resolve) => {
+        const req = http.request({ host: '127.0.0.1', port: p2, path, headers: { Host: 'localhost', ...headers } }, (res) => { res.resume(); resolve(res.statusCode) })
+        req.on('error', () => resolve(0))
+        req.end()
+      })
+      for (let i = 0; i < 100 && await at('/health', {}) !== 200; i++) await new Promise((r) => setTimeout(r, 100))
+      assert.equal(await at('/health', {}), 200)
+      assert.equal(await at('/scribe-token', { Origin: 'http://localhost:15173' }), 403)
+    } finally {
+      c2.kill()
+      rmSync(h2, { recursive: true, force: true })
+    }
+  })
+}
+
+test('development access requires the explicit flag regardless of allowed origins', () => {
+  assert.deepEqual(accessMode({ JARVIS_ALLOWED_ORIGINS: 'https://jarvis.example.invalid' }), { dev: false, closed: true })
+  assert.deepEqual(accessMode({}), { dev: false, closed: true })
+  assert.deepEqual(accessMode({ JARVIS_DEV_ACCESS: '0' }), { dev: false, closed: true })
+  assert.deepEqual(accessMode({ JARVIS_DEV_ACCESS: '1' }), { dev: true, closed: false })
+  assert.deepEqual(accessMode({ JARVIS_SITE_SECRET: SECRET }), { dev: false, closed: false })
+})
+
+test('site verification rejects missing, empty, incorrect and unequal-byte-length secrets', () => {
+  const verify = (headers) => siteVerified({ headers }, { secret: SECRET, allowDev: false })
+  for (const got of ['', 'x'.repeat(48), SECRET.slice(1), 'я'.repeat(48)]) {
+    assert.equal(verify({ 'x-jarvis-site': got }), false)
   }
+  assert.equal(verify({}), false)
+  assert.equal(verify({ 'x-jarvis-site': SECRET }), true)
 })

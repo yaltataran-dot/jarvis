@@ -308,6 +308,11 @@ export function settleMemoryDecision(owner, pending, text, { allowed = true } = 
   return owner.decide(reply.pending.input)
 }
 
+export function accessMode(env) {
+  const dev = env.JARVIS_DEV_ACCESS === '1'
+  return { dev, closed: !env.JARVIS_SITE_SECRET && !dev }
+}
+
 /**
  * Did this request come through the owner's site? Host, Origin and X-Forwarded-For can be written by any local
  * process (a helper's runner included), so they prove nothing. Caddy, behind the site password, sets

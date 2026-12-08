@@ -113,5 +113,24 @@ test('code review reports do not require picture items', () => {
   const answer = 'Найдена одна ошибка.'
   const brief = jobBrief({ type: 'code', doneBy: 'codex', status: 'done', kind: 'review', readOnly: true, answer })
   assert.equal(brief.agent, 'Codex')
-  assert.equal(brief.answer, answer)
+  assert.equal(brief.summary, answer)
+  assert.ok(!('answer' in brief))
+})
+
+test('agent_job_status returns a saved code document and summary without the answer', async () => {
+  const id = 'j-20261207-abcdef'
+  const job = { id, type: 'code', status: 'done', answer: 'Кратко: Найдена ошибка.\n\nПолный отчёт.' }
+  const name = `otchet-codex-2026-12-07-${id}.md`
+  const server = agentsServer({ call: async () => ({ ok: true, body: job }) }, null, {
+    saveReport: (full) => {
+      assert.equal(full, job)
+      return { name }
+    },
+  })
+  const response = await server.instance._registeredTools.agent_job_status.handler({ jobId: id })
+  const raw = response.content[0].text
+  const result = JSON.parse(raw.slice(raw.indexOf("{")))
+  assert.equal(result.summary, 'Найдена ошибка.')
+  assert.equal(result.document, name)
+  assert.ok(!('answer' in result))
 })
