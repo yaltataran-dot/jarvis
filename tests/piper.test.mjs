@@ -1,5 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { syncBuiltinESMExports } from 'node:module'
+import { PassThrough } from 'node:stream'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { piperSpeak, piperVoices, defaultPiperVoice, stopPiper } from '../bridge/piper.mjs'
 
 // A real synthesis, so it only runs where a voice is installed
@@ -38,6 +44,82 @@ test('Ruslan is the default, and only Russian voices are offered in Russian', { 
     assert.equal(voices[0], 'ru_RU-ruslan-medium')
   }
   for (const v of voices) assert.ok(v.startsWith('ru_'), `${v} offered for Russian`)
+})
+
+async function piperFixture(t, name) {
+  const dir = mkdtempSync(resolve('.jarvis-piper-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'piper'))
+  mkdirSync(join(dir, 'voices'))
+  writeFileSync(join(dir, 'piper', process.platform === 'win32' ? 'piper.exe' : 'piper'), '')
+  for (const id of ['ru_RU-ruslan-medium', 'ru_RU-dmitri-medium', 'en_GB-alan-medium', 'ru_RU-denis-medium']) {
+    writeFileSync(join(dir, 'voices', `${id}.onnx`), '')
+    if (id !== 'ru_RU-denis-medium') writeFileSync(join(dir, 'voices', `${id}.onnx.json`), '{}')
+  }
+
+  const previous = {
+    JARVIS_PIPER_DIR: process.env.JARVIS_PIPER_DIR,
+    JARVIS_PIPER_VOICE: process.env.JARVIS_PIPER_VOICE,
+    JARVIS_PIPER_LENGTH_SCALE: process.env.JARVIS_PIPER_LENGTH_SCALE,
+  }
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.JARVIS_PIPER_DIR = dir
+  process.env.JARVIS_PIPER_VOICE = ''
+  process.env.JARVIS_PIPER_LENGTH_SCALE = '0.94'
+  const fixture = await import(`../bridge/piper.mjs?${name}`)
+  t.after(fixture.stopPiper)
+  return fixture
+}
+
+test('voice discovery ranks Ruslan first, filters by language, and requires a config', async (t) => {
+  const fixture = await piperFixture(t, 'voice-discovery')
+  assert.deepEqual(fixture.piperVoices('ru'), ['ru_RU-ruslan-medium', 'ru_RU-dmitri-medium'])
+  assert.deepEqual(fixture.piperVoices('en'), ['en_GB-alan-medium'])
+  assert.equal(fixture.defaultPiperVoice('ru'), 'ru_RU-ruslan-medium')
+})
+
+test('Piper falls back to the default voice and caches each style separately', async (t) => {
+  // A protocol fixture returns its arguments so the test can inspect voice and style.
+  const spawn = t.mock.method(childProcess, 'spawn', (_exe, args) => {
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.kill = () => {}
+    child.stdin.on('data', (line) => {
+      const { text, output_file } = JSON.parse(line)
+      writeFileSync(output_file, JSON.stringify({
+        text,
+        model: args[args.indexOf('--model') + 1],
+        lengthScale: args[args.indexOf('--length_scale') + 1],
+      }))
+      child.stdout.write(`${output_file}\n`)
+    })
+    return child
+  })
+  syncBuiltinESMExports()
+  t.after(() => {
+    spawn.mock.restore()
+    syncBuiltinESMExports()
+  })
+  const fixture = await piperFixture(t, 'worker-protocol')
+  const text = 'Здравствуйте!'
+  const normal = await fixture.piperSpeak(text, 'ru', 'no-such-voice')
+  assert.equal(JSON.parse(normal).text, text)
+  assert.equal(JSON.parse(normal).lengthScale, '0.94')
+  assert.match(JSON.parse(normal).model, /ru_RU-ruslan-medium\.onnx$/)
+  assert.equal(await fixture.piperSpeak(text, 'ru'), normal)
+  const announce = await fixture.piperSpeak(text, 'ru', null, 'announce')
+  assert.equal(JSON.parse(announce).lengthScale, '0.9')
+  assert.notDeepEqual(announce, normal)
+  assert.equal(await fixture.piperSpeak(text, 'ru', null, 'announce'), announce)
+  assert.equal(await fixture.piperSpeak(text, 'ru', null, 'shout'), normal)
+  assert.equal(spawn.mock.callCount(), 2)
 })
 
 test('a repeated short line comes from the cache', { skip: !voices.length && 'no piper voice installed' }, async () => {

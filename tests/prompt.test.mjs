@@ -1,22 +1,18 @@
+import { loadSource, sourceBetween } from './serverSource.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { systemPromptFor } from '../bridge/prompt.mjs'
+const source = sourceBetween('const BASE_PROMPT =', '/**\n * The Scribe (recognition) key')
+const systemPromptFor = (LANG, MEMORY = false) => loadSource(source, 'SYSTEM_PROMPT', { LANG, MEMORY })
 
 /**
- * The system prompt (bridge/prompt.mjs), moved out of server.mjs unchanged.
- *
- * The digests were taken from SYSTEM_PROMPT as server.mjs built it before the
- * move (091a8ad), for each language. Any edit to the prompt — a word, a space,
- * a line break — changes them; when that edit is meant, the new digests go
- * here in the same change, so it is never silent.
+ * Hashes pin the active assembled prompt for both languages and both memory settings.
  */
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 
-// RU since: «проект Юг-Трансфер» is the web platform, not the folder (one rule, the English part unchanged).
-const RU = { sha256: 'abfba6e0357905f4f6178183ed0c508cbbe73854e4256d0f569dc56f5de277a4', length: 18920 }
-const EN = { sha256: '26175c387a694db8b5258a99c502f817599260822c291a70da5a8010dbca55b0', length: 15040 }
+const RU = { sha256: '35d5a62bfd24188b3838a7dbf92c863a96d8118793fb735da7391a9f7aeabecf', length: 20163 }
+const EN = { sha256: '950d8cc5796d40f5d27515f07346900a4122ea4fdfb1331b842219db2f1ebfa5', length: 16583 }
 
 test('the Russian prompt is byte for byte the pinned one', () => {
   const p = systemPromptFor('ru')
@@ -24,7 +20,7 @@ test('the Russian prompt is byte for byte the pinned one', () => {
   assert.equal(sha256(p), RU.sha256)
 })
 
-test('the English prompt is byte for byte the one server.mjs had', () => {
+test('the English prompt is byte for byte the active pinned one', () => {
   const p = systemPromptFor('en')
   assert.equal(p.length, EN.length)
   assert.equal(sha256(p), EN.sha256)
@@ -42,16 +38,26 @@ test('language: Russian only for "ru"; anything else is the English prompt, as b
 
 test('server.mjs builds SYSTEM_PROMPT from LANG once, and uses it where it did', () => {
   const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(server, /^import \{ systemPromptFor \} from '\.\/prompt\.mjs'$/m)
-  assert.match(server, /^const SYSTEM_PROMPT = systemPromptFor\(LANG\)$/m)
-  assert.equal(server.match(/\bSYSTEM_PROMPT\b/g)?.length, 3, 'defined once, used twice')
-  assert.match(server, /system: SYSTEM_PROMPT \+ note,/, 'the fallback model gets it, with its note')
-  assert.match(server, /systemPrompt: SYSTEM_PROMPT,/, 'the agent session gets it')
-  assert.doesNotMatch(server, /\b(BASE_PROMPT|RUSSIAN_HEAD|RUSSIAN)\b/, 'no second copy left behind')
+  assert.match(server, /^const SYSTEM_PROMPT =\n  LANG === 'ru'/m)
+  assert.equal(server.match(/\bSYSTEM_PROMPT\b/g)?.length, 3)
+  assert.match(server, /system: SYSTEM_PROMPT \+ note,/)
+  assert.match(server, /systemPrompt: SYSTEM_PROMPT \+ \(AGENTS_HUB/)
 })
 
-test('«проект Юг-Трансфер» is the web platform: no application, no pc_* files for it', () => {
+test('memory policy follows the active installation in both languages', () => {
+  for (const lang of ['ru', 'en']) {
+    assert.match(systemPromptFor(lang), /Long-term memory is off/)
+    assert.doesNotMatch(systemPromptFor(lang, true), /Long-term memory is off/)
+    const enabled = systemPromptFor(lang, true)
+    assert.match(enabled, /A long-term memory is on in this installation/)
+    assert.equal(sha256(enabled), {
+      ru: '1cc825eb59371672e47598e51c0a87d4c236a54ea7d1d583c9777ef9526a99e1',
+      en: 'dee4631d17cc6a28a87fa868c616ea145eb5d1c7d478e5eb3b55dbf146db03a2',
+    }[lang])
+  }
+})
+test('Russian prompt differentiates the assistant name and an unnamed project', () => {
   const ru = systemPromptFor('ru')
-  assert.match(ru, /«Проект Юг-Трансфер», «платформа Юг-Трансфер» — веб-платформа в браузере, а\n  не папка/)
-  assert.match(ru, /Для неё не открывай приложения и не смотри файлы через pc_\*\./)
+  assert.match(ru, /ИМЯ\. Тебя зовут «Юг-Трансфер» — так ты и представляешься\./)
+  assert.match(ru, /«Мой проект», «проект» без названия — проект в папке, с которой работают\n  инструменты pc_\*, то есть сам этот голосовой помощник/)
 })

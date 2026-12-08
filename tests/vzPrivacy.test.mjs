@@ -1,7 +1,7 @@
+import { createToolBadge } from '../bridge/toolBadge.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { VZ_SAID, isVzPersonalTurn, persistSessions, vzTurnKeep } from '../bridge/vzPrivacy.mjs'
 import { openKnowledge } from '../bridge/knowledge.mjs'
@@ -9,8 +9,6 @@ import { createMemory } from '../bridge/memory.mjs'
 import { createAutoLearner } from '../bridge/autolearn.mjs'
 import { carryOverNote } from '../bridge/carryOver.mjs'
 import { turnFailureLog } from '../bridge/failures.mjs'
-import { composeOrch, createBrowserOrch } from '../browser/orchAdapter.mjs'
-import { vzDetail, vzSources } from '../bridge/vseZakazyOrch.mjs'
 
 /**
  * Where a dispatcher answer could be kept, with invented markers: none may survive in what is stored. The model may see
@@ -55,7 +53,7 @@ test('server.mjs is wired to it: one persistSession in the session options, and 
 })
 
 test('memory and autolearn (real modules, a scratch knowledge file): a dispatcher turn leaves no marker, in rows or in the file', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-vzpriv-'))
+  const dir = mkdtempSync(join(process.cwd(), 'jarvis-vzpriv-'))
   const kb = openKnowledge({ dir })
   const mem = createMemory(kb)
   const queued = []
@@ -106,6 +104,8 @@ const browser = (pages) => ({ read: async (p) => pages[p] ?? { state: 'login_req
 const ON = { JARVIS_VZ_BROWSER: '1' }
 
 test('the browser adapter: names for the question at hand, no phone (not even its tail), no token; an error carries nothing', async () => {
+  const { createBrowserOrch } = await import('../browser/orchAdapter.mjs')
+  const { vzDetail } = await import('../bridge/vseZakazyOrch.mjs')
   const orch = createBrowserOrch({ browser: browser({ '/?p=5': { state: 'ok', html: card('5') } }), env: ON, now: () => Date.parse('2026-10-28T15:00:00Z') })
   const r = await orch.call('GET', '/vz/order/5/detail')
   assert.equal(r.body.record.phone, null)
@@ -124,6 +124,8 @@ test('the browser adapter: names for the question at hand, no phone (not even it
 })
 
 test('vz_sources says what the page really gives: driver, client, payment — no phone, no created/taken dates', async () => {
+  const { composeOrch, createBrowserOrch } = await import('../browser/orchAdapter.mjs')
+  const { vzSources } = await import('../bridge/vseZakazyOrch.mjs')
   const panel = { call: async (m, p) => (p.startsWith('/vz/orders') ? { ok: true, status: 200, body: { orders: [{ id: '1' }], total: 1 } } : { ok: true, status: 200, body: { updatedAt: 'x' } }) }
   const orch = composeOrch(panel, createBrowserOrch({ browser: browser({}), env: ON }))
   const src = JSON.parse((await vzSources(orch)).content[0].text)
@@ -166,7 +168,7 @@ test('a later turn of a session that read people keeps nothing either; without t
 
   /** The server's turn, start to end, on real memory/learn/autolearn modules (a scratch knowledge file). */
   const session = (guarded) => {
-    const dir = mkdtempSync(join(tmpdir(), 'jarvis-vzsticky-'))
+    const dir = mkdtempSync(join(process.cwd(), 'jarvis-vzsticky-'))
     const kb = openKnowledge({ dir })
     const mem = createMemory(kb)
     const queued = []
@@ -211,9 +213,21 @@ test('turnTools as the server fills it: the bare name counts, and a tool that fa
   for (const t of ['jarvis_vse_zakazy__vz_detail', 'jarvis_vse_zakazy__vz_find', 'jarvis_vse_zakazy__vz_account']) assert.equal(vzTurnKeep([t]).personal, true, t)
   assert.equal(vzTurnKeep(['jarvis_vse_zakazy__vz_count', 'WebSearch']).personal, false)
   const src = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
-  const announce = src.slice(src.indexOf('const announceTool = (id, name) => {'), src.indexOf('const settleTool = '))
-  assert.ok(announce.indexOf("turnTools.push(name.replace(/^mcp__/, ''))") > 0, 'recorded in announceTool')
-  assert.ok(announce.indexOf("turnTools.push(") < announce.indexOf('if (decideTool(name))'), 'before the permission decision, so a refused or failing call is recorded too')
+  assert.match(src, /createToolBadge\(\{\n\s+decideTool,\n\s+show: [^\n]+\n\s+called: \(name\) => turnTools\.push\(name\),/)
+  const tools = []
+  const badge = createToolBadge({
+    called: (name) => tools.push(name),
+    decideTool: () => {
+      assert.deepEqual(tools, ['jarvis_vse_zakazy__vz_detail'])
+      return false
+    },
+    show: () => assert.fail('refused tool shown'),
+  })
+  badge.announceTool('id', 'mcp__jarvis_vse_zakazy__vz_detail')
+  badge.settleTool('id', true)
+  assert.equal(vzTurnKeep(tools).personal, true)
+  assert.match(src, /announceTool\(ev\.content_block\.id, ev\.content_block\.name\)/)
+  assert.match(src, /announceTool\(block\.id, block\.name\)/)
   assert.equal((src.match(/announceTool\(/g) ?? []).length, 2, 'called from the stream path and the whole-message path, nowhere else')
 })
 
@@ -222,7 +236,7 @@ test('four cases: vz_detail turn · its follow-up · an independent session · a
   const C = 'TEST_CLIENT_MARKER_731'
   const P = 'TEST_PHONE_MARKER_842'
   const VZT = 'jarvis_vse_zakazy__vz_detail'
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-vzcases-'))
+  const dir = mkdtempSync(join(process.cwd(), 'jarvis-vzcases-'))
   const kb = openKnowledge({ dir })
   const mem = createMemory(kb)
   const queued = []
@@ -286,7 +300,7 @@ async function turnBench() {
   const { propose } = await import('../bridge/learn.mjs')
   const { createPending, offerRemember, step } = await import('../bridge/memoryCapture.mjs')
   const { trialRun } = await import('../bridge/vzPrivacy.mjs')
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-vzbuf-'))
+  const dir = mkdtempSync(join(process.cwd(), 'jarvis-vzbuf-'))
   const kb = openKnowledge({ dir })
   const mem = createMemory(kb)
   const deps = { kb, mem }
@@ -383,7 +397,7 @@ test('an ordinary session as before: the words are written at the end of the tur
 
 test("trialRun: what it writes goes back; the modules' own transactions nest inside it and still commit outside it", async () => {
   const { trialRun } = await import('../bridge/vzPrivacy.mjs')
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-vztrial-'))
+  const dir = mkdtempSync(join(process.cwd(), 'jarvis-vztrial-'))
   const kb = openKnowledge({ dir })
   const mem = createMemory(kb)
   try {
@@ -437,7 +451,7 @@ test('trialRun under exceptions: a nested tx that fails, a trial that fails — 
   const { trialRun } = await import('../bridge/vzPrivacy.mjs')
   const { DB } = await import('../bridge/knowledge.mjs')
   const X = 'TEST_TRIAL_EXCEPTION_MARKER'
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-vztx-'))
+  const dir = mkdtempSync(join(process.cwd(), 'jarvis-vztx-'))
   const kb = openKnowledge({ dir })
   const mem = createMemory(kb)
   const db = kb[DB]

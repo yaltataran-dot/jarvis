@@ -42,6 +42,8 @@ export const BRIDGE_FRAMES = Object.freeze({
   UI: 'ui',
   /** The one request the bridge makes of the page; answered with `reply`. */
   CAPTURE: 'capture',
+  /** Open, move, or close the page's control panel and report the result. */
+  PANEL_CONTROL: 'panel_control',
   PONG: 'pong',
   /** A background agent job has finished: `{id, text}` for the page to say in the next quiet moment. */
   NOTICE: 'notice',
@@ -55,6 +57,8 @@ export const ERROR_KINDS = Object.freeze({
   RATE: 'rate',
   /** Trouble outside JARVIS: the network, a VPN, the service. */
   SERVICE: 'service',
+  /** The model is stopped, held, or unavailable. */
+  UNAVAILABLE: 'unavailable',
 })
 
 /** Messages the bridge sends on `/stt-stream` (`t`). */

@@ -2,9 +2,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { BRIDGE_FRAMES, ERROR_KINDS, PAGE_CLOSE_RANGE, PAGE_FRAMES, STT_CLOSE, STT_MESSAGES } from '../shared/protocol.mjs'
-// @ts-expect-error — a plain .mjs module of the bridge, without type declarations
-import { slim } from '../bridge/deepgramProxy.mjs'
-import { CLOSE_AUDIO_BLOCKED, CLOSE_AUDIO_STALLED, CLOSE_CAPTURE_FAILED, CLOSE_WORKLET_STALLED, createDeepgramParser } from '../src/lib/deepgramVoice.ts'
 import type { ScribeHooks } from '../src/lib/scribeVoice.ts'
 
 /**
@@ -24,12 +21,12 @@ const sorted = (s: Iterable<string>) => [...s].sort()
 const all = (src: string, re: RegExp) => new Set([...src.matchAll(re)].map((m) => m[1]))
 
 test('the contract carries exactly the values that were on the wire', () => {
-  assert.deepEqual({ ...PAGE_FRAMES }, { ASK: 'ask', INTERRUPT: 'interrupt', REPLY: 'reply', RESUME: 'resume', PING: 'ping', TRACE: 'trace' })
+  assert.deepEqual({ ...PAGE_FRAMES }, { ASK: 'ask', INTERRUPT: 'interrupt', REPLY: 'reply', RESUME: 'resume', PING: 'ping', TRACE: 'trace', NOTICE_ACK: 'notice_ack' })
   assert.deepEqual({ ...BRIDGE_FRAMES }, {
     READY: 'ready', SESSION: 'session', RESUMED: 'resumed', TEXT: 'text', TOOL: 'tool', EFFORT: 'effort', DONE: 'done',
-    ERROR: 'error', RETRY: 'retry', PANEL: 'panel', BLADE: 'blade', UI: 'ui', CAPTURE: 'capture', PONG: 'pong',
+    ERROR: 'error', RETRY: 'retry', PANEL: 'panel', BLADE: 'blade', UI: 'ui', CAPTURE: 'capture', PANEL_CONTROL: 'panel_control', PONG: 'pong', NOTICE: 'notice', NOTICE_DONE: 'notice_done',
   })
-  assert.deepEqual({ ...ERROR_KINDS }, { RATE: 'rate', SERVICE: 'service' })
+  assert.deepEqual({ ...ERROR_KINDS }, { RATE: 'rate', SERVICE: 'service', UNAVAILABLE: 'unavailable' })
   assert.deepEqual({ ...STT_MESSAGES }, { READY: 'ready', RESULT: 'r', UTTERANCE_END: 'u', ERROR: 'err' })
   assert.deepEqual({ ...STT_CLOSE }, {
     NORMAL: 1000, TOO_LARGE: 1009, CLIENT_ERROR: 1011, SESSION_LIMIT: 4000, REPLACED: 4001, AUDIO_BLOCKED: 4010,
@@ -60,72 +57,66 @@ const pageRequests = read('../bridge/pageRequests.mjs')
 // frame for a question no login takes (noLoginFrame, failures.mjs).
 const turnResult = read('../bridge/turnResult.mjs')
 const failures = read('../bridge/failures.mjs')
-// The SDK stream turned into frames (sessionStream.mjs, built per socket in server.mjs with its send).
-const sessionStream = read('../bridge/sessionStream.mjs')
-// What goes into the session: the question as the SDK's input, and the effort frame (sessionInput.mjs).
-const sessionInput = read('../bridge/sessionInput.mjs')
-// The page's frames, read and answered on each socket (pageFrames.mjs, built per socket in server.mjs with its send).
-const pageFrames = read('../bridge/pageFrames.mjs')
-// The HUD's own servers on each connection draw panels, blades and the interface (sessionServers.mjs).
-const sessionServers = read('../bridge/sessionServers.mjs')
-const pageBridge = read('../src/lib/bridge.ts')
-const pageResume = read('../src/lib/resume.ts')
+const notices = read('../bridge/agentNotices.mjs')
+const controlPanel = read('../bridge/controlPanel.mjs')
+const pageBridge = () => read('../src/lib/bridge.ts')
+const pageResume = () => read('../src/lib/resume.ts')
 
 test('the bridge sends exactly the bridge frames of the contract', () => {
-  // `type: 'user'` is the Agent SDK's input message, not a frame; `subtype:` is not `type:`.
-  const sent = all(server, /(?<![A-Za-z_])type: '([a-z_]+)'/g)
+  const frames = /(?<![A-Za-z_])type: '([a-z_]+)'/g
+  const sent = all(server + turns + turnResult + failures + notices, frames)
+  assert.equal(server.match(/(?<![A-Za-z_])type: 'user'/g)?.length, 1)
+  assert.match(server, /yield \{\n\s+type: 'user',\n\s+message: \{ role: 'user', content: /)
   sent.delete('user')
-  for (const t of all(turns + turnResult + failures + sessionServers + sessionStream + pageFrames, /(?<![A-Za-z_])type: '([a-z_]+)'/g)) sent.add(t)
-  assert.match(server, /const pump = createSessionStream\(\{\n\s+s,\n\s+turns,\n\s+send,\n\s+sendTurn,\n/, "the stream sends with the socket's send and the turn's")
-  // Its `type: 'user'` is the SDK's input message, as in server.mjs before it moved; one, and only that.
-  const input = all(sessionInput, /(?<![A-Za-z_])type: '([a-z_]+)'/g)
-  assert.equal(sessionInput.match(/(?<![A-Za-z_])type: 'user'/g)?.length, 1)
-  assert.match(sessionInput, /yield \{\n\s+type: 'user',\n\s+message: \{ role: 'user', content: /)
-  input.delete('user')
-  for (const t of input) sent.add(t)
-  assert.match(server, /const userMessages = createSessionInput\(\{\n\s+s,\n\s+sendTurn,\n/, "the input sends with the turn's send")
-  // The bridge's one request of the page goes out through ask(kind) (pageRequests.mjs, built per
-  // socket in server.mjs), from the camera tool.
-  for (const t of all(vision, /ask\(\s*'([a-z_]+)'/g)) sent.add(t)
-  assert.equal(all(pageRequests, /(?<![A-Za-z_])type: '([a-z_]+)'/g).size, 0, 'pageRequests sends no frame of its own')
-  assert.match(pageRequests, /send\(\{ type: kind, id, \.\.\.args \}\)/, 'ask(kind) sends the kind as the frame type')
-  assert.match(server, /const \{ ask, reply: replied \} = createPageRequests\(\{ socket, send \}\)/)
-  assert.match(sessionServers, /jarvis_eyes: visionServer\(ask\)/)
-  assert.match(server, /mcpServers: sessionServers\(\{[^}]*\n\s+ask,\n/)
+  assert.match(server, /settled = \{ action: 'deferred', type: 'remember',/)
+  sent.delete('remember')
+  for (const t of all(vision + controlPanel, /ask\(\s*'([a-z_]+)'/g)) sent.add(t)
+  assert.equal(all(pageRequests, frames).size, 0)
+  assert.match(pageRequests, /send\(\{ type: kind, id, \.\.\.args \}\)/)
+  assert.match(server, /const \{ ask, reply \} = createPageRequests\(\{ socket, send \}\)/)
+  assert.match(server, /jarvis_eyes: visionServer\(ask\)/)
+  assert.match(server, /jarvis_panel: controlPanelServer\(ask\)/)
+  assert.match(server, /AGENT_NOTICES\?\.attach\(socket\)/)
   assert.deepEqual(sorted(sent), sorted(values(BRIDGE_FRAMES) as Set<string>))
 })
 
 test('the bridge reads exactly the page frames of the contract', () => {
-  // Every page frame is read in pageFrames.mjs, on every message of the socket; server.mjs reads none itself.
-  assert.deepEqual(sorted(all(pageFrames, /msg\.type === '([a-z_]+)'/g)), sorted(values(PAGE_FRAMES) as Set<string>))
-  assert.equal(all(server, /msg\.type === '([a-z_]+)'/g).size, 0)
-  assert.match(server, /socket\.on\(\n\s+'message',\n\s+createPageFrames\(\{\n\s+s,\n\s+send,\n/)
+  const handler = /socket\.on\('message', \(raw\) => \{([^]*?)\n {2}\}\)/.exec(server)
+  assert.ok(handler)
+  assert.deepEqual(sorted(all(handler[1], /msg\.type === '([a-z_]+)'/g)), sorted(values(PAGE_FRAMES) as Set<string>))
 })
 
 test('the page sends exactly the page frames of the contract', () => {
-  const sent = all(pageBridge + pageResume, /\{ type: '([a-z_]+)'/g)
+  const sent = all(pageBridge() + pageResume(), /\{ type: '([a-z_]+)'/g)
   assert.deepEqual(sorted(sent), sorted(values(PAGE_FRAMES) as Set<string>))
 })
 
 test('the page reads every bridge frame of the contract, and nothing else', () => {
-  const readByPage = all(pageBridge, /msg\.type === '([a-z_]+)'/g)
-  for (const t of all(pageBridge, /case '([a-z_]+)':/g)) readByPage.add(t)
+  const readByPage = all(pageBridge(), /msg\.type === '([a-z_]+)'/g)
+  for (const t of all(pageBridge(), /case '([a-z_]+)':/g)) readByPage.add(t)
   assert.deepEqual(sorted(readByPage), sorted(values(BRIDGE_FRAMES) as Set<string>))
   // And the compiler holds it there: the page's frame type takes the contract's names.
-  assert.match(pageBridge, /type Frame = BridgeFrame/)
-  assert.match(read('../shared/protocol.d.mts'), /type\?: BridgeFrameType/)
+  assert.match(pageBridge(), /type Frame = BridgeFrame/)
+  assert.match(read('../shared/protocol.d.mts'), /type\?: Exclude<BridgeFrameType, 'panel_control'>/)
 })
 
 test('error kinds: the bridge sends only the contract kinds, and the page reads exactly them', () => {
-  const sent = all(server + turns + turnResult + failures + sessionStream + pageFrames, /kind: '(rate|service|[a-z]+)'(?=[,\s}])/g)
-  for (const k of ['ok', 'failed', 'config', 'cancelled']) sent.delete(k) // internal outcome kinds, not error frames
+  const sent = all(server + turns + turnResult + failures, /kind: '(rate|service|[a-z]+)'(?=[,\s}])/g)
+  for (const k of ['ok', 'failed', 'config', 'cancelled', 'request', 'result', 'status', 'error', 'markup']) sent.delete(k) // internal outcome kinds, not error frames
   assert.deepEqual(sorted(sent), sorted(values(ERROR_KINDS) as Set<string>))
-  assert.match(pageBridge, /msg\.kind === 'rate' \|\| msg\.kind === 'service'/)
+  assert.match(pageBridge(), /msg\.kind === 'rate'/)
+  assert.match(pageBridge(), /msg\.kind === 'service'/)
+  // The page can use the user-facing message for unavailable without special handling.
+  const handled = all(pageBridge(), /msg\.kind === '([a-z]+)'/g)
+  for (const kind of handled) assert.ok(values(ERROR_KINDS).has(kind), kind)
 })
 
 // -- the recognition socket --------------------------------------------------------
 
-test("what the bridge's proxy makes of Deepgram is what the page's parser reads", () => {
+test("what the bridge's proxy makes of Deepgram is what the page's parser reads", async () => {
+  const { createDeepgramParser } = await import('../src/lib/deepgramVoice.ts')
+  // @ts-expect-error — a plain .mjs module of the bridge, without type declarations
+  const { slim } = await import('../bridge/deepgramProxy.mjs')
   const log: string[] = []
   const hooks: ScribeHooks = {
     onStarted: () => void log.push('started'),
@@ -152,14 +143,18 @@ test("what the bridge's proxy makes of Deepgram is what the page's parser reads"
   for (const t of all(read('../src/lib/deepgramVoice.ts'), /m\.t === '([a-z]+)'/g)) assert.ok(values(STT_MESSAGES).has(t), `the page reads '${t}' from the contract`)
 })
 
-test('close codes: the page closes with the contract codes, inside the page range; the bridge names every code from the contract', () => {
+test('close codes: the page closes with the contract codes, inside the page range; the bridge names every code from the contract', async () => {
+  const { CLOSE_AUDIO_BLOCKED, CLOSE_AUDIO_STALLED, CLOSE_CAPTURE_FAILED, CLOSE_WORKLET_STALLED } = await import('../src/lib/deepgramVoice.ts')
   assert.deepEqual([CLOSE_AUDIO_BLOCKED, CLOSE_CAPTURE_FAILED, CLOSE_WORKLET_STALLED, CLOSE_AUDIO_STALLED], [4010, 4011, 4012, 4013])
   for (const c of [CLOSE_AUDIO_BLOCKED, CLOSE_CAPTURE_FAILED, CLOSE_WORKLET_STALLED, CLOSE_AUDIO_STALLED]) {
     assert.ok(c >= PAGE_CLOSE_RANGE.MIN && c <= PAGE_CLOSE_RANGE.MAX, `${c} is a page reason the bridge logs as given`)
   }
   const proxy = read('../bridge/deepgramProxy.mjs')
   assert.doesNotMatch(proxy, /(end|close)\(\d{4}/, 'no bare close code left in the proxy')
-  for (const name of all(proxy, /STT_CLOSE\.([A-Z_]+)/g)) assert.ok(name in STT_CLOSE, name)
+  const used = all(proxy, /STT_CLOSE\.([A-Z_]+)/g)
+  assert.deepEqual(sorted(used), sorted(Object.keys(STT_CLOSE).filter((name) =>
+    !['AUDIO_BLOCKED', 'CAPTURE_FAILED', 'WORKLET_STALLED', 'AUDIO_STALLED'].includes(name))))
+  assert.match(proxy, /code >= PAGE_CLOSE_RANGE\.MIN && code <= PAGE_CLOSE_RANGE\.MAX/)
   assert.doesNotMatch(read('../src/lib/deepgramVoice.ts'), /close\(\d{4}\)/, 'no bare close code left in the page')
 })
 

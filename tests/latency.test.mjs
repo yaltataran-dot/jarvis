@@ -1,13 +1,23 @@
+import { loadSource, sourceBetween } from './serverSource.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { latNew, latencyLine, ms } from '../bridge/latency.mjs'
+const source = sourceBetween('  let lat = null', '  const { announceTool')
+const { latNew, ms } = loadSource(source, '{ latNew, ms }')
+
+function latencyLine(record, outcome, end) {
+  const lines = []
+  const report = loadSource(source, '(record, outcome) => { lat = record; latReport(outcome); latReport(outcome) }', {
+    performance: { now: () => end },
+    console: { log: (line) => lines.push(line) },
+  })
+  report(record, outcome)
+  assert.equal(lines.length, 1)
+  return lines[0]
+}
 
 /**
- * The `[latency]` line (bridge/latency.mjs), moved out of server.mjs unchanged.
- * Written after the move: the line is printed only at the end of a model turn,
- * which a running bridge in DRY mode never has. The expected lines are worked
- * out by hand from the format as it was.
+ * The active latency reporter on a controlled clock.
  */
 
 test('a full turn: every stage, rounded to whole milliseconds, the id cut to 12 characters', () => {
@@ -37,17 +47,15 @@ test('latNew: a fresh record on the monotonic clock, nothing else started', () =
   const before = performance.now()
   const lat = latNew('q')
   assert.ok(lat.recv >= before && lat.recv <= performance.now())
-  assert.deepEqual({ ...lat, recv: 0, tools: null }, { id: 'q', effort: null, recv: 0, start: 0, sent: 0, first: 0, text: 0, tools: null, toolMs: 0, toolCount: 0 })
+  assert.deepEqual({ ...lat, recv: 0, tools: null }, { id: 'q', page: null, effort: null, recv: 0, start: 0, sent: 0, first: 0, text: 0, tools: null, toolMs: 0, toolCount: 0 })
   assert.ok(lat.tools instanceof Map && lat.tools.size === 0)
   assert.notEqual(latNew('q').tools, lat.tools, 'its own map each time')
 })
 
 test('server.mjs keeps the record and prints the line once per turn', () => {
   const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(server, /const latReport = \(outcome\) => \{\n {4}if \(!s\.lat\) return\n {4}const end = performance\.now\(\)\n {4}console\.log\(latencyLine\(s\.lat, outcome, end\)\)\n {4}s\.lat = null\n {2}\}/)
-  // Started where the page's question is handed to the turn queue (pageFrames.mjs).
-  const frames = readFileSync(new URL('../bridge/pageFrames.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(frames, /turns\.ask\(id, \{ text: msg\.text, asides: asidesFrom\(msg\.asides\), lat: latNew\(id\) \}\)/)
-  assert.equal(frames.match(/latNew\(/g)?.length, 1)
-  assert.doesNotMatch(server, /latNew\(/)
+  assert.match(server, /turns\.ask\(id, \{ text: msg\.text, asides: asidesFrom\(msg\.asides\), lat: latNew\(id, msg\.timing && typeof msg\.timing === 'object' \? msg\.timing : null\) \}\)/)
+  assert.equal(server.match(/latNew\(/g)?.length, 1)
+  assert.equal(latencyLine({ id: 1, page: { hold: '12', route: 'invalid' }, recv: 100, toolMs: 0, toolCount: 0 }, 'ok', 200),
+    '[latency] ask=1 ok effort=- hold=12ms route=0ms queue=-ms prep=-ms model-first=-ms first-text=-ms tools=0(0ms) total=100ms')
 })
