@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, posix } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import { CHECKS, Refusal, createComputer, isSecretName, redact, resolveSafe, summariseCheck } from '../bridge/computer.mjs'
 
 // A scratch project, and a folder beside it that must stay out of reach.
@@ -206,24 +206,42 @@ function fakeSpawn({ output = '', code = 0, delay = 5 } = {}) {
   return { spawn, calls }
 }
 
-const onWindows = process.platform === 'win32'
-
-test('an approved application opens with its fixed executable and no shell', { skip: !onWindows }, async () => {
+async function windowsPc(executable) {
   const f = fakeSpawn()
-  const r = await pc({ spawn: f.spawn, platform: 'win32' }).openApp('notepad')
+  let create = createComputer
+  if (process.platform !== 'win32') {
+    const systemRoot = join(base, 'Windows')
+    const exe = join(systemRoot, 'System32', executable)
+    mkdirSync(dirname(exe), { recursive: true })
+    writeFileSync(exe, '')
+    // The executable allowlist captures SystemRoot at module load.
+    const previous = process.env.SystemRoot
+    process.env.SystemRoot = systemRoot
+    try {
+      ;({ createComputer: create } = await import(`../bridge/computer.mjs?${executable}`))
+    } finally {
+      if (previous === undefined) delete process.env.SystemRoot
+      else process.env.SystemRoot = previous
+    }
+  }
+  return { c: create({ roots: [root], spawn: f.spawn, platform: 'win32', now: () => 0 }), calls: f.calls }
+}
+
+test('an approved application opens with its fixed executable and no shell', async () => {
+  const { c, calls } = await windowsPc('notepad.exe')
+  const r = await c.openApp('notepad')
   assert.equal(r.already, false)
-  assert.match(f.calls[0].cmd, /notepad\.exe$/i)
-  assert.deepEqual(f.calls[0].args, [])
-  assert.equal(f.calls[0].opts.shell, false)
+  assert.match(calls[0].cmd, /notepad\.exe$/i)
+  assert.deepEqual(calls[0].args, [])
+  assert.equal(calls[0].opts.shell, false)
 })
 
-test('the same application asked for twice opens once', { skip: !onWindows }, async () => {
-  const f = fakeSpawn()
-  const c = pc({ spawn: f.spawn, platform: 'win32' })
+test('the same application asked for twice opens once', async () => {
+  const { c, calls } = await windowsPc('calc.exe')
   await c.openApp('calculator')
   const again = await c.openApp('calculator')
   assert.equal(again.already, true)
-  assert.equal(f.calls.length, 1)
+  assert.equal(calls.length, 1)
 })
 
 test('anything not on the list cannot be opened', async () => {

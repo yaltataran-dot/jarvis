@@ -1,16 +1,13 @@
+import { loadSource, sourceBetween, serverSource } from './serverSource.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { createSessionInput } from '../bridge/sessionInput.mjs'
-import { createSocketState } from '../bridge/socketState.mjs'
+import { createInbox } from '../bridge/inbox.mjs'
 import { effortFor } from '../bridge/effort.mjs'
-import { formatAsides, withAside } from '../bridge/turnText.mjs'
+import { createAsideLedger, formatAsides, withAside } from '../bridge/turnText.mjs'
 import { asksToSee } from '../bridge/visual.mjs'
 
 /**
- * What goes into one socket's session (bridge/sessionInput.mjs), moved out of
- * server.mjs unchanged, on a stand-in session and Chrome check. The same code
- * through the real connection handler: tests/sessionCore.test.mjs.
+ * The active input generator with a stand-in SDK session and Chrome check.
  */
 
 const NOTE_RU = '\n\n(Служебно, не озвучивать: браузер пользователя сейчас недоступен — chrome_* не вызывай, для фактов используй WebSearch.)'
@@ -18,24 +15,36 @@ const NOTE_EN = "\n\n(System note, not to be spoken: the user's browser is unava
 
 /** A socket's state with a stand-in session, and the input built on it; `log` records effort changes and frames in order. */
 function rig({ routeEffort = true, lang = 'ru', chrome = async () => true, apply = async () => {} } = {}) {
-  const s = createSocketState({ effort: 'medium', account: 'primary' })
   const log = []
-  s.session = {
+  const session = {
     applyFlagSettings: async (o) => {
       log.push(['apply', o.effortLevel])
       await apply(o)
     },
   }
-  const userMessages = createSessionInput({
-    s,
-    sendTurn: (f) => log.push(['frame', f]),
-    knowledge: { kb: null },
-    lang,
-    routeEffort,
-    trace: false,
-    chromeAvailable: chrome,
-  })
-  return { s, log, it: userMessages(s.chan) }
+  const chan = createInbox()
+  const asideLedger = createAsideLedger()
+  const s = loadSource(
+    'let closed = false, sessionEffort = "medium", turnMayShow = false, lat = null\n' +
+      sourceBetween('  const tuneFor =', '  const send ='),
+    `{
+      chan, asideLedger, userMessages,
+      set closed(value) { closed = value },
+      get sessionEffort() { return sessionEffort },
+      set sessionEffort(value) { sessionEffort = value },
+      get lat() { return lat }, set lat(value) { lat = value },
+      get turnMayShow() { return turnMayShow },
+    }`,
+    {
+      chan, asideLedger, session, effortFor, asksToSee, formatAsides, withAside,
+      sendTurn: (f) => log.push(['frame', f]),
+      KNOWLEDGE: { kb: null }, LANG: lang, ROUTE_EFFORT: routeEffort, TRACE: false,
+      chromeAvailable: chrome, TEST_AGENT: false, MEMORY: null, USER_FACTS: null,
+      projectFor: () => 'jarvis', notesFor: () => ({ notes: [], ms: 0 }),
+      formatNotes: () => null, selfNote: () => null, userFactNote: () => null,
+    },
+  )
+  return { s, log, it: s.userMessages(chan, async () => '') }
 }
 
 const user = (content) => ({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null })
@@ -136,14 +145,10 @@ test('it ends with its inbox or its socket, and a waiting read ends on the close
   assert.deepEqual(waiting.log, [])
 })
 
-test('server.mjs builds it per connection with the bridge\'s values and opens each session on the socket\'s inbox', () => {
-  const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(
-    server,
-    /const userMessages = createSessionInput\(\{\n {4}s,\n {4}sendTurn,\n {4}knowledge: KNOWLEDGE,\n {4}lang: LANG,\n {4}routeEffort: ROUTE_EFFORT,\n {4}trace: TRACE,\n {4}chromeAvailable,\n {2}\}\)/,
-  )
-  assert.equal(server.match(/createSessionInput\(/g)?.length, 1)
-  assert.match(server, /prompt: userMessages\(s\.chan\),/)
-  assert.ok(server.indexOf('const userMessages = createSessionInput(') < server.indexOf('} = createSessionLifecycle({'), 'made before the lifecycle that opens sessions on it')
-  assert.doesNotMatch(server, /tuneFor|browserNote|async function\* userMessages/)
+test('server.mjs binds each session to its inbox and refreshes inventory before yielding', () => {
+  const opening = sourceBetween('  const openSession =', '  let sessionInventory')
+  assert.match(opening, /prompt: userMessages\(chan, async \(\) => \{/)
+  assert.match(opening, /LIVE_REGISTRY\.refresh\(\)/)
+  assert.equal(opening.match(/prompt: userMessages\(/g)?.length, 1)
+  assert.match(serverSource, /wss\.on\('connection',[\s\S]*?let chan = createInbox\(\)/)
 })
