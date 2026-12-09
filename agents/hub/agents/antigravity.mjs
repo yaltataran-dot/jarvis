@@ -16,14 +16,16 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { AUTH_RE, LIMIT_RE } from './limits.mjs'
+import { HIDDEN_FROM_HELPERS } from './codex.mjs'
 
 const HOME = process.env.AGY_AGENT_HOME || './data/agents/agy'
 const BIN = process.env.AGY_BIN || 'agy'
 const BWRAP = process.env.AGY_BWRAP || './agents/runtime/bwrap-bin/bwrap'
-/** What a task never sees: the hub's data and Codex's sign-in (all of ./data/agents but its own HOME), local sockets. */
-const HIDDEN = (process.env.AGY_HIDDEN || './data/agents,./run,/run/yug-orch,./run').split(',').filter(Boolean)
+/** What a task never sees: the hub's data and Codex's sign-in (all of /var, /opt and other projects but its own HOME and task folder), local sockets. */
+// The same trees Codex never sees, except all of /run: this CLI needs the network, and name resolution lives there.
+const HIDDEN = (process.env.AGY_HIDDEN || [...HIDDEN_FROM_HELPERS.filter((p) => p !== '/run'), './run', '/run/yug-orch', './run'].join(',')).split(',').filter(Boolean)
 const TIMEOUT_MS = Number(process.env.AGY_TASK_TIMEOUT_MS || 1_200_000)
 const MODEL = process.env.AGY_MODEL || ''
 /** One argument of the command line holds at most 128 KiB. */
@@ -41,6 +43,8 @@ function command(work, args) {
     '--die-with-parent', '--unshare-ipc', '--new-session',
     '--ro-bind', '/', '/', '--dev', '/dev', '--ro-bind', '/proc', '/proc', '--tmpfs', '/tmp',
     ...hide,
+    // the CLI itself lives in a hidden tree: only its own folder comes back, read-only
+    '--ro-bind-try', dirname(BIN), dirname(BIN),
     '--bind', HOME, HOME,
     '--bind', work, work,
     '--chdir', work,

@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { handOffText, recoverJob } from '../jobQueue.mjs'
 import { memoryPackOf, memoryRefsOf } from '../jobMemory.mjs'
 
 test('only well-formed memory refs are kept, at most ten', () => {
@@ -15,12 +16,13 @@ test('the pack is text, without control characters, within the task limit', () =
   assert.equal(memoryPackOf({ text: 'x' }), '')
 })
 
-async function dotFixture(t, memoryPack) {
+async function dotFixture(t, memoryPack, prepare = () => {}) {
   const { createDot } = await import('../agents/dot.mjs')
   const data = mkdtempSync('/tmp/jarvis-dot-')
   t.after(() => rmSync(data, { recursive: true, force: true }))
   const dot = createDot({ data, socket: join(data, 'hub.sock'), token: 'a'.repeat(64), probe: true, log: () => {} })
   const job = { id: 'j-20261208-000000', agent: 'dot', type: 'text', task: 'Research task', memoryPack }
+  prepare(job, dot.agent)
   const finished = dot.agent.run({ job }, { onChild: (child) => t.after(() => child.kill()) }).then((result) => {
     // Model the hub's completion so MCP can acknowledge the stored receipt.
     job.dotReceipt = result.receipt
@@ -38,7 +40,7 @@ async function dotFixture(t, memoryPack) {
     }, () => job, () => false, true)
     return { ...JSON.parse(rpc.result.content[0].text), isError: rpc.result.isError }
   }
-  assert.equal(job.acceptedAt, undefined)
+  assert.equal(job.acceptedAt ?? null, null)
   const claimed = await call('get_job')
   assert.ok(Number.isFinite(Date.parse(job.acceptedAt)))
   assert.equal(claimed.claimed, true)
@@ -101,4 +103,22 @@ test('an unclaimed Dot delivery times out before its result timeout', async (t) 
   assert.equal(result.kind, 'timeout')
   assert.match(result.error, /не принял/)
   assert.equal(job.acceptedAt, undefined)
+})
+
+test('a requeued Dot delivery claims the same job with only its backup memory', async (t) => {
+  const at = new Date().toISOString()
+  const { claimed, submit, finished } = await dotFixture(t, 'GPT-only context', (job, agent) => {
+    Object.assign(job, { agent: 'gpt', backupMemoryPack: 'Dot backup context', items: [{ status: 'running' }] })
+    assert.equal(handOffText(job, agent, at, 'transport', 'Connection interrupted'), true)
+    Object.assign(job, { status: 'running', startedAt: at })
+    recoverJob(job, at, () => null)
+    assert.equal(job.status, 'queued')
+    assert.equal(job.agent, 'dot')
+    Object.assign(job, { status: 'running', startedAt: at })
+  })
+  assert.equal(claimed.job_id, 'j-20261208-000000')
+  assert.match(claimed.context, /Dot backup context/)
+  assert.doesNotMatch(claimed.context, /GPT-only context/)
+  assert.deepEqual(await submit(), { accepted: true, isError: false })
+  assert.equal((await finished).ok, true)
 })

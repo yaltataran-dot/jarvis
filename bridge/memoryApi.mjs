@@ -2,12 +2,14 @@
 import { createHash } from 'node:crypto'
 import { isSecretName } from './computer.mjs'
 import { hasCredential, inspect } from './contentGuard.mjs'
+import { dotVisible, redactDotRecord } from './dotGate.mjs'
 import { DB, LIMITS, PROJECTS, KnowledgeError, ftsQuery } from './knowledge.mjs'
 import { signatureOf } from './memoryText.mjs'
 import { isVzPersonalTurn } from './vzPrivacy.mjs'
 
 const leadProjects = ['jarvis', 'tech', 'helpers', 'yug-transfer']
 const agentProjects = ['tech', 'helpers', 'yug-transfer']
+const externalAgents = new Set(['dot', 'chatgpt'])
 const principal = (id, role, read = [], write = [], confirm = [], actFor = []) =>
   Object.freeze({ id, role, read: Object.freeze([...read]), write: Object.freeze([...write]),
     confirm: Object.freeze([...confirm]), actFor: Object.freeze([...actFor]) })
@@ -16,9 +18,9 @@ export const DEFAULT_PRINCIPALS = Object.freeze([
   principal('owner', 'owner', PROJECTS, PROJECTS, PROJECTS),
   principal('claude', 'lead', leadProjects, leadProjects, ['tech', 'helpers']),
   ...['codex', 'qwen', 'gpt'].map((id) => principal(id, 'agent', leadProjects, agentProjects)),
-  principal('dot', 'agent', ['tech', 'helpers'], ['tech', 'helpers']),
+  ...[...externalAgents].map((id) => principal(id, 'agent', agentProjects, agentProjects)),
   ...['instagram', 'yug-dev'].map((id) => principal(id, 'agent', ['yug-transfer'], ['yug-transfer'])),
-  principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity', 'dot']),
+  principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity', 'dot', 'chatgpt']),
 ])
 
 // Solutions are question/answer records; recommendations are notes until reviewed.
@@ -92,8 +94,20 @@ function guardSubmission(input, owner) {
   return [...reasons]
 }
 
+function redactDotValue(value) {
+  if (typeof value === 'string') return redactDotRecord(value)
+  if (Array.isArray(value)) return value.map(redactDotValue)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([name, field]) => [name, redactDotValue(field)]))
+  }
+  return value
+}
+
 function collectItem(who, item, items, withheld) {
-  if (who.role !== 'owner' && Object.values(item).flat().some((value) => typeof value === 'string' && !inspect(value).ok)) {
+  if (externalAgents.has(who.id)) {
+    if (!dotVisible(item)) withheld.push([item.target, item.id])
+    else items.push(redactDotValue(item))
+  } else if (who.role !== 'owner' && Object.values(item).flat().some((value) => typeof value === 'string' && !inspect(value).ok)) {
     withheld.push([item.target, item.id])
   } else {
     items.push(item)
@@ -177,6 +191,8 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
     const max = Math.min(limit, 10)
     const items = []
     const withheld = []
+    const external = externalAgents.has(who.id)
+    const externalTransfer = external && project === 'yug-transfer'
     const filters = {
       knowledge: `t.status = 'active' AND t.confidence = 'verified' AND t.provenance IN ('user-explicit','user-confirmed')
         AND (t.expires_at IS NULL OR t.expires_at > ?)${rulesOnly(who, project) ? " AND t.kind = 'rule'" : ''}`,
@@ -188,17 +204,21 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
       // Every kind competes on relevance (bm25): a task about a procedure gets the skill, not the first table's rows.
       const found = []
       for (const [target, table] of tables) {
-        if (rulesOnly(who, project) && target !== 'knowledge') break
+        if ((externalTransfer || rulesOnly(who, project)) && target !== 'knowledge') break
+        const scope = externalTransfer ? "(t.project = ? OR (t.project = 'shared' AND t.topic = 'цены'))" : 't.project = ?'
+        const metadata = external ? ', t.source, t.evidence, t.task_ref' : ''
         const rows = db.prepare(`
-          SELECT t.id, bm25(${table}_fts) AS score FROM ${table}_fts JOIN ${table} t ON t.id = ${table}_fts.rowid
-          WHERE ${table}_fts MATCH ? AND t.project = ? AND ${filters[target]}
+          SELECT t.id${metadata}, bm25(${table}_fts) AS score FROM ${table}_fts JOIN ${table} t ON t.id = ${table}_fts.rowid
+          WHERE ${table}_fts MATCH ? AND ${scope} AND ${filters[target]}
           ORDER BY score, t.id
         `).iterate(query, project, ...(target === 'knowledge' ? [now().toISOString()] : []))
         // A withheld match leaves room for the next eligible result of the same kind.
         let kept = 0
-        for (const { id, score } of rows) {
+        for (const { id, score, source, evidence, task_ref: taskRef } of rows) {
           const before = items.length
-          collectItem(who, { ...stores[target].get(id), target }, items, withheld)
+          const item = { ...stores[target].get(id), target }
+          if (external) Object.assign(item, { source, evidence, taskRef })
+          collectItem(who, item, items, withheld)
           if (items.length > before) {
             found.push({ item: items.pop(), score })
             if (++kept === max) break

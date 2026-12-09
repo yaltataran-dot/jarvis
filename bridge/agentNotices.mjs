@@ -16,7 +16,7 @@ import { join } from 'node:path'
  * pages or to this process.
  */
 
-const AGENT_NAMES = { codex: 'Codex', claude: 'Claude', gpt: 'GPT' }
+const AGENT_NAMES = { codex: 'Codex', claude: 'Claude', gpt: 'GPT', chatgpt: 'ChatGPT', dot: 'Дот' }
 
 /** A helper's summary as it can be said aloud (owner TZ §18): no source links, no addresses with paths, no markup. */
 export function speakable(value) {

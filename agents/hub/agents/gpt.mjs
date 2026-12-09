@@ -320,6 +320,8 @@ export const gpt = {
         child.stderr.on('data', (d) => {
           if (err.length < 200_000) err += d
         })
+        // a program that dies before reading its task must not take the hub with it (EPIPE)
+        child.stdin.on('error', () => {})
         child.stdin.end(task.prompt)
         let timedOut = false
         const timer = setTimeout(() => {

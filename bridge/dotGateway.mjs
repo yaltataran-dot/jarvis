@@ -7,15 +7,15 @@ import { pathToFileURL } from 'node:url'
 export const scope = 'dot:work'
 export const metadataPath = '/.well-known/oauth-protected-resource/jarvis-dot/mcp'
 
-export function makeVerifier({ issuer, resource, subject, jwks }) {
+export function makeVerifier({ issuer, resource, subject, jwks, scope: requiredScope = scope }) {
   return async (token) => {
     try {
       const { payload } = await jwtVerify(token, jwks, {
         issuer, audience: resource, subject,
         algorithms: ['RS256', 'ES256'], requiredClaims: ['iss', 'aud', 'sub', 'exp'],
       })
-      return String(payload.scope ?? '').split(/\s+/).includes(scope)
-        || (Array.isArray(payload.scp) && payload.scp.includes(scope))
+      return String(payload.scope ?? '').split(/\s+/).includes(requiredScope)
+        || (Array.isArray(payload.scp) && payload.scp.includes(requiredScope))
     } catch { return false }
   }
 }
