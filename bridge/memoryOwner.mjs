@@ -4,6 +4,7 @@ import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { DB, PROJECTS, questionKey } from './knowledge.mjs'
 import { createMemoryApi, DEFAULT_PRINCIPALS } from './memoryApi.mjs'
+import { buildManifest, checkHistory, fingerprint, installedManifest, readFloor } from './ruleManifest.mjs'
 import { createUsageLog } from './memoryUsage.mjs'
 
 const OWNER = DEFAULT_PRINCIPALS.find((p) => p.role === 'owner')
@@ -331,23 +332,64 @@ export function siteVerified(req, { secret = process.env.JARVIS_SITE_SECRET, all
   return allowDev && devOrigin(req.headers?.origin ?? '')
 }
 
+function prepareRuleDecision(rules, { id, version, decision }) {
+  if (!rules) return fail(503, 'unavailable')
+  if (!exactId(id) || !exactId(version)) return fail(400, 'exact-target-required')
+  if (decision !== 'activate' && decision !== 'retire') return fail(400, 'bad-decision')
+  const rule = rules.get(id, version)
+  if (!rule) return fail(404, 'not-found')
+  if (rule.status !== (decision === 'activate' ? 'draft' : 'active')) return fail(409, 'invalid-rule-transition')
+  return { ok: true, readBack: `${decision === 'activate' ? 'Включить' : 'Отменить'} правило №${id}, версия ${version}`,
+    subject: rule.text, record: rule }
+}
+
+function prepareReleaseDecision(rules, { decision }, env, now) {
+  if (!rules) return fail(503, 'unavailable')
+  if (decision !== 'approve') return fail(400, 'bad-decision')
+  if (!env.JARVIS_RULES_FILE || !env.JARVIS_RULES_PUBKEY) return fail(503, 'unavailable')
+  let prior
+  try {
+    const floor = readFloor(env.JARVIS_RULES_FLOOR)
+    let published
+    try {
+      published = lstatSync(env.JARVIS_RULES_FILE)
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err
+      if (floor) return fail(503, 'missing-published-release')
+    }
+    if (published) {
+      const current = installedManifest(env)
+      prior = current.manifest
+      if (floor) checkHistory(current, { ...floor, environment: prior.environment })
+    }
+  } catch {
+    return fail(503, 'invalid-published-release')
+  }
+  const record = buildManifest({ environment: env.JARVIS_RULES_ENV ?? 'jarvis', active: rules.active(), prior, now: new Date(now) })
+  const release = fingerprint(record)
+  return { ok: true, readBack: `Утвердить выпуск №${record.seq}`, subject: release, record, fingerprint: release }
+}
+
 /** The owner's review over HTTP: only from the site (siteVerified), with an allowed Origin, JSON only. */
-export function createMemoryOwnerHttp({ owner, originAllowed, devOrigin, log = () => {}, verify = (req) => siteVerified(req, { devOrigin }), now = () => Date.now(), ttlMs = 120_000 }) {
+export function createMemoryOwnerHttp({ owner, rules, rulesStatus, originAllowed, devOrigin, log = () => {}, verify = (req, options) => siteVerified(req, { devOrigin, ...options }), env = process.env, now = () => Date.now(), ttlMs = 120_000 }) {
   // A decision needs a confirmation the server issued for exactly that operation (prepare → decide): bound to
   // target, id and decision, valid for two minutes, usable once. The site password alone does not decide anything.
   const confirmations = new Map()
-  const opKey = ({ target, id, decision }) => `${target}:${id}:${decision}`
+  const opKey = ({ target, id, version, decision, fingerprint }) => JSON.stringify([target, id, version, decision, fingerprint])
   function prepare(input) {
     const t = now()
     for (const [k, v] of confirmations) if (v.expires <= t) confirmations.delete(k)
     if (confirmations.size > 50) return fail(429, 'too-many-pending')
-    const proposal = prepareMemoryDecision(owner, input)
+    const proposal = input.target === 'mandatory-rule' ? prepareRuleDecision(rules, input) :
+      input.target === 'mandatory-release' ? prepareReleaseDecision(rules, input, env, t) :
+      owner ? prepareMemoryDecision(owner, input) : fail(503, 'unavailable')
     if (!proposal.ok) return proposal
     const token = randomBytes(24).toString('base64url')
     // What runs later is what was prepared here, evidence included — not what the second request says.
-    const { target, id, decision, evidence } = input
-    confirmations.set(token, { op: opKey(input), input: { target, id, decision, evidence }, expires: t + ttlMs })
-    return { ok: true, readBack: proposal.readBack, subject: proposal.subject, confirmToken: token, expiresAt: new Date(t + ttlMs).toISOString() }
+    const { target, id, version, decision, evidence } = input
+    confirmations.set(token, { op: opKey(proposal.fingerprint ? { ...input, fingerprint: proposal.fingerprint } : input),
+      manifest: proposal.fingerprint ? proposal.record : undefined, input: { target, id, version, decision, evidence }, expires: t + ttlMs })
+    return { ok: true, readBack: proposal.readBack, subject: proposal.subject, ...(proposal.fingerprint ? { fingerprint: proposal.fingerprint } : {}), ...(proposal.record ? { record: proposal.record } : {}), confirmToken: token, expiresAt: new Date(t + ttlMs).toISOString() }
   }
   function decideConfirmed(input) {
     const token = typeof input.confirmToken === 'string' ? input.confirmToken : ''
@@ -355,7 +397,9 @@ export function createMemoryOwnerHttp({ owner, originAllowed, devOrigin, log = (
     confirmations.delete(token)
     if (!entry || entry.expires <= now()) return fail(403, 'confirmation-required')
     if (entry.op !== opKey(input)) return fail(403, 'confirmation-mismatch')
-    return owner.decide(entry.input)
+    const { target, id, version, decision } = entry.input
+    if (target === 'mandatory-release') return rules.approveRelease(entry.manifest)
+    return target === 'mandatory-rule' ? rules.decide(id, version, decision) : owner.decide(entry.input)
   }
   return async (req, res, cors = {}) => {
     const send = (status, data) => {
@@ -370,7 +414,6 @@ export function createMemoryOwnerHttp({ owner, originAllowed, devOrigin, log = (
     if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
       return send(415, fail(415, 'json-required'))
     }
-    if (!owner) return send(503, fail(503, 'unavailable'))
     try {
       let body = ''
       req.setEncoding?.('utf8')
@@ -385,8 +428,13 @@ export function createMemoryOwnerHttp({ owner, originAllowed, devOrigin, log = (
         return send(400, fail(400, 'bad-json'))
       }
       if (!input || typeof input !== 'object' || Array.isArray(input)) return send(400, fail(400, 'bad-input'))
+      if (['mandatory-rule', 'mandatory-release'].includes(input.target) && !verify(req, { allowDev: false })) {
+        return send(403, fail(403, 'site-only'))
+      }
       const result = req.url === '/owner/memory/decide' ? decideConfirmed(input) :
         req.url === '/owner/memory/prepare' ? prepare(input) :
+        input.type === 'mandatory-rule' && rules ? { ok: true, items: rules.list(), manifest: rulesStatus?.() } :
+        !owner ? fail(503, 'unavailable') :
         input.history === true ? { ok: true, history: owner.history() } : owner.candidates(input)
       return send(result.ok ? 200 : result.status, result)
     } catch {

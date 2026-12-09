@@ -1,5 +1,6 @@
 /** The bridge's project-scoped memory for non-dialog callers. The caller authenticates the principal before invoking it. */
 import { createHash } from 'node:crypto'
+import { createMandatoryRules } from './mandatoryRules.mjs'
 import { isSecretName } from './computer.mjs'
 import { hasCredential, inspect } from './contentGuard.mjs'
 import { dotVisible, redactDotRecord } from './dotGate.mjs'
@@ -22,6 +23,41 @@ export const DEFAULT_PRINCIPALS = Object.freeze([
   ...['instagram', 'yug-dev'].map((id) => principal(id, 'agent', ['yug-transfer'], ['yug-transfer'])),
   principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity', 'dot', 'chatgpt']),
 ])
+
+const allowed = (p, right, project) =>
+  PROJECTS.includes(project) && (project !== 'shared' || p.role === 'owner') && p[right]?.includes(project)
+function identity(configured, p) {
+  const caller = configured.get(typeof p === 'string' ? p : p?.id)
+  if (caller?.role === 'gateway') {
+    const agent = configured.get(p?.actFor)
+    const who = agent?.role === 'agent' && caller.actFor?.includes(agent.id) ? agent : null
+    return { who, caller, via: caller.id }
+  }
+  const who = caller === p || (caller?.role !== 'owner' && p?.actFor == null) ? caller : null
+  return { who, caller, via: '' }
+}
+
+export function canReadRule(executor, project) {
+  const who = DEFAULT_PRINCIPALS.find((p) => p.id === executor)
+  return Boolean(who && allowed(who, 'read', project))
+}
+
+function proposeRule(rules, who, draft) {
+  if (!who || !['agent', 'lead', 'owner'].includes(who.role)) return fail(403, 'no-propose')
+  if (!allowed(who, 'write', draft.project)) return fail(403, 'no-write')
+  try {
+    const rule = rules.propose(draft, who.id)
+    if (rule.status !== 'draft') return fail(409, 'rule-version-already-reviewed')
+    return { ok: true, outcome: 'draft-proposed', id: rule.id, version: rule.version }
+  } catch {
+    return fail(422, 'invalid-rule-draft')
+  }
+}
+
+export function createRuleProposer(rules) {
+  const configured = new Map(DEFAULT_PRINCIPALS.map((p) => [p.id, p]))
+  return (caller, draft) => proposeRule(rules, identity(configured, caller).who, draft)
+}
 
 // Solutions are question/answer records; recommendations are notes until reviewed.
 const kinds = new Map([
@@ -121,6 +157,7 @@ function collectItem(who, item, items, withheld) {
 export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now = () => new Date(), log = () => {} }) {
   const db = kb?.[DB]
   if (kb?.schemaVersion !== 3 || !db || mem?.kb !== kb) throw new KnowledgeError('needs-migration', 'the memory API needs schema 3 and its memory store')
+  const rules = createMandatoryRules(db, { projects: PROJECTS, inspect, now })
   const configured = new Map(principals.map((p) => [p.id, p]))
   const audit = db.prepare(`
     INSERT INTO memory_audit (at, principal, via, action, project, target, target_id, outcome, detail)
@@ -130,23 +167,11 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
   const saveKey = db.prepare('INSERT INTO memory_submission_keys VALUES (?, ?, ?, ?, ?)')
   const stores = { knowledge: kb, lesson: mem.lessons, skill: mem.skills }
   const author = (p) => `${p.role === 'lead' ? 'lead' : 'agent'}:${p.id}`
-  const allowed = (p, right, project) =>
-    PROJECTS.includes(project) && (project !== 'shared' || p.role === 'owner') && p[right]?.includes(project)
   const rulesOnly = (p, project) => p.role === 'agent' && project === 'jarvis'
 
-  function identity(p) {
-    const caller = configured.get(typeof p === 'string' ? p : p?.id)
-    if (caller?.role === 'gateway') {
-      const agent = configured.get(p?.actFor)
-      const who = agent?.role === 'agent' && caller.actFor?.includes(agent.id) ? agent : null
-      return { who, caller, via: caller.id }
-    }
-    const who = caller === p || (caller?.role !== 'owner' && p?.actFor == null) ? caller : null
-    return { who, caller, via: '' }
-  }
 
   function run(action, p, input, fn) {
-    const { who, caller, via } = identity(p)
+    const { who, caller, via } = identity(configured, p)
     const entry = {
       project: PROJECTS.includes(input?.project) ? input.project : '',
       target: '', id: null, detail: '',
@@ -379,6 +404,11 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
   }
 
   return {
+    proposeRule: (p, input) => run('propose-rule', p, input, (who, draft, entry) => {
+      const result = proposeRule(rules, who, draft)
+      if (result.ok) Object.assign(entry, { target: 'mandatory-rule', id: result.id, detail: String(result.version) })
+      return result
+    }),
     search: (p, input) => run('search', p, input, search),
     submit: (p, input) => run('submit', p, input, submit),
     review: (p, input) => run('review', p, input, review),

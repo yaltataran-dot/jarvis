@@ -21,6 +21,7 @@ test('a new connection starts as the handler\'s lets did', () => {
     turnStartedAt: 0,
     turnTools: [],
     turnApiError: null,
+    turnDelivery: null,
     session: null,
     sessionGen: 0,
     sessionId: null,

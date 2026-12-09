@@ -91,6 +91,10 @@ export function taskIsolation(work, readOnly) {
   return ['-c', 'default_permissions="jarvis_task"', '-c', `permissions.jarvis_task={filesystem={${entries.map(([k, v]) => `${k}="${v}"`).join(',')}}}`]
 }
 
+export function codexInstructionArgs(instructions) {
+  return instructions ? ['-c', `developer_instructions=${JSON.stringify(instructions)}`] : []
+}
+
 export const codex = {
   id: 'codex',
   title: 'Codex (ChatGPT Plus)',
@@ -124,11 +128,12 @@ export const codex = {
         const images = (task.images ?? []).filter((p) => typeof p === 'string' && existsSync(p)).map((p) => `--image=${p}`)
         const child = spawn(
           BIN,
-          ['exec', ...images, '--json', '--ephemeral', ...taskIsolation(cwd, true), '--skip-git-repo-check', '-C', cwd, '-o', last, '-'],
+          ['exec', ...codexInstructionArgs(task.instructions), ...images, '--json', '--ephemeral', ...taskIsolation(cwd, true), '--skip-git-repo-check', '-C', cwd, '-o', last, '-'],
           { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true, cwd },
         )
         // The whole process group goes: Codex starts its sandbox and tools as children.
         const killTree = (sig) => {
+          if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
           try {
             process.kill(-child.pid, sig)
           } catch {
@@ -137,13 +142,15 @@ export const codex = {
             } catch {}
           }
         }
-        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
+        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); if (sig !== 'SIGKILL') setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
         let events = ''
         let err = ''
         child.stdout.on('data', (d) => {
+          ctx.onOutput?.()
           if (events.length < 2_000_000) events += d
         })
         child.stderr.on('data', (d) => {
+          ctx.onOutput?.()
           if (err.length < 200_000) err += d
         })
         // a program that dies before reading its task must not take the hub with it (EPIPE)
@@ -212,10 +219,11 @@ export const codex = {
       return await new Promise((resolve) => {
         const child = spawn(
           BIN,
-          ['exec', '--json', '--ephemeral', ...taskIsolation(folder, task.readOnly), '--skip-git-repo-check', '-C', folder, '-o', task.last, '-'],
+          ['exec', ...codexInstructionArgs(task.instructions), '--json', '--ephemeral', ...taskIsolation(folder, task.readOnly), '--skip-git-repo-check', '-C', folder, '-o', task.last, '-'],
           { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true, cwd: folder },
         )
         const killTree = (sig) => {
+          if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
           try {
             process.kill(-child.pid, sig)
           } catch {
@@ -224,13 +232,15 @@ export const codex = {
             } catch {}
           }
         }
-        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
+        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); if (sig !== 'SIGKILL') setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
         let events = ''
         let err = ''
         child.stdout.on('data', (d) => {
+          ctx.onOutput?.()
           if (events.length < 4_000_000) events += d
         })
         child.stderr.on('data', (d) => {
+          ctx.onOutput?.()
           if (err.length < 200_000) err += d
         })
         // a program that dies before reading its task must not take the hub with it (EPIPE)

@@ -15,7 +15,16 @@ export function sourceBetween(start, end) {
 
 // Run the active implementation without starting the SDK or reading service configuration.
 export function loadSource(source, result, bindings = {}) {
-  return compileFunction(`"use strict"\n${source}\nreturn (${result})`, Object.keys(bindings), { filename: 'bridge/server.mjs' })(...Object.values(bindings))
+  const context = {
+    RULES_MODE: 'off',
+    RULES: null,
+    rulesStatus: () => ({ mode: 'off' }),
+    rulesForTurn: () => ({ prompt: '' }),
+    ruleOutcome: () => {},
+    sessionRules: '',
+    ...bindings,
+  }
+  return compileFunction(`"use strict"\n${source}\nreturn (${result})`, Object.keys(context), { filename: 'bridge/server.mjs' })(...Object.values(context))
 }
 
 export const pageOrigin = 'https://page.example'

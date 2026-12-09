@@ -8,6 +8,8 @@ import { lstat, mkdir, open, readdir, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
+import { neutralizeRuleMarkers } from '../hubRules.mjs'
+
 const SYSTEM = 'You are a helper on a team led by Claude. You have no tools: only the material below. Use everything the material holds and nothing else; copy names and numbers exactly. If something asked is not in the material, say so in one sentence. Answer in the language of the task. Be concise and structured.'
 /** Small models follow instructions in the task's own language better (checked with qwen2.5:3b on a Russian document). */
 const SYSTEM_RU = 'Ты помощник в команде разработчиков, которой руководит Claude. У тебя нет инструментов: только материалы ниже. Пиши по-русски, опирайся только на материалы и используй всё, что в них есть; названия и числа переписывай точно. Если чего-то из задачи в материалах нет, скажи об этом одной фразой.'
@@ -57,7 +59,8 @@ async function userMessage(task, maxChars) {
   let omitted = 0
   let truncated = false
   for await (const path of files(task.work)) {
-    const header = `\n\n===== FILE: ${path} =====\n`
+    const name = task.instructions ? neutralizeRuleMarkers(path) : path
+    const header = `\n\n===== FILE: ${name} =====\n`
     const room = maxChars - message.length - header.length
     const content = await fileText(join(task.work, path), truncated ? 0 : Math.max(0, room))
     if (content === null) continue
@@ -66,7 +69,8 @@ async function userMessage(task, maxChars) {
       omitted++
       continue
     }
-    message += header + content.slice(0, room)
+    const excerpt = content.slice(0, room)
+    message += header + (task.instructions ? neutralizeRuleMarkers(excerpt) : excerpt)
     truncated = content.length > room
   }
   return `${truncated ? `${message}\n\n[… files truncated: ${omitted} more not shown]` : message}${tail}`
@@ -93,7 +97,7 @@ async function writeAnswer(work, outFile, answer) {
 }
 
 /** A deadline for the whole HTTP request, including reading the response. */
-function ollamaRequest(url, limitMs, payload, onChild) {
+function ollamaRequest(url, limitMs, payload, onChild, onOutput) {
   return new Promise((resolve, reject) => {
     const req = request(url, payload ? {
       method: 'POST',
@@ -101,7 +105,7 @@ function ollamaRequest(url, limitMs, payload, onChild) {
     } : {}, (res) => {
       let body = ''
       res.setEncoding('utf8')
-      res.on('data', (chunk) => { body += chunk })
+      res.on('data', (chunk) => { body += chunk; onOutput?.() })
       res.on('error', fail)
       res.on('end', () => {
         clearTimeout(timer)
@@ -161,16 +165,20 @@ export function ollamaAgent({
       const started = Date.now()
       const limitMs = task.timeoutMs ?? timeoutMin * 60000
       try {
+        const system = [cyrillic(task.prompt) ? SYSTEM_RU : SYSTEM, task.instructions].filter(Boolean).join('\n\n')
         const content = await userMessage(task, inputMaxChars)
+        // Budget one token per UTF-8 byte and leave room for the model's chat template.
+        if (Buffer.byteLength(system) + Buffer.byteLength(content) + 256 >= numCtx)
+          return { ok: false, kind: 'failed', error: `Ollama: правила и задача не помещаются в контекст (num_ctx=${numCtx}).` }
         const payload = JSON.stringify({
           model,
-          messages: [{ role: 'system', content: cyrillic(task.prompt) ? SYSTEM_RU : SYSTEM }, { role: 'user', content }],
+          messages: [{ role: 'system', content: system }, { role: 'user', content }],
           stream: false,
           think,
           keep_alive: '10m',
           options: { num_ctx: numCtx, num_predict: numPredict, num_thread: numThread, temperature: 0.3 },
         })
-        const { status, body } = await ollamaRequest(`${base}/api/chat`, limitMs, payload, ctx.onChild?.bind(ctx))
+        const { status, body } = await ollamaRequest(`${base}/api/chat`, limitMs, payload, ctx.onChild?.bind(ctx), ctx.onOutput?.bind(ctx))
         let result
         try {
           result = JSON.parse(body)

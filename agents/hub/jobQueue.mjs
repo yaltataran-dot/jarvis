@@ -1,3 +1,5 @@
+import { fromLegacy, MAX_ATTEMPTS, setState, unknownOutcome } from './jobLifecycle.mjs'
+
 const projects = new Set(['tech', 'helpers', 'jarvis', 'yug-transfer'])
 const hour = 60 * 60_000
 export const deadlineNote = 'Срок ожидания исполнителя истёк'
@@ -40,24 +42,30 @@ export function startDeadline(job) {
   return job.acceptedAt || job.tried?.some(attempt => attempt.acceptedAt) || !Number.isFinite(deadline) ? Infinity : deadline
 }
 
-export function expireJob(job, at) {
+export function expireJob(job, at, changeState = setState) {
   if (!(startDeadline(job) <= Date.parse(at))) return false
-  Object.assign(job, { status: 'failed', finishedAt: at, note: deadlineNote })
+  if (!changeState(job, 'failed', { state: 'TIMEOUT', at, reason: 'deadline' })) return false
+  Object.assign(job, { finishedAt: at, note: deadlineNote })
   for (const item of job.items) {
     if (['queued', 'running'].includes(item.status)) Object.assign(item, { status: 'failed', error: deadlineNote })
   }
   return true
 }
 
-export function refreshInboxJob(job, at) {
+export function refreshInboxJob(job, at, changeState = setState) {
   if (job.agent !== 'chatgpt') return false
-  const released = job.status === 'running' && Date.parse(job.acceptedAt) + hour <= Date.parse(at)
+  // the one-hour inbox rule stays authoritative: the lease can only shorten it (an edited/old acceptedAt still expires)
+  const byAccept = Date.parse(job.acceptedAt) + hour
+  const expiresAt = job.lease ? Math.min(Date.parse(job.lease.expiresAt), Number.isFinite(byAccept) ? byAccept : Infinity) : byAccept
+  const released = job.status === 'running' && expiresAt <= Date.parse(at)
   if (released) {
-    Object.assign(job, { status: 'queued', acceptedAt: null, startedAt: null })
+    if (job.lifecycle) return recoverLease(job, at, changeState)
+    if (!changeState(job, 'queued', { state: 'RETRY', at, reason: 'lease-expired', actor: 'recovery' })) return false
+    Object.assign(job, { acceptedAt: null, startedAt: null })
     job.items[0].status = 'queued'
     delete job.inboxClaim
   }
-  return (job.status === 'queued' && expireJob(job, at)) || released
+  return (job.status === 'queued' && expireJob(job, at, changeState)) || released
 }
 
 export function findRequestJob(jobs, client, key) {
@@ -115,41 +123,109 @@ export function useDotBackupMemory(job) {
   job.memoryAudience = 'dot'
 }
 
-export function handOffText(job, agent, at, kind, reason) {
+export function handOffText(job, agent, at, kind, reason, changeState = setState) {
   if (textBackup(job) !== agent.id) return false
+  const { state } = job.lifecycle ?? fromLegacy(job)
+  if (state !== 'QUEUED' && state !== 'RETRY' && !changeState(job, 'queued', {
+    state: state === 'PAUSED' ? 'QUEUED' : 'RETRY', at, executor: agent.id, reason: 'handoff',
+  })) return false
   recordTextFailure(job, at, kind, reason)
   if (job.acceptedAt) job.tried.at(-1).acceptedAt = job.acceptedAt
   if (agent.id === 'dot') useDotBackupMemory(job)
-  Object.assign(job, { agent: agent.id, status: 'queued', acceptedAt: null, startedAt: null, finishedAt: null,
+  Object.assign(job, { agent: agent.id, acceptedAt: null, startedAt: null, finishedAt: null,
     note: `${reason} Задача передана: ${agent.title}.` })
   Object.assign(job.items[0], { status: 'queued', error: null })
   tryTextAgent(job, at)
   return true
 }
 
-export function recoverJob(job, at, readAnswer, summarize, findAgent = () => null) {
+export function resetRetry(job) {
+  Object.assign(job, { acceptedAt: null, startedAt: null, finishedAt: null })
+  delete job.inboxClaim
+  delete job.dotClaim
+  for (const item of job.items) {
+    if (item.status === 'running') item.status = 'queued'
+  }
+  if (job.type === 'code') {
+    job.tried = (job.tried ?? []).filter(attempt => attempt.agent !== job.agent)
+    job.agent = null
+  }
+}
+
+export function queueRetry(job, at, changeState = setState) {
+  if (!changeState(job, 'queued', { at, reason: job.lifecycle.reason, actor: 'recovery' })) return false
+  resetRetry(job)
+  return true
+}
+
+export function recoverLease(job, at, changeState = setState, restart = false) {
+  const { state, attempt } = job.lifecycle ?? fromLegacy(job)
+  if (job.status === 'cancelled' || !['CLAIMED', 'RUNNING'].includes(state)) return false
+  const reason = restart ? 'restart' : 'lease-expired'
+  const context = { at, reason, actor: 'recovery' }
+  if (unknownOutcome(job)) {
+    if (state === 'CLAIMED' && !changeState(job, 'running', { ...context, reason: 'unknown-outcome' })) return false
+    if (!changeState(job, 'interrupted', { ...context, state: 'REVIEW', reason: 'unknown-outcome' })) return false
+    job.note = 'Сервис не подтвердил изменение. Автоматического повтора не будет.'
+  } else if ((!restart && Date.parse(job.deadlineAt) <= Date.parse(at)) || (!job.workflow && attempt >= MAX_ATTEMPTS)) {
+    if (!changeState(job, 'failed', { ...context, state: restart ? 'FAILED' : 'TIMEOUT' })) return false
+    job.note = restart ? 'Достигнут предел попыток после перезапуска.' : 'Срок аренды исполнителя истёк.'
+  } else {
+    if (!changeState(job, 'queued', { ...context, state: 'RETRY' })) return false
+    if (job.agent === 'dot') job.resumeDot = true
+    queueRetry(job, at, changeState)
+    return true
+  }
+  delete job.inboxClaim
+  delete job.dotClaim
+  job.finishedAt = at
+  for (const item of job.items) {
+    if (['queued', 'running'].includes(item.status)) {
+      item.status = job.status
+      item.error = job.note
+    }
+  }
+  return true
+}
+
+export function recoverJob(job, at, readAnswer, summarize, findAgent = () => null, changeState = setState) {
   if (job.status !== 'running' || job.workflow || job.agent === 'chatgpt') return
   const answer = ['text', 'code'].includes(job.type) ? readAnswer() : null
   if (answer !== null) {
-    Object.assign(job, { status: 'done', finishedAt: at, doneBy: job.agent, note: null })
+    if (job.lifecycle?.state === 'CLAIMED' &&
+        !changeState(job, 'running', { at, reason: 'answer-recovered', actor: 'recovery' })) return
+    if (!changeState(job, 'done', { at, reason: 'answer-recovered', actor: 'recovery', intermediate: answer })) return
+    Object.assign(job, { finishedAt: at, doneBy: job.agent, note: null })
     Object.assign(job.items[0], { status: 'done', text: answer, ...(job.type === 'text' ? { summary: summarize(answer) } : {}) })
     return
   }
-  if (readOnlyText(job) && job.agent === 'dot' && !job.acceptedAt) {
-    Object.assign(job, { status: 'queued', startedAt: null, finishedAt: null, resumeDot: true })
+  if (readOnlyText(job) && job.agent === 'dot' && !job.acceptedAt && !job.lifecycle) {
+    if (!changeState(job, 'queued', { state: 'RETRY', at, reason: 'restart', actor: 'recovery' })) return
+    if (job.lifecycle) {
+      job.resumeDot = true
+      return queueRetry(job, at, changeState)
+    }
+    Object.assign(job, { startedAt: null, finishedAt: null, resumeDot: true })
     job.items[0].status = 'queued'
     return
   }
+  if (job.lifecycle && (unknownOutcome(job) || job.lifecycle.attempt >= MAX_ATTEMPTS ||
+      !job.acceptedAt || !textBackup(job))) return recoverLease(job, at, changeState, true)
   const restartReason = 'Служба перезапустилась во время задачи.'
   const denied = job.acceptedAt && dotBackupDenied(job)
   if (job.acceptedAt && readOnlyText(job)) {
     const backupId = textBackup(job)
     const backup = backupId && findAgent(backupId)
-    if (backup && handOffText(job, backup, at, 'interrupted', restartReason)) return
+    if (backup && handOffText(job, backup, at, 'interrupted', restartReason, (target, status, ctx) =>
+      changeState(target, status, { ...ctx, actor: 'recovery' }))) {
+      if (job.lifecycle) queueRetry(job, at, changeState)
+      return
+    }
     if (['gpt', 'dot'].includes(job.agent))
       recordTextFailure(job, at, denied ? 'access' : 'interrupted', denied ? dotAccessNote : restartReason)
   }
-  job.status = 'interrupted'
+  if (job.lifecycle) return recoverLease(job, at, changeState, true)
+  if (!changeState(job, 'interrupted', { at, reason: 'restart', actor: 'recovery' })) return
   job.finishedAt = at
   job.note = denied ? dotAccessNote : 'Служба перезапускалась во время задачи; автоматически не повторяется.'
   for (const item of job.items) if (item.status === 'running' || item.status === 'queued') item.status = 'interrupted'
