@@ -1,0 +1,40 @@
+# The publisher installs verified manifests in @LIVE@.
+[Unit]
+Description=Sign one owner-approved JARVIS rules manifest
+ConditionPathExists=@STAGING@/unsigned.json
+
+[Service]
+Type=oneshot
+User=jarvis-signer
+Group=jarvis-signer
+WorkingDirectory=/
+Environment=JARVIS_RULES_ENV=jarvis
+ExecStart=/usr/bin/node @CODE@/scripts/rules.mjs sign --db @DB@/knowledge.db --input @STAGING@/unsigned.json --key @KEYDIR@/private.pem --out @STAGING@/output/signed.json
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=jarvis-rules-sign
+UMask=0077
+TimeoutStartSec=30s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+ProtectSystem=strict
+InaccessiblePaths=-/tmp -/var/tmp
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TemporaryFileSystem=/:ro
+BindReadOnlyPaths=/usr/bin/node /usr/lib -/lib -/lib64 -/etc/ld.so.cache
+BindReadOnlyPaths=@CODE@ @KEYDIR@/private.pem @STAGING@/unsigned.json
+BindPaths=@STAGING@/output
+ReadWritePaths=@STAGING@/output

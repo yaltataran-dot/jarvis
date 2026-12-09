@@ -492,7 +492,7 @@ async function bridgeOn(dir, extraEnv) {
     cwd: join(import.meta.dirname, '..'),
     env: {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LOCALAPPDATA: home, HOME: home, USERPROFILE: home,
-      JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: '0', JARVIS_DRY_ASK: '1', JARVIS_KB_DIR: dir, ...extraEnv,
+      JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: '0', JARVIS_DRY_ASK: '1', JARVIS_RULES_MODE: 'off', JARVIS_KB_DIR: dir, ...extraEnv,
     },
   })
   let log = ''
@@ -990,14 +990,14 @@ test('past exchanges fit the remaining budget and yield to recalled knowledge', 
 test('an error, its verified fix and the skill made of it come back for a similar error', () => {
   const l = mem.lessons.record({ project: 'jarvis', problem: 'Мост не стартует: отсутствует node_modules после обновления', conditions: 'после установки релиза' })
   mem.lessons.setCause(l.id, 'релиз без node_modules', { provenance: 'user-confirmed' })
-  mem.lessons.setFix(l.id, 'npm ci --omit=dev в ./opt/jarvis', { provenance: 'user-confirmed', verification: 'мост поднялся', regressionTest: 'tests/bridgeEnv.test.mjs' })
+  mem.lessons.setFix(l.id, 'npm ci --omit=dev в ./app', { provenance: 'user-confirmed', verification: 'мост поднялся', regressionTest: 'tests/bridgeEnv.test.mjs' })
   const s = mem.lessons.toSkill(l.id, { name: 'Восстановить зависимости моста', steps: ['npm ci --omit=dev', 'systemctl status jarvis-bridge'], changesWorld: true, provenance: 'user-confirmed' })
   assert.equal(s.status, 'verified')
   assert.equal(mem.lessons.get(l.id).skillId, s.id)
   const r = recall(mem, 'после обновления мост не стартует', { now: tick })
   assert.deepEqual(r.used.lessons, [l.id])
   const text = formatRecall(r)
-  assert.match(text, /проверенное решение: «npm ci --omit=dev в \.\/opt\/jarvis»/)
+  assert.match(text, /проверенное решение: «npm ci --omit=dev в \.\/app»/)
   assert.match(text, /причина: «релиз без node_modules»/)
   assert.match(text, /проверка: «мост поднялся»/)
   assert.match(formatRecall(r, 'en'), /cause: «релиз без node_modules».*verification: «мост поднялся»/)

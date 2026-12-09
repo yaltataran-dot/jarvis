@@ -42,7 +42,7 @@ before(async () => {
   port = await freePort()
   child = spawn(process.execPath, ['bridge/server.mjs'], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0',
+    env: { PATH: process.env.PATH, HOME: home, JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_RULES_MODE: 'off', JARVIS_KB: '0',
       JARVIS_SITE_SECRET: SECRET, JARVIS_ALLOWED_ORIGINS: 'https://jarvis.example.invalid,http://localhost:15173' },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -83,7 +83,7 @@ for (const origins of ['https://jarvis.example.invalid,http://localhost:15173', 
     const h2 = mkdtempSync(join(tmpdir(), 'jarvis-site2-'))
     const c2 = spawn(process.execPath, ['bridge/server.mjs'], {
       cwd: ROOT,
-      env: { PATH: process.env.PATH, HOME: h2, JARVIS_BRIDGE_PORT: String(p2), JARVIS_DRY_ASK: '1', JARVIS_KB: '0',
+      env: { PATH: process.env.PATH, HOME: h2, JARVIS_BRIDGE_PORT: String(p2), JARVIS_DRY_ASK: '1', JARVIS_RULES_MODE: 'off', JARVIS_KB: '0',
         JARVIS_ALLOWED_ORIGINS: origins },
       stdio: 'ignore',
     })

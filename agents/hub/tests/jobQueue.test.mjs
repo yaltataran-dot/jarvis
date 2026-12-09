@@ -1,6 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { queueFields, phaseOf, nextQueued, expireJob, refreshInboxJob, findRequestJob, canRetryTextFailure, publicForDot, dotAccessNote, startDeadline, textBackup, handOffText, recoverJob } from '../jobQueue.mjs'
+import { queueFields, phaseOf, nextQueued, expireJob as expireJobWithState, refreshInboxJob as refreshInboxJobWithState, findRequestJob, canRetryTextFailure, publicForDot, dotAccessNote, startDeadline, textBackup, handOffText as handOffTextWithState, recoverJob as recoverJobWithState } from '../jobQueue.mjs'
+
+const legacyFixtureState = (job, status) => {
+  job.status = status
+  return true
+}
+const expireJob = (job, at) => expireJobWithState(job, at, legacyFixtureState)
+const refreshInboxJob = (job, at) => refreshInboxJobWithState(job, at, legacyFixtureState)
+const handOffText = (job, agent, at, kind, reason) => handOffTextWithState(job, agent, at, kind, reason, legacyFixtureState)
+const recoverJob = (job, at, read, summarize, findAgent) => recoverJobWithState(job, at, read, summarize, findAgent, legacyFixtureState)
 
 const createdAt = '2026-12-08T00:00:00.000Z'
 const agents = { dot: { id: 'dot', title: 'Dot' }, gpt: { id: 'gpt', title: 'GPT' } }

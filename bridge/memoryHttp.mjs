@@ -14,7 +14,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { DEFAULT_PRINCIPALS } from './memoryApi.mjs'
 
-export const MEMORY_ROUTES = ['search', 'submit', 'review', 'candidates', 'use']
+export const MEMORY_ROUTES = ['search', 'submit', 'review', 'candidates', 'use', 'proposerule']
 /** Per principal: a runaway helper loop is cut off, the owner's dialog never goes through here. */
 export const RATE = { perMinute: 120, perDay: 5000 }
 /** Who may log the use of experience (memoryUsage.mjs): the lead and the gateway that hands out task context. */
@@ -63,7 +63,7 @@ export function tokenStore(file) {
  * Returns `handle(req, res)` → true when the request was a /memory/* one (answered), false to let the caller go on.
  * `api` is createMemoryApi(...) or null (memory off / schema not migrated → 503).
  */
-export function createMemoryHttp({ api, usage = null, tokens, log = () => {}, rate = RATE, now = () => Date.now() }) {
+export function createMemoryHttp({ api, proposeRule = api?.proposeRule, usage = null, tokens, log = () => {}, rate = RATE, now = () => Date.now() }) {
   const windows = new Map()
   const timing = { calls: 0, totalMs: 0, maxMs: 0 }
   /** A sliding minute and a calendar day per principal; true when the call is within both. */
@@ -136,7 +136,7 @@ export function createMemoryHttp({ api, usage = null, tokens, log = () => {}, ra
       send(res, 429, { ok: false, code: 'rate-limit' })
       return true
     }
-    if (!api) {
+    if (route === 'proposerule' ? !proposeRule : !api) {
       send(res, 503, { ok: false, code: 'memory-off' })
       return true
     }
@@ -169,7 +169,8 @@ export function createMemoryHttp({ api, usage = null, tokens, log = () => {}, ra
     }
     const who = actFor === undefined ? principal : { id: principal, actFor }
     const started = process.hrtime.bigint()
-    const result = route === 'use' ? use(principal, actFor, input) : api[route](who, input)
+    const result = route === 'use' ? use(principal, actFor, input) :
+      route === 'proposerule' ? proposeRule(who, input) : api[route](who, input)
     const ms = Number(process.hrtime.bigint() - started) / 1e6
     timing.calls++
     timing.totalMs += ms
