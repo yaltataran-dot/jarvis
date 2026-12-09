@@ -57,7 +57,7 @@ test('the dispatcher: told not to wait, the fixed reply, the status tool lists a
   if (tools.agent_generate_images) {
     const g = agentsServer({ call: async () => ({ ok: true, status: 201, body: { id: 'j-20261201-dddddd', agent: 'codex', status: 'queued', count: 1, items: [{ status: 'queued' }], queue: null } }) })
     const r = await g.instance._registeredTools.agent_generate_images.handler({ count: 1 }, {})
-    assert.match(r.content[0].text, /"sayExactlyAndEndTheTurn": "Задание передано агенту и находится в обработке\. Чем ещё могу помочь\?"/)
+    assert.match(r.content[0].text, /"sayExactlyAndEndTheTurn": "Задание принято и поставлено в очередь\. Чем ещё могу помочь\?"/)
   }
   if (tools.agents_jobs) {
     const r = await tools.agents_jobs.handler({}, {})
@@ -66,7 +66,7 @@ test('the dispatcher: told not to wait, the fixed reply, the status tool lists a
   }
   const instr = JSON.stringify(s.instance?.server?._instructions ?? s.instance?._instructions ?? '')
   if (instr.length > 10) {
-    assert.match(instr, /Задание передано агенту и находится в обработке\. Чем ещё могу помочь\?/)
+    assert.match(instr, /Задание принято и поставлено в очередь\. Чем ещё могу помочь\?/)
     assert.match(instr, /DO NOT WAIT/)
   }
 })
@@ -80,6 +80,34 @@ test('the tools: no tool publishes, switches or schedules anything', () => {
   }
 })
 
+test('research queues a budgeted Dot memory pack and logs it only after successful submission', async () => {
+  const calls = []
+  const offered = []
+  const id = 'j-20261208-abcdef'
+  const task = 'Research a public topic'
+  const refs = ['knowledge#1']
+  const server = agentsServer({ call: async (...args) => {
+    calls.push(args)
+    return calls.length === 2 ? { ok: false, status: 503, body: {} } : { ok: true, status: 201, body: { id } }
+  } }, undefined, { memory: {
+    pack(input, executor, budget) {
+      assert.equal(executor, 'dot')
+      assert.equal(input.length + budget, 2000)
+      return budget ? { text: 'Confirmed data', refs } : { text: '', refs: [] }
+    },
+    offered: (...args) => offered.push(args),
+  } })
+  const { handler } = server.instance._registeredTools.agent_research
+  await handler({ task, research: 'standard' }, {})
+  await handler({ task, research: 'standard' }, {})
+  const longTask = 'x'.repeat(2000)
+  await handler({ task: longTask, research: 'standard' }, {})
+  assert.deepEqual(calls[0], ['POST', '/api/jobs', { type: 'text', task, research: 'standard', notify: true,
+    memoryRefs: refs, memoryPack: 'Confirmed data', requestKey: calls[0][2].requestKey }])
+  assert.deepEqual(calls[2], ['POST', '/api/jobs', { type: 'text', task: longTask, research: 'standard', notify: true, requestKey: calls[2][2].requestKey }])
+  assert.deepEqual(offered, [[id, 'dot', refs]])
+})
+
 test('Codex reviews are always read-only JARVIS jobs and report unavailability on 503', async () => {
   const calls = []
   const jobId = 'j-20261207-abcdef'
@@ -91,11 +119,11 @@ test('Codex reviews are always read-only JARVIS jobs and report unavailability o
   const { handler } = server.instance._registeredTools.agent_codex_review
   const task = 'Проверь состояние проекта JARVIS.'
   const result = await handler({ task, readOnly: false, scope: 'other' }, {})
-  assert.deepEqual(calls[0], ['POST', '/api/jobs', { type: 'code', scope: 'jarvis', kind: 'review', readOnly: true, task, notify: true }])
+  assert.deepEqual(calls[0], ['POST', '/api/jobs', { type: 'code', scope: 'jarvis', project: 'jarvis', kind: 'review', readOnly: true, task, notify: true, requestKey: calls[0][2].requestKey }])
   const reply = JSON.parse(result.content[0].text.split('\n').slice(1).join('\n'))
-  assert.deepEqual(reply, { jobId, sayExactlyAndEndTheTurn: 'Задание передано Codex и находится в обработке. Отчёт сообщу, когда он будет готов.' })
+  assert.deepEqual(reply, { jobId, sayExactlyAndEndTheTurn: 'Задание для Codex поставлено в очередь. Отчёт сообщу, когда он будет готов.' })
   const refusal = await handler({ task, kind: 'analyze' }, {})
-  assert.deepEqual(calls[1], ['POST', '/api/jobs', { type: 'code', scope: 'jarvis', kind: 'analyze', readOnly: true, task, notify: true }])
+  assert.deepEqual(calls[1], ['POST', '/api/jobs', { type: 'code', scope: 'jarvis', project: 'jarvis', kind: 'analyze', readOnly: true, task, notify: true, requestKey: calls[1][2].requestKey }])
   assert.deepEqual(refusal, { isError: true, content: [{ type: 'text', text: 'Codex сейчас недоступен (лимит, нет входа или дневной предел): проверка не поставлена. Повторите позже.' }] })
 })
 
@@ -107,6 +135,71 @@ test('Codex review relays other hub refusals without the Claude fallback', async
     const refusal = await handler({ task: 'Проверь состояние проекта JARVIS.' }, {})
     assert.deepEqual(refusal, { isError: true, content: [{ type: 'text', text: error }] })
   }
+})
+
+test('job tools reuse request keys for 60 seconds from the first call', async () => {
+  const jobs = new Map()
+  const offered = []
+  let time = 59_999
+  let key
+  const server = agentsServer({ call: async (method, path, body) => {
+    assert.equal(method, 'POST')
+    assert.equal(path, '/api/jobs')
+    key = body.requestKey
+    assert.match(key, /^[A-Za-z0-9._-]{1,100}$/)
+    if (!jobs.has(key)) jobs.set(key, { ...body, id: `job-${jobs.size + 1}`, items: [] })
+    return { ok: true, body: jobs.get(key) }
+  } }, undefined, { now: () => time, memory: {
+    pack: () => ({ text: String(time), refs: ['knowledge#1'] }),
+    offered: (...args) => offered.push(args),
+  } })
+  const tools = server.instance._registeredTools
+  const requests = [
+    [tools.agent_generate_images, { count: 2, scenes: ['a', 'b'] }],
+    [tools.agent_codex_review, { task: 'Check the JARVIS project' }],
+    [tools.agent_research, { task: 'Check the JARVIS project', research: 'standard' }],
+    [tools.agent_ask_gpt, { task: 'Check the JARVIS project' }],
+  ]
+  const keys = []
+  for (const [tool, args] of requests) {
+    await tool.handler(args, {})
+    keys.push(key)
+  }
+  assert.equal(new Set(keys).size, requests.length)
+  for (const nextTime of [60_000, 119_998]) {
+    time = nextTime
+    for (const [index, [tool, args]] of requests.entries()) {
+      await tool.handler(Object.fromEntries(Object.entries(args).reverse()), {})
+      assert.equal(key, keys[index])
+    }
+  }
+  assert.deepEqual(offered, [['job-3', 'dot', ['knowledge#1']], ['job-4', 'gpt', ['knowledge#1']]])
+  await tools.agent_generate_images.handler({ count: 2, scenes: ['b', 'a'] }, {})
+  assert.notEqual(key, keys[0])
+  time = 119_999
+  for (const [index, [tool, args]] of requests.entries()) {
+    await tool.handler(args, {})
+    assert.notEqual(key, keys[index])
+  }
+  assert.equal(jobs.size, 9)
+})
+
+test('a refusal or error retires the request key immediately', async () => {
+  const keys = []
+  const server = agentsServer({ call: async (method, path, { requestKey }) => {
+    keys.push(requestKey)
+    if (keys.length === 1) return { ok: false, status: 503 }
+    if (keys.length === 2) throw new Error('socket error')
+    return { ok: true, body: { id: 'j-20261208-bbbbbb' } }
+  } }, undefined, { now: () => 0 })
+  const { handler } = server.instance._registeredTools.agent_research
+  const args = { task: 'Research after a refusal', research: 'standard' }
+  assert.equal((await handler(args, {})).isError, true)
+  await assert.rejects(handler(args, {}), /socket error/)
+  await handler(args, {})
+  await handler(args, {})
+  assert.equal(new Set(keys.slice(0, 3)).size, 3)
+  assert.equal(keys[3], keys[2])
 })
 
 test('code review reports do not require picture items', () => {

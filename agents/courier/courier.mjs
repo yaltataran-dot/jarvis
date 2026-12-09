@@ -17,7 +17,9 @@ import { readFileSync } from 'node:fs'
 
 const HUB = process.env.HUB_SOCKET || './run/hub.sock'
 // Proves to the hub that this is the courier (root-only file); the helpers' user cannot read it (codex audit 06.12.2026).
-const CALLER_TOKEN = (() => { try { return readFileSync(process.env.JARVIS_HUB_CALLER_TOKEN || './config/hub-caller-token', 'utf8').trim() } catch { return '' } })()
+// Stage 4.1: the courier's own key in the hub's client registry; the shared token only until every client has moved.
+const CLIENT_KEY = (() => { try { return readFileSync(process.env.JARVIS_HUB_KEY || './config/keys/courier.key', 'utf8').trim() } catch { return '' } })()
+const CALLER_TOKEN = CLIENT_KEY ? '' : (() => { try { return readFileSync(process.env.JARVIS_HUB_CALLER_TOKEN || './config/hub-caller-token', 'utf8').trim() } catch { return '' } })()
 const QUEUE = process.env.QUEUE_SOCKET || '/run/yug-orch/jarvis.sock'
 const TOKEN_FILE = process.env.QUEUE_TOKEN_FILE || '/etc/yug-transfer/jarvis.token'
 const POLL_MS = Number(process.env.COURIER_POLL_MS || 10_000)
@@ -36,7 +38,7 @@ export function call(socketPath, method, path, { headers = {}, body = null, raw 
         resolve(r)
       }
     }
-    const req = request({ agent: false, socketPath, method, path, timeout: timeoutMs, headers: { ...headers, ...(socketPath === HUB && CALLER_TOKEN && headers['x-jarvis-client'] ? { 'x-jarvis-hub-token': CALLER_TOKEN } : {}), ...(body ? { 'content-length': body.length } : {}) } }, (res) => {
+    const req = request({ agent: false, socketPath, method, path, timeout: timeoutMs, headers: { ...headers, ...(socketPath === HUB && headers['x-jarvis-client'] ? (CLIENT_KEY ? { 'x-jarvis-key': CLIENT_KEY } : CALLER_TOKEN ? { 'x-jarvis-hub-token': CALLER_TOKEN } : {}) : {}), ...(body ? { 'content-length': body.length } : {}) } }, (res) => {
       const parts = []
       let size = 0
       res.on('data', (c) => {

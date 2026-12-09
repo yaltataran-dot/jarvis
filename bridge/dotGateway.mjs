@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { createServer, request } from 'node:http'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { pathToFileURL } from 'node:url'
@@ -58,11 +60,12 @@ export function makeGateway({ issuer, resource, verify, forward }) {
   }
 }
 
-function hubForwarder(socketPath, token) {
+function hubForwarder(socketPath, token, key = null) {
   return (body) => new Promise((resolve, reject) => {
     const upstream = request({
       socketPath, path: '/mcp', method: 'POST', agent: false, signal: AbortSignal.timeout(20000),
-      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'content-length': body.length },
+      // Stage 4.1: the gateway's own key in the hub's client registry (acts for dot only); the old bearer until it is set.
+      headers: { ...(key ? { 'x-jarvis-client': 'dot-gateway', 'x-jarvis-key': key } : { authorization: 'Bearer ' + token }), 'content-type': 'application/json', 'content-length': body.length },
     }, (reply) => {
       const chunks = []
       let size = 0
@@ -95,7 +98,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const socket = process.env.JARVIS_AGENTS_SOCKET || process.env.HUB_SOCKET
   if (!socket) throw new Error('Set JARVIS_AGENTS_SOCKET or HUB_SOCKET for the Dot Gateway')
   const verify = makeVerifier({ issuer, resource, subject, jwks: createRemoteJWKSet(secure(jwksUrl)) })
-  const server = createServer(makeGateway({ issuer, resource, verify, forward: hubForwarder(socket, token) }))
+  const key = (() => { try { return readFileSync(join(process.env.CREDENTIALS_DIRECTORY ?? '/nonexistent', 'hub-key'), 'utf8').trim() || null } catch { return null } })()
+  console.log(`[dot-gateway] hub credential: ${key ? 'registry key' : 'legacy bearer'}`)
+  const server = createServer(makeGateway({ issuer, resource, verify, forward: hubForwarder(socket, token, key) }))
   server.requestTimeout = 30000
   server.headersTimeout = 10000
   server.listen(Number(process.env.DOT_GATEWAY_PORT || 18768), '127.0.0.1', () => console.log('[dot-gateway] loopback ready'))

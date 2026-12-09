@@ -9,7 +9,8 @@
  * limits and sign-in errors.
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, copyFileSync, cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { resolve, join } from 'node:path'
 import { acquireProfileLock } from './profileLock.mjs'
 import { AUTH_RE as CODE_AUTH_RE, LIMIT_RE as CODE_LIMIT_RE } from './limits.mjs'
@@ -70,6 +71,19 @@ function loginStatus() {
       resolve(false)
     })
   })
+}
+
+/** Nothing of the server's own data is readable to a helper's commands (stage 4.6, owner TZ §19). */
+export const HIDDEN_FROM_HELPERS = ['/var/lib', '/opt', '/srv', './config', './config-agents']
+/**
+ * Codex's permission profile for one run (instead of -s read-only/workspace-write, which let commands read the whole
+ * disk): the system is readable, the server's data is not. A writing task gets its own folder back; a read-only task
+ * gets no entry at all and runs from a copy outside the hidden trees (a "read" entry inside a hidden tree does not open
+ * it in Codex 0.166, only "write" does). Checked with `codex sandbox` on the server 08.12.2026; no network by default.
+ */
+export function taskIsolation(work, readOnly) {
+  const entries = [['":root"', 'read'], ...HIDDEN_FROM_HELPERS.map((p) => [JSON.stringify(p), 'deny']), ...(readOnly ? [] : [[JSON.stringify(work), 'write']])]
+  return ['-c', 'default_permissions="jarvis_task"', '-c', `permissions.jarvis_task={filesystem={${entries.map(([k, v]) => `${k}="${v}"`).join(',')}}}`]
 }
 
 export const codex = {
@@ -177,13 +191,19 @@ export const codex = {
   async code(task, ctx = {}) {
     const lock = acquireProfileLock(HOME)
     if (!lock) return { ok: false, kind: 'busy', error: 'Codex уже занят другим процессом.' }
+    let copy = null
     try {
       const started = Date.now()
+      if (task.readOnly) {
+        copy = mkdtempSync(join(tmpdir(), 'jarvis-ro-'))
+        cpSync(task.work, copy, { recursive: true })
+      }
+      const folder = copy ?? task.work
       return await new Promise((resolve) => {
         const child = spawn(
           BIN,
-          ['exec', '--json', '--ephemeral', '-s', task.readOnly ? 'read-only' : 'workspace-write', '--skip-git-repo-check', '-C', task.work, '-o', task.last, '-'],
-          { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true, cwd: task.work },
+          ['exec', '--json', '--ephemeral', ...taskIsolation(folder, task.readOnly), '--skip-git-repo-check', '-C', folder, '-o', task.last, '-'],
+          { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true, cwd: folder },
         )
         const killTree = (sig) => {
           try {
@@ -239,6 +259,7 @@ export const codex = {
         })
       })
     } finally {
+      if (copy) rmSync(copy, { recursive: true, force: true })
       lock.release()
     }
   },
