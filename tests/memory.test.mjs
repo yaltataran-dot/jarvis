@@ -997,7 +997,7 @@ test('an error, its verified fix and the skill made of it come back for a simila
   const r = recall(mem, 'после обновления мост не стартует', { now: tick })
   assert.deepEqual(r.used.lessons, [l.id])
   const text = formatRecall(r)
-  assert.match(text, /проверенное решение: «npm ci --omit=dev в \.\/opt\/jarvis»/)
+  assert.match(text, /проверенное решение: «npm ci --omit=dev в \.\/app»/)
   assert.match(text, /причина: «релиз без node_modules»/)
   assert.match(text, /проверка: «мост поднялся»/)
   assert.match(formatRecall(r, 'en'), /cause: «релиз без node_modules».*verification: «мост поднялся»/)
