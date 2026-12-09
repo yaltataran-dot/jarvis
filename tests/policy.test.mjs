@@ -1,12 +1,21 @@
+import { loadSource, sourceBetween } from './serverSource.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createToolPolicy } from '../bridge/policy.mjs'
+import { testModeAllowsTool } from '../bridge/agentQuery.mjs'
+import { writesAllowed } from '../bridge/secrets.mjs'
+
+const source = sourceBetween('const READ_ONLY_BUILTINS', 'const YM =') +
+  sourceBetween('const mcpServerOf', '/**\n * The language he answers in')
+const callback = sourceBetween('        canUseTool: async', '\n      },')
+function createToolPolicy({ allowWrites, testAgent = false }) {
+  return loadSource(source, `{ decideTool, disallowedBuiltins: DISALLOWED_BUILTINS, mcpServerOf, mcpToolOf, ${callback} }`, {
+    ALLOW_WRITES: allowWrites, TEST_AGENT: testAgent, testModeAllowsTool,
+  })
+}
 
 /**
- * Which tools the agent may run (bridge/policy.mjs), in the default mode and
- * with writes allowed. Written against the policy as it stood in server.mjs,
- * before it moved, so a change in what is allowed shows up here.
+ * Policy and SDK permission callback from the active bridge.
  */
 
 const off = createToolPolicy({ allowWrites: false })
@@ -72,8 +81,13 @@ test('MCP names are split on the first two separators; the tool half may hold mo
   assert.equal(off.mcpServerOf('Bash'), null)
 })
 
-test('the switch is read once, strictly: only `true` allows writes', () => {
-  for (const v of [undefined, 1, '1', 'true', null]) assert.equal(createToolPolicy({ allowWrites: v }).decideTool('Bash'), false, String(v))
+test('the production switch accepts only the string "1" and refuses root', () => {
+  for (const value of [undefined, 1, 'true', null]) {
+    const { allowed } = writesAllowed({ JARVIS_ALLOW_WRITES: value }, { uid: 1000, platform: 'linux' })
+    assert.equal(createToolPolicy({ allowWrites: allowed }).decideTool('Bash'), false, String(value))
+  }
+  assert.equal(writesAllowed({ JARVIS_ALLOW_WRITES: '1' }, { uid: 1000, platform: 'linux' }).allowed, true)
+  assert.equal(writesAllowed({ JARVIS_ALLOW_WRITES: '1' }, { uid: 0, platform: 'linux' }).allowed, false)
 })
 
 test('the last gate (canUseTool): an SDK PermissionResult from decideTool, logged; a denial says nothing to read out', async (t) => {
@@ -92,25 +106,24 @@ test('the last gate (canUseTool): an SDK PermissionResult from decideTool, logge
   )
 })
 
+test('scripted mode permits only its local surfaces even with writes allowed', () => {
+  const policy = createToolPolicy({ allowWrites: true, testAgent: true })
+  for (const name of ['mcp__jarvis__display', 'mcp__jarvis_ui__ui_theme', 'mcp__jarvis_memory__remember_fact']) {
+    assert.equal(policy.decideTool(name), true, name)
+  }
+  for (const name of ['Bash', 'Read', 'WebSearch', 'mcp__jarvis_pc__pc_read', 'mcp__jarvis_chrome__chrome_navigate', 'mcp__jarvis_evil__display']) {
+    assert.equal(policy.decideTool(name), false, name)
+  }
+})
+
 test('wiring: the bridge builds one policy from its writes switch and uses it at every gate; the old definitions are gone', () => {
   const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(server, /import \{ createToolPolicy \} from '\.\/policy\.mjs'/)
-  assert.match(server, /const \{ decideTool, canUseTool, disallowedBuiltins: DISALLOWED_BUILTINS \} = createToolPolicy\(\{ allowWrites: ALLOW_WRITES \}\)/)
   assert.match(server, /const ALLOW_WRITES = WRITES\.allowed/)
-  assert.match(server, /disallowedTools: DISALLOWED_BUILTINS,/, 'taken from the model through the SDK')
-  // The last gate: the policy's own canUseTool, deciding with the same decideTool.
-  // Handed to the session's options (sessionLifecycle.mjs), which pass it to the SDK as canUseTool.
-  assert.match(server, /options: sessionOptions\(\{[\s\S]*?\n {10}canUseTool,\n {8}\}\),/, 'the last gate')
-  const life = readFileSync(new URL('../bridge/sessionLifecycle.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(life, /^ {4}canUseTool,\n {2}\}\n\}/m)
-  const policy = readFileSync(new URL('../bridge/policy.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(policy, /const canUseTool = async \(toolName\) => \{\n\s+const ok = decideTool\(toolName\)/)
-  // The HUD announces only what may run: the badge (toolBadge.mjs) asks the same decideTool, and
-  // server.mjs hands it that one and the tool frame.
-  const badge = readFileSync(new URL('../bridge/toolBadge.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(badge, /if \(decideTool\(name\)\) return show\(name\)/, 'the HUD announces only what may run')
+  assert.match(server, /disallowedTools: DISALLOWED_BUILTINS,/)
+  assert.match(server, /canUseTool: async \(toolName\) => \{\n\s+const ok = decideTool\(toolName\)/)
+  assert.match(server, /settingSources: \[\]/, 'CLI settings cannot override permissions')
+  assert.match(server, /chromeServer\([\s\S]*?allowWrites: ALLOW_WRITES/)
+  const badge = readFileSync(new URL('../bridge/toolBadge.mjs', import.meta.url), 'utf8')
+  assert.match(badge, /if \(decideTool\(name\)\) return show\(name\)/)
   assert.match(server, /createToolBadge\(\{\n {4}decideTool,\n {4}show: \(name\) => sendTurn\(\{ type: 'tool', name \}\),/)
-  for (const gone of ['const READ_ONLY_BUILTINS', 'const WRITE_BUILTINS', 'const READ_ONLY_MCP', 'const READ_VERB', 'const EFFECTFUL_VERB', 'const VETO_EXEMPT', 'function decideTool']) {
-    assert.ok(!server.includes(gone), `${gone} lives in policy.mjs only`)
-  }
 })

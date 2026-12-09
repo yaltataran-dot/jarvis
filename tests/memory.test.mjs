@@ -1,7 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -486,25 +485,14 @@ test('11. opening a schema-1 file never migrates it: compatibility mode, the sch
   }
 })
 
-/** A free loopback port. */
-const freePort = () =>
-  new Promise((resolve) => {
-    const s = createServer()
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address()
-      s.close(() => resolve(port))
-    })
-  })
-
 /** Start the real bridge (no Claude: DRY mode) on a schema-1 file, ask the knowledge route once, stop it. */
 async function bridgeOn(dir, extraEnv) {
   const home = mkdtempSync(join(tmpdir(), 'jarvis-home-'))
-  const port = await freePort()
   const child = spawn(process.execPath, ['bridge/server.mjs'], {
     cwd: join(import.meta.dirname, '..'),
     env: {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LOCALAPPDATA: home, HOME: home, USERPROFILE: home,
-      JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB_DIR: dir, ...extraEnv,
+      JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: '0', JARVIS_DRY_ASK: '1', JARVIS_RULES_MODE: 'off', JARVIS_KB_DIR: dir, ...extraEnv,
     },
   })
   let log = ''
@@ -512,23 +500,15 @@ async function bridgeOn(dir, extraEnv) {
   child.stderr.on('data', (d) => (log += d))
   try {
     const t0 = Date.now()
-    while (!log.includes('listening')) {
+    let ready
+    while (!(ready = /bridge listening on ws:\/\/127\.0\.0\.1:(\d+)\r?\n/.exec(log))) {
       if (Date.now() - t0 > 30_000 || child.exitCode !== null) throw new Error(`bridge did not start:\n${log}`)
       await new Promise((r) => setTimeout(r, 100))
     }
-    // The bridge prints "listening" right after calling listen(), a moment before the port is
-    // bound; a refused connection in that moment is retried, anything else is not.
-    for (let i = 0; ; i++) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/knowledge/answer`, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Где стоит сервер' }),
-        })
-        return { answer: await res.json(), log }
-      } catch (err) {
-        if (err?.cause?.code !== 'ECONNREFUSED' || i >= 50) throw err
-        await new Promise((r) => setTimeout(r, 100))
-      }
-    }
+    const res = await fetch(`http://127.0.0.1:${ready[1]}/knowledge/answer`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Где стоит сервер' }),
+    })
+    return { answer: await res.json(), log }
   } finally {
     child.kill()
     await new Promise((r) => (child.exitCode !== null ? r() : child.once('exit', r)))
@@ -734,6 +714,27 @@ test('11. rollback compatibility: production code refuses schema 3 safely and wo
   } finally {
     rmSync(old, { recursive: true, force: true })
     rmSync(prod.where, { recursive: true, force: true })
+  }
+})
+
+test('11. rollback restores the original schema and rows for a schema-1 reader', () => {
+  const old = mkdtempSync(join(tmpdir(), 'jarvis-v1-'))
+  try {
+    makeV1(old)
+    const file = join(old, 'knowledge.db')
+    const original = schemaOf(file)
+    const { backup } = migrateKnowledge({ dir: old, now: tick })
+    assert.equal(schemaOf(file).version, 3)
+    restoreKnowledge({ dir: old, backup, now: tick })
+    assert.deepEqual(schemaOf(file), original)
+    const reader = new DatabaseSync(file, { readOnly: true })
+    try {
+      assert.equal(reader.prepare('SELECT answer FROM knowledge_fts WHERE knowledge_fts MATCH ?').get('Амстердаме').answer, 'В Амстердаме')
+    } finally {
+      reader.close()
+    }
+  } finally {
+    rmSync(old, { recursive: true, force: true })
   }
 })
 
@@ -989,7 +990,7 @@ test('past exchanges fit the remaining budget and yield to recalled knowledge', 
 test('an error, its verified fix and the skill made of it come back for a similar error', () => {
   const l = mem.lessons.record({ project: 'jarvis', problem: 'Мост не стартует: отсутствует node_modules после обновления', conditions: 'после установки релиза' })
   mem.lessons.setCause(l.id, 'релиз без node_modules', { provenance: 'user-confirmed' })
-  mem.lessons.setFix(l.id, 'npm ci --omit=dev в ./opt/jarvis', { provenance: 'user-confirmed', verification: 'мост поднялся', regressionTest: 'tests/bridgeEnv.test.mjs' })
+  mem.lessons.setFix(l.id, 'npm ci --omit=dev в ./app', { provenance: 'user-confirmed', verification: 'мост поднялся', regressionTest: 'tests/bridgeEnv.test.mjs' })
   const s = mem.lessons.toSkill(l.id, { name: 'Восстановить зависимости моста', steps: ['npm ci --omit=dev', 'systemctl status jarvis-bridge'], changesWorld: true, provenance: 'user-confirmed' })
   assert.equal(s.status, 'verified')
   assert.equal(mem.lessons.get(l.id).skillId, s.id)

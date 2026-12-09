@@ -15,7 +15,9 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { resolve, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { acquireProfileLock } from './profileLock.mjs'
+import { codexInstructionArgs, taskIsolation } from './codex.mjs'
 import { profileAllows, readInstalledApps, waitForConnectorTools } from './connectorReadiness.mjs'
 import { classifyTool, readGrants, writeReceipt } from './connectorGrants.mjs'
 import { connectorReceipt, connectorPayload, listConnectorTools, withConnectorRpc } from './connectorRpc.mjs'
@@ -23,10 +25,13 @@ import { connectorReceipt, connectorPayload, listConnectorTools, withConnectorRp
 const HOME = resolve(process.env.CODEX_AGENT_DIR || './data/codex')
 const CODEX_HOME = join(HOME, 'home')
 const WORK = join(HOME, 'work-gpt')
+/** The empty folder GPT's own commands start in: outside the hidden trees, read-only to them. */
+const CWD = join(tmpdir(), 'jarvis-gpt-cwd')
 const BIN = process.env.CODEX_BIN || 'codex'
 const TIMEOUT_MS = Number(process.env.GPT_TASK_TIMEOUT_MS || 420_000)
 
 const LIMIT_RE = /usage limit|rate.?limit|too many requests|\b429\b|quota|try again (in|at|after)|limit (reached|exceeded)/i
+const TRANSPORT_RE = /connection (?:reset|refused|closed)|stream disconnected|network error|error sending request|failed to connect|service unavailable|\b(?:502|503|504)\b/i
 const AUTH_RE = /\b401\b|\b403\b|not logged in|log ?in again|sign in again|token.*(expired|invalid|revoked)|refresh token/i
 
 /** The apps GPT may read, by Codex's connector id. */
@@ -162,7 +167,10 @@ function discoverTools() {
   return discoveryInFlight
 }
 
-async function invokeTool({ id, effect, policy, args, beforeCall }) {
+const invokeRulesError = 'Прямой вызов коннектора GPT не поддерживает передачу обязательных правил.'
+
+async function invokeTool({ id, effect, policy, args, beforeCall, instructions }) {
+  if (instructions) return { ok: false, refused: true, error: invokeRulesError }
   return liveConnectors(async (rpc, threadId) => {
     const tool = (await connectorTools(rpc, threadId)).find(t => t.id === id && t.effect === effect && t.policy === policy
       && t.permission === (effect === 'read' ? 'allowed' : 'confirmation-required'))
@@ -272,6 +280,7 @@ export const gpt = {
       description: 'Public web research, monitoring and reports.' }, ...(wanted === 'research.public' ? [] : await discoverTools())]
   },
   invokeTool,
+  invokeRulesError,
   connectorDiagnostics: () => diagnostics,
   discoveredTools: () => discovered,
   async status() {
@@ -289,14 +298,16 @@ export const gpt = {
       mkdirSync(WORK, { recursive: true, mode: 0o700 })
       const started = Date.now()
       const last = join(WORK, `last-${started}.txt`)
+      mkdirSync(CWD, { recursive: true, mode: 0o700 })
       const pol = policy()
       return await new Promise((resolve) => {
         const child = spawn(
           BIN,
-          ['exec', '--json', '--ephemeral', '-s', 'read-only', '--skip-git-repo-check', '-C', WORK, '-c', 'web_search="live"', ...pol.args, '-o', last, '-'],
+          ['exec', ...codexInstructionArgs(task.instructions), '--json', '--ephemeral', ...taskIsolation(CWD, true), '--skip-git-repo-check', '-C', CWD, '-c', 'web_search="live"', ...pol.args, '-o', last, '-'],
           { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true },
         )
         const killTree = (sig) => {
+          if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
           try {
             process.kill(-child.pid, sig)
           } catch {
@@ -305,22 +316,26 @@ export const gpt = {
             } catch {}
           }
         }
-        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); setTimeout(() => killTree('SIGKILL'), 5000).unref() } })
+        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); if (sig !== 'SIGKILL') setTimeout(() => killTree('SIGKILL'), 5000).unref() } }, child)
         let events = ''
         let err = ''
         child.stdout.on('data', (d) => {
+          ctx.onOutput?.()
           if (events.length < 4_000_000) events += d
         })
         child.stderr.on('data', (d) => {
+          ctx.onOutput?.()
           if (err.length < 200_000) err += d
         })
+        // a program that dies before reading its task must not take the hub with it (EPIPE)
+        child.stdin.on('error', () => {})
         child.stdin.end(task.prompt)
         let timedOut = false
         const timer = setTimeout(() => {
           timedOut = true
           killTree('SIGKILL')
         }, TIMEOUT_MS)
-        child.on('error', (e) => (clearTimeout(timer), resolve({ ok: false, kind: 'failed', error: `Не удалось запустить GPT: ${e.message}` })))
+        child.on('error', (e) => (clearTimeout(timer), resolve({ ok: false, kind: 'down', error: `Не удалось запустить GPT: ${e.message}` })))
         child.on('close', (code, sig) => {
           clearTimeout(timer)
           const seconds = Math.round((Date.now() - started) / 100) / 10
@@ -341,6 +356,7 @@ export const gpt = {
           if (timedOut) return resolve({ ok: false, kind: 'timeout', error: `GPT не ответил за ${Math.round(TIMEOUT_MS / 1000)} с, задача остановлена.` })
           if (LIMIT_RE.test(bad)) return resolve({ ok: false, kind: 'limit', error: 'Достигнут лимит подписки ChatGPT Plus.' })
           if (AUTH_RE.test(bad)) return resolve({ ok: false, kind: 'unauthorized', error: 'Вход в ChatGPT отклонён: нужна повторная авторизация.' })
+          if (TRANSPORT_RE.test(bad)) return resolve({ ok: false, kind: 'transport', error: 'Ошибка соединения с GPT.' })
           if (code !== 0) return resolve({ ok: false, kind: 'failed', error: `GPT завершился с кодом ${code ?? sig}.` })
           let text = ''
           try {

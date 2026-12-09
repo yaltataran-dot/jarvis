@@ -1,13 +1,16 @@
 /** The bridge's project-scoped memory for non-dialog callers. The caller authenticates the principal before invoking it. */
 import { createHash } from 'node:crypto'
+import { createMandatoryRules } from './mandatoryRules.mjs'
 import { isSecretName } from './computer.mjs'
 import { hasCredential, inspect } from './contentGuard.mjs'
+import { dotVisible, redactDotRecord } from './dotGate.mjs'
 import { DB, LIMITS, PROJECTS, KnowledgeError, ftsQuery } from './knowledge.mjs'
 import { signatureOf } from './memoryText.mjs'
 import { isVzPersonalTurn } from './vzPrivacy.mjs'
 
 const leadProjects = ['jarvis', 'tech', 'helpers', 'yug-transfer']
 const agentProjects = ['tech', 'helpers', 'yug-transfer']
+const externalAgents = new Set(['dot', 'chatgpt'])
 const principal = (id, role, read = [], write = [], confirm = [], actFor = []) =>
   Object.freeze({ id, role, read: Object.freeze([...read]), write: Object.freeze([...write]),
     confirm: Object.freeze([...confirm]), actFor: Object.freeze([...actFor]) })
@@ -16,9 +19,45 @@ export const DEFAULT_PRINCIPALS = Object.freeze([
   principal('owner', 'owner', PROJECTS, PROJECTS, PROJECTS),
   principal('claude', 'lead', leadProjects, leadProjects, ['tech', 'helpers']),
   ...['codex', 'qwen', 'gpt'].map((id) => principal(id, 'agent', leadProjects, agentProjects)),
+  ...[...externalAgents].map((id) => principal(id, 'agent', agentProjects, agentProjects)),
   ...['instagram', 'yug-dev'].map((id) => principal(id, 'agent', ['yug-transfer'], ['yug-transfer'])),
-  principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity']),
+  principal('hub', 'gateway', [], [], [], ['codex', 'qwen', 'gpt', 'antigravity', 'dot', 'chatgpt']),
 ])
+
+const allowed = (p, right, project) =>
+  PROJECTS.includes(project) && (project !== 'shared' || p.role === 'owner') && p[right]?.includes(project)
+function identity(configured, p) {
+  const caller = configured.get(typeof p === 'string' ? p : p?.id)
+  if (caller?.role === 'gateway') {
+    const agent = configured.get(p?.actFor)
+    const who = agent?.role === 'agent' && caller.actFor?.includes(agent.id) ? agent : null
+    return { who, caller, via: caller.id }
+  }
+  const who = caller === p || (caller?.role !== 'owner' && p?.actFor == null) ? caller : null
+  return { who, caller, via: '' }
+}
+
+export function canReadRule(executor, project) {
+  const who = DEFAULT_PRINCIPALS.find((p) => p.id === executor)
+  return Boolean(who && allowed(who, 'read', project))
+}
+
+function proposeRule(rules, who, draft) {
+  if (!who || !['agent', 'lead', 'owner'].includes(who.role)) return fail(403, 'no-propose')
+  if (!allowed(who, 'write', draft.project)) return fail(403, 'no-write')
+  try {
+    const rule = rules.propose(draft, who.id)
+    if (rule.status !== 'draft') return fail(409, 'rule-version-already-reviewed')
+    return { ok: true, outcome: 'draft-proposed', id: rule.id, version: rule.version }
+  } catch {
+    return fail(422, 'invalid-rule-draft')
+  }
+}
+
+export function createRuleProposer(rules) {
+  const configured = new Map(DEFAULT_PRINCIPALS.map((p) => [p.id, p]))
+  return (caller, draft) => proposeRule(rules, identity(configured, caller).who, draft)
+}
 
 // Solutions are question/answer records; recommendations are notes until reviewed.
 const kinds = new Map([
@@ -91,8 +130,20 @@ function guardSubmission(input, owner) {
   return [...reasons]
 }
 
+function redactDotValue(value) {
+  if (typeof value === 'string') return redactDotRecord(value)
+  if (Array.isArray(value)) return value.map(redactDotValue)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([name, field]) => [name, redactDotValue(field)]))
+  }
+  return value
+}
+
 function collectItem(who, item, items, withheld) {
-  if (who.role !== 'owner' && Object.values(item).flat().some((value) => typeof value === 'string' && !inspect(value).ok)) {
+  if (externalAgents.has(who.id)) {
+    if (!dotVisible(item)) withheld.push([item.target, item.id])
+    else items.push(redactDotValue(item))
+  } else if (who.role !== 'owner' && Object.values(item).flat().some((value) => typeof value === 'string' && !inspect(value).ok)) {
     withheld.push([item.target, item.id])
   } else {
     items.push(item)
@@ -106,6 +157,7 @@ function collectItem(who, item, items, withheld) {
 export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now = () => new Date(), log = () => {} }) {
   const db = kb?.[DB]
   if (kb?.schemaVersion !== 3 || !db || mem?.kb !== kb) throw new KnowledgeError('needs-migration', 'the memory API needs schema 3 and its memory store')
+  const rules = createMandatoryRules(db, { projects: PROJECTS, inspect, now })
   const configured = new Map(principals.map((p) => [p.id, p]))
   const audit = db.prepare(`
     INSERT INTO memory_audit (at, principal, via, action, project, target, target_id, outcome, detail)
@@ -115,23 +167,11 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
   const saveKey = db.prepare('INSERT INTO memory_submission_keys VALUES (?, ?, ?, ?, ?)')
   const stores = { knowledge: kb, lesson: mem.lessons, skill: mem.skills }
   const author = (p) => `${p.role === 'lead' ? 'lead' : 'agent'}:${p.id}`
-  const allowed = (p, right, project) =>
-    PROJECTS.includes(project) && (project !== 'shared' || p.role === 'owner') && p[right]?.includes(project)
   const rulesOnly = (p, project) => p.role === 'agent' && project === 'jarvis'
 
-  function identity(p) {
-    const caller = configured.get(typeof p === 'string' ? p : p?.id)
-    if (caller?.role === 'gateway') {
-      const agent = configured.get(p?.actFor)
-      const who = agent?.role === 'agent' && caller.actFor?.includes(agent.id) ? agent : null
-      return { who, caller, via: caller.id }
-    }
-    const who = caller === p || (caller?.role !== 'owner' && p?.actFor == null) ? caller : null
-    return { who, caller, via: '' }
-  }
 
   function run(action, p, input, fn) {
-    const { who, caller, via } = identity(p)
+    const { who, caller, via } = identity(configured, p)
     const entry = {
       project: PROJECTS.includes(input?.project) ? input.project : '',
       target: '', id: null, detail: '',
@@ -176,6 +216,8 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
     const max = Math.min(limit, 10)
     const items = []
     const withheld = []
+    const external = externalAgents.has(who.id)
+    const externalTransfer = external && project === 'yug-transfer'
     const filters = {
       knowledge: `t.status = 'active' AND t.confidence = 'verified' AND t.provenance IN ('user-explicit','user-confirmed')
         AND (t.expires_at IS NULL OR t.expires_at > ?)${rulesOnly(who, project) ? " AND t.kind = 'rule'" : ''}`,
@@ -187,17 +229,21 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
       // Every kind competes on relevance (bm25): a task about a procedure gets the skill, not the first table's rows.
       const found = []
       for (const [target, table] of tables) {
-        if (rulesOnly(who, project) && target !== 'knowledge') break
+        if ((externalTransfer || rulesOnly(who, project)) && target !== 'knowledge') break
+        const scope = externalTransfer ? "(t.project = ? OR (t.project = 'shared' AND t.topic = 'цены'))" : 't.project = ?'
+        const metadata = external ? ', t.source, t.evidence, t.task_ref' : ''
         const rows = db.prepare(`
-          SELECT t.id, bm25(${table}_fts) AS score FROM ${table}_fts JOIN ${table} t ON t.id = ${table}_fts.rowid
-          WHERE ${table}_fts MATCH ? AND t.project = ? AND ${filters[target]}
+          SELECT t.id${metadata}, bm25(${table}_fts) AS score FROM ${table}_fts JOIN ${table} t ON t.id = ${table}_fts.rowid
+          WHERE ${table}_fts MATCH ? AND ${scope} AND ${filters[target]}
           ORDER BY score, t.id
         `).iterate(query, project, ...(target === 'knowledge' ? [now().toISOString()] : []))
         // A withheld match leaves room for the next eligible result of the same kind.
         let kept = 0
-        for (const { id, score } of rows) {
+        for (const { id, score, source, evidence, task_ref: taskRef } of rows) {
           const before = items.length
-          collectItem(who, { ...stores[target].get(id), target }, items, withheld)
+          const item = { ...stores[target].get(id), target }
+          if (external) Object.assign(item, { source, evidence, taskRef })
+          collectItem(who, item, items, withheld)
           if (items.length > before) {
             found.push({ item: items.pop(), score })
             if (++kept === max) break
@@ -358,6 +404,11 @@ export function createMemoryApi({ kb, mem, principals = DEFAULT_PRINCIPALS, now 
   }
 
   return {
+    proposeRule: (p, input) => run('propose-rule', p, input, (who, draft, entry) => {
+      const result = proposeRule(rules, who, draft)
+      if (result.ok) Object.assign(entry, { target: 'mandatory-rule', id: result.id, detail: String(result.version) })
+      return result
+    }),
     search: (p, input) => run('search', p, input, search),
     submit: (p, input) => run('submit', p, input, submit),
     review: (p, input) => run('review', p, input, review),

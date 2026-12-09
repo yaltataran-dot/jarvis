@@ -19,40 +19,40 @@ import WebSocket from 'ws'
  */
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
 
-const freePort = () =>
-  new Promise((resolve, reject) => {
-    const s = net.createServer()
-    s.once('error', reject)
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address()
-      s.close(() => resolve(port))
-    })
-  })
-
 let home
 const running = []
 
 async function boot(extraEnv = {}) {
-  const port = await freePort()
   const child = spawn(process.execPath, ['bridge/server.mjs'], {
     cwd: ROOT,
-    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: String(port), JARVIS_DRY_ASK: '1', JARVIS_KB: '0', ...extraEnv },
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, JARVIS_DEV_ACCESS: '1', JARVIS_BRIDGE_PORT: '0', JARVIS_DRY_ASK: '1', JARVIS_KB: '0', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let log = ''
-  child.stdout.on('data', (d) => (log += d))
+  let stdout = ''
   child.stderr.on('data', (d) => (log += d))
   running.push(child)
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`bridge did not start:\n${log}`)), 20000)
-    const poll = setInterval(() => {
-      if (/bridge listening/.test(log)) {
-        clearInterval(poll)
-        clearTimeout(t)
-        resolve()
+  const port = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error(`bridge did not start:\n${log}`)), 20000)
+    const onExit = (code, signal) => finish(new Error(`bridge exited ${signal ?? code}:\n${log}`))
+    const finish = (error, port) => {
+      clearTimeout(timeout)
+      child.off('error', finish)
+      child.off('exit', onExit)
+      error ? reject(error) : resolve(port)
+    }
+    child.once('error', finish)
+    child.once('exit', onExit)
+    child.stdout.on('data', (d) => {
+      log += d
+      if (stdout === null) return
+      stdout += d
+      const ready = /bridge listening on ws:\/\/.*:(\d+)\r?\n/.exec(stdout)
+      if (ready) {
+        stdout = null
+        finish(null, Number(ready[1]))
       }
-    }, 50)
-    child.once('exit', (code) => reject(new Error(`bridge exited ${code}:\n${log}`)))
+    })
   })
   return { port, log: () => log }
 }
@@ -87,8 +87,8 @@ let withHosts
 before(async () => {
   home = mkdtempSync(join(tmpdir(), 'jarvis-bind-'))
   ;[plain, withHosts] = await Promise.all([
-    boot(),
-    boot({ JARVIS_ALLOWED_ORIGINS: 'http://box.example:15173', JARVIS_ALLOWED_HOSTS: 'Jarvis.Example' }),
+    boot({ JARVIS_RULES_MODE: 'off' }),
+    boot({ JARVIS_RULES_MODE: 'off', JARVIS_ALLOWED_ORIGINS: 'http://box.example:15173', JARVIS_ALLOWED_HOSTS: 'Jarvis.Example' }),
   ])
 })
 after(async () => {
@@ -113,6 +113,12 @@ after(async () => {
 
 test('the bridge says it listens on loopback, by default', () => {
   assert.match(plain.log(), new RegExp(`bridge listening on ws://127\\.0\\.0\\.1:${plain.port}`))
+})
+
+test('the bridge starts and serves /health without rules configuration', async () => {
+  const plain = await boot()
+  assert.match(plain.log(), /\[rules\] mode=required\b/)
+  assert.equal(await get({ port: plain.port, host: 'localhost' }), 200)
 })
 
 const external = Object.values(networkInterfaces())

@@ -29,11 +29,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { acceptReport, contextPack, logOffered, packText } from './teamMemory.mjs'
 
 const SOCKET = process.env.HUB_SOCKET || './run/hub.sock'
-// Proves to the hub that this is Claude (root-only file); the helpers' user cannot read it (codex audit 06.12.2026).
-const CALLER_TOKEN = (() => { try { return readFileSync(process.env.JARVIS_HUB_CALLER_TOKEN || './config/hub-caller-token', 'utf8').trim() } catch { return '' } })()
+// Prefer the registered client key while older installations still use a shared token.
+const CLIENT = process.env.JARVIS_HUB_CLIENT || 'claude'
+const CLIENT_KEY = (() => { try { return readFileSync(process.env.JARVIS_HUB_KEY, 'utf8').trim() } catch { return '' } })()
+const CALLER_TOKEN = CLIENT_KEY ? '' : (() => { try { return readFileSync(process.env.JARVIS_HUB_CALLER_TOKEN || './config/hub-caller-token', 'utf8').trim() } catch { return '' } })()
 const DATA = process.env.HUB_DATA || './data/agents/hub'
 const LOCAL = process.env.TEAM_LOCAL || './local'
-const OWNER = process.env.TEAM_OWNER || 'jarvis-codex'
+const OWNER = process.env.TEAM_OWNER
 const FILE_MAX = 2 * 1024 * 1024
 const TOTAL_MAX = 30 * 1024 * 1024
 
@@ -46,7 +48,7 @@ const sha = (buf) => createHash('sha256').update(buf).digest('hex')
 function call(method, path, body) {
   return new Promise((ok, fail) => {
     const data = body ? Buffer.from(JSON.stringify(body)) : null
-    const req = request({ socketPath: SOCKET, path, method, headers: { 'x-jarvis-client': 'claude', ...(CALLER_TOKEN ? { 'x-jarvis-hub-token': CALLER_TOKEN } : {}), ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}) }, timeout: 45_000 }, (res) => {
+    const req = request({ socketPath: SOCKET, path, method, headers: { 'x-jarvis-client': CLIENT, ...(CLIENT_KEY ? { 'x-jarvis-key': CLIENT_KEY } : CALLER_TOKEN ? { 'x-jarvis-hub-token': CALLER_TOKEN } : {}), ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}) }, timeout: 45_000 }, (res) => {
       let b = ''
       res.on('data', (d) => (b += d))
       res.on('end', () => {
@@ -79,6 +81,7 @@ function parse(argv) {
 
 /** The owner of the hub's data, by name (the task folder must be the hub's to work in). */
 function ownerIds() {
+  if (!OWNER) die('задайте TEAM_OWNER')
   const line = readFileSync('/etc/passwd', 'utf8').split('\n').find((l) => l.startsWith(`${OWNER}:`))
   if (!line) die(`нет пользователя ${OWNER}`)
   const [, , uid, gid] = line.split(':')
@@ -245,8 +248,10 @@ async function run(o) {
 }
 
 /** A result back into the tree: as is where the original did not change since; three-way where it did; never over a conflict. */
-function apply(id, only) {
+async function apply(id, only) {
   const m = meta(id)
+  const { claim } = await import(process.env.JARVIS_LOCK_MODULE ?? '../agents/tools/jarvis-lock.mjs')
+  await claim(m.root)
   const want = only.length ? new Set(only) : null
   const res = []
   for (const c of changes(id)) {
@@ -353,7 +358,7 @@ try {
     const id = o._[0]
     const list = o._[1] ? [o._[1]] : changes(id).map((c) => c.path)
     process.stdout.write(list.map((p) => diffOf(id, p)).join(''))
-  } else if (cmd === 'apply') code = apply(o._[0], o._.slice(1))
+  } else if (cmd === 'apply') code = await apply(o._[0], o._.slice(1))
   else if (cmd === 'cancel') {
     const r = await call('POST', `/api/jobs/${o._[0]}/cancel`, {})
     process.stdout.write(`${r.body?.status ?? r.body?.error ?? r.status}\n`)

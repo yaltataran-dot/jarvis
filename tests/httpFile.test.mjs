@@ -1,40 +1,33 @@
+import { assertHttpGuards, loadHttp, loadSource, sourceBetween, request } from './serverSource.mjs'
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import http from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, rmSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
-import { FILE_PATH_PREFIX, fileRequest, withinRootsOf } from '../bridge/http/file.mjs'
+import * as fs from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+import { pathWithin } from '../bridge/agentQuery.mjs'
 
 /**
- * GET /file (bridge/http/file.mjs) over real HTTP, against throwaway
- * directories only: an allowed root, a directory outside every root, and a
- * sibling whose name merely starts like the root's. The image types are read
- * from server.mjs, so this tests the bridge's own list. Mostly the refusals:
- * relative paths, `..`, outside roots, symlinks out of the root or onto a
- * non-image, other types, directories, size, read errors. Symlink cases need
- * a platform that lets this user make links; where it cannot, they are
- * skipped and say so (Windows without Developer Mode: EPERM; they were run
- * on Linux). Written against the route while it was still in server.mjs
- * (the last test checked the copy matched; it now checks the wiring).
+ * GET /file in server.mjs with real temporary files and injected read failures. The
+ * request transport is in memory; path resolution and containment use bridge code.
  */
 
-const CORS = { 'access-control-allow-origin': 'https://page.example', vary: 'origin' }
 const serverSrc = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
 /** The bridge's IMAGE_TYPES, as written in server.mjs. */
 const IMAGE_TYPES = Object.fromEntries(
   [...serverSrc.slice(serverSrc.indexOf('const IMAGE_TYPES = {'), serverSrc.indexOf('}', serverSrc.indexOf('const IMAGE_TYPES = {'))).matchAll(/'(\.[a-z]+)': '([a-z/]+)'/g)].map((m) => [m[1], m[2]]),
 )
-const MAX = 64 * 1024
+const MAX = loadSource(sourceBetween('const MAX_FILE_BYTES', '// Under the scripted'), 'MAX_FILE_BYTES')
+const withinRootsOf = (roots) => (path) => pathWithin(roots, path)
 
-let base, root, outside, sibling, server, port
+let base, root, outside, sibling
 let canLink = true
 let linkSkip = ''
 let fsOverride = null
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 255, 0])
 
-before(async () => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'jarvis-file-test-')))
+before(() => {
+  base = realpathSync(mkdtempSync(join(process.cwd(), 'jarvis-file-test-')))
   root = join(base, 'root')
   outside = join(base, 'outside')
   sibling = join(base, 'root-sibling')
@@ -57,29 +50,13 @@ before(async () => {
     canLink = false
     linkSkip = `this user cannot create symbolic links here (${err.code})`
   }
-  const withinRoots = withinRootsOf([root])
-  server = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url?.startsWith(FILE_PATH_PREFIX)) {
-      return void fileRequest(req, res, { cors: CORS, imageTypes: IMAGE_TYPES, maxBytes: MAX, withinRoots, ...(fsOverride ? { fs: fsOverride } : {}) })
-    }
-    res.writeHead(404).end()
-  })
-  await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  port = server.address().port
 })
-after(async () => {
-  await new Promise((r) => server.close(r))
-  rmSync(base, { recursive: true, force: true })
-})
+after(() => rmSync(base, { recursive: true, force: true }))
 
-const get = (path) =>
-  new Promise((ok, no) => {
-    const q = path === undefined ? '/file?' : `/file?path=${encodeURIComponent(path)}`
-    http.get({ host: '127.0.0.1', port, path: q }, (res) => {
-      const parts = []
-      res.on('data', (d) => parts.push(d)).on('end', () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }))
-    }).on('error', no)
-  })
+const get = (path, headers, trusted = true) => request(
+  loadHttp({ IMAGE_TYPES, MAX_FILE_BYTES: MAX, withinRoots: withinRootsOf([root]), isAbsolute, ...(fsOverride ?? fs) }, { trusted }),
+  { url: path === undefined ? '/file?' : `/file?path=${encodeURIComponent(path)}`, headers },
+)
 
 const refused = async (path, why) => {
   const r = await get(path)
@@ -184,21 +161,14 @@ test('the containment check itself: inside only, never the root, never by prefix
   assert.equal(withinRootsOf([])(join(root, 'a.png')), false, 'no roots: nothing')
 })
 
-test('wiring: /file reaches this handler with the bridge\'s types, limit and roots, after the Host and Origin checks', () => {
-  const srv = serverSrc
-  assert.equal(FILE_PATH_PREFIX, '/file?')
-  assert.match(srv, /import \{ FILE_PATH_PREFIX, fileRequest, withinRootsOf \} from '\.\/http\/file\.mjs'/)
-  const route = "if (req.method === 'GET' && req.url?.startsWith(FILE_PATH_PREFIX)) {\n    return fileRequest(req, res, { cors, imageTypes: IMAGE_TYPES, maxBytes: MAX_FILE_BYTES, withinRoots })"
-  assert.ok(srv.includes(route), 'no fs passed: the real one, as before')
-  assert.ok(srv.includes('const withinRoots = withinRootsOf(FILE_ROOTS)\n'), 'the roots are the bridge\'s FILE_ROOTS')
-  assert.ok(srv.includes('const MAX_FILE_BYTES = 25 * 1024 * 1024\n'))
-  const at = srv.indexOf(route)
-  const handler = srv.indexOf('const handleRequest = async (req, res) => {')
-  for (const guard of ['if (!hostAllowed(req.headers.host)) {', 'if (origin && !originAllowed(origin)) {', 'const cors = corsFor(req)']) {
-    const g = srv.indexOf(guard, handler)
-    assert.ok(g > handler && g < at, `${guard} still runs before the route`)
+test('wiring: /file uses resolved roots and the bridge limit after access checks', async () => {
+  assert.match(serverSrc, /const withinRoots = \(real\) => pathWithin\(FILE_ROOTS, real\)/)
+  assert.equal(MAX, 25 * 1024 * 1024)
+  assertHttpGuards("if (req.method === 'GET' && req.url?.startsWith('/file?'))")
+  for (const headers of [{ host: 'evil.example' }, { origin: 'https://evil.example' }]) {
+    const r = await get(join(root, 'shot.png'), headers)
+    assert.equal(r.status, 403)
+    assert.equal(r.headers['access-control-allow-origin'], undefined)
   }
-  assert.ok(srv.indexOf('res.writeHead(404, cors)', at) > at, 'the 404 for anything else still follows')
-  assert.ok(!srv.includes("startsWith('/file?')"), 'the old inline route is gone')
-  assert.ok(!srv.includes('realpath(asked)'), 'the file reading lives in the route module only')
+  assert.equal((await get(join(root, 'shot.png'), {}, false)).status, 403)
 })

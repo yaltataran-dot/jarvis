@@ -1,16 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createSocketState } from '../bridge/socketState.mjs'
+import { loadSource } from './serverSource.mjs'
+import { stateAccessors, stateBindings, stateSource } from './sessionSource.mjs'
+
+const createSocketState = ({ effort }) => loadSource(stateSource, `{ ${stateAccessors} }`, { ...stateBindings, EFFORT: effort })
 
 /**
- * One agent socket's state (bridge/socketState.mjs): the values the connection
- * handler's own `let`s started with, and one object per connection. Behaviour
- * through the handler is in tests/sessionCore.test.mjs, before and after.
+ * Initial state from the active connection handler.
  */
 
 test('a new connection starts as the handler\'s lets did', () => {
-  const s = createSocketState({ effort: 'medium', account: 'backup' })
+  const s = createSocketState({ effort: 'medium', account: 'claude' })
   const { chan, asideLedger, ...plain } = s
   assert.deepEqual(plain, {
     closed: false,
@@ -20,11 +21,12 @@ test('a new connection starts as the handler\'s lets did', () => {
     turnStartedAt: 0,
     turnTools: [],
     turnApiError: null,
+    turnDelivery: null,
     session: null,
     sessionGen: 0,
     sessionId: null,
     asked: false,
-    account: 'backup',
+    account: 'claude',
   })
   assert.equal(chan.closed, false)
   assert.equal(chan.next(), undefined, 'an empty inbox')
@@ -32,8 +34,8 @@ test('a new connection starts as the handler\'s lets did', () => {
 })
 
 test('two connections share nothing: their own inbox, ledger and lists', () => {
-  const a = createSocketState({ effort: 'low', account: 'primary' })
-  const b = createSocketState({ effort: 'low', account: 'primary' })
+  const a = createSocketState({ effort: 'low', account: 'claude' })
+  const b = createSocketState({ effort: 'low', account: 'claude' })
   assert.notEqual(a.chan, b.chan)
   assert.notEqual(a.asideLedger, b.asideLedger)
   assert.notEqual(a.turnTools, b.turnTools)
@@ -45,14 +47,13 @@ test('two connections share nothing: their own inbox, ledger and lists', () => {
   assert.equal(b.asked, false)
 })
 
-test('server.mjs makes one per connection, at the start of the handler, and keeps no per-socket lets of its own', () => {
+test('state is initialized inside the connection handler before opening a session', () => {
   const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
   const at = server.indexOf("wss.on('connection', (socket, req) => {")
-  const made = server.indexOf("  const s = createSocketState({ effort: EFFORT, account: ACCOUNTS.pick() ?? 'primary' })", at)
-  assert.ok(at > 0 && made > at)
-  assert.equal(server.match(/createSocketState\(/g)?.length, 1)
-  const handler = server.slice(at)
-  for (const name of ['closed', 'chan', 'sessionEffort', 'turnMayShow', 'asideLedger', 'lat', 'turnStartedAt', 'turnTools', 'turnApiError', 'session', 'sessionGen', 'sessionId', 'asked', 'account']) {
-    assert.doesNotMatch(handler, new RegExp(`\\blet ${name}\\b`), `${name} is a field of s`)
+  const open = server.indexOf('  const openSession =', at)
+  assert.ok(at >= 0 && open > at)
+  for (const declaration of stateSource.split('\n')) {
+    assert.ok(server.slice(at, open).includes(declaration))
+    assert.ok(!server.slice(0, at).includes(declaration))
   }
 })

@@ -1,3 +1,5 @@
+import { setState as changeState, fromLegacy, MAX_ATTEMPTS, TERMINAL, unknownOutcome } from './jobLifecycle.mjs'
+import { queueRetry, recoverLease } from './jobQueue.mjs'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { WRITE_EFFECTS } from './agents/connectorGrants.mjs'
 import { EMAIL, attachmentsMatch, extrasKey, recipientsOf, sentAttachments } from './mailFiles.mjs'
@@ -5,10 +7,14 @@ import { EMAIL, attachmentsMatch, extrasKey, recipientsOf, sentAttachments } fro
 const ID = /^[a-z][a-z0-9_-]{0,31}$/
 const TOOL = /^[\w./-]{1,410}$/
 const FINAL = new Set(['expired', 'done', 'failed', 'cancelled', 'interrupted', 'limit', 'unauthorized'])
+const isFinal = job => TERMINAL.includes(job.lifecycle?.state) || (FINAL.has(job.status) &&
+  !(job.status === 'expired' && (job.lifecycle ?? fromLegacy(job)).state === 'REVIEW'))
 export const composeTool = { id: 'document.compose', effect: 'read', permission: 'allowed',
   description: 'Assemble supplied plain-text parts into a document or letter, locally.',
   schema: { type: 'object', properties: { parts: { type: 'array', items: { type: 'string' } } }, required: ['parts'] } }
 const DAY = 86_400_000
+const APPROVAL_WINDOW = 15 * 60_000
+const pastDeadline = job => Date.parse(job.createdAt) + DAY <= Date.now()
 
 function bind(value, outputs) {
   if (Array.isArray(value)) return value.map(item => bind(item, outputs))
@@ -129,19 +135,40 @@ export function selectTool(agents, step) {
 
 const NO_FILES = { store(list) { if (present(list)) throw new Error('Вложения сейчас недоступны: письмо не отправлено.'); return [] }, wire: (args) => args }
 
-export function createWorkflows({ state, save, inventory, spawnResearch, invoke, cancelChild = () => {}, files = NO_FILES }) {
+export function createWorkflows({ state, save, inventory, spawnResearch, invoke, canLaunch = () => true, isShuttingDown = () => false, cancelChild = () => {}, files = NO_FILES, setState = changeState, initializeJob = job => setState(job, 'queued') }) {
   const active = new Set()
   const writes = state.workflowWrites ??= {}
   const now = () => new Date().toISOString()
   const get = id => state.jobs.find(job => job.id === id && job.workflow)
-  const finish = (job, status, note) => {
-    job.status = status
+  const finish = (job, status, note, transitioned = false) => {
+    if (!transitioned && TERMINAL.includes(job.lifecycle?.state)) return false
+    const unknown = status === 'interrupted' && (job.workflow.dispatched || startedWrite(job))
+    const alreadyReviewing = job.lifecycle?.state === 'REVIEW' && job.lifecycle.reason === 'unknown-outcome'
+    if (!transitioned && !(unknown && alreadyReviewing) && !setState(job, status, unknown
+      ? { state: 'REVIEW', reason: 'unknown-outcome', actor: 'recovery' } : undefined)) return false
     job.items[0].status = status
     job.note = note
     job.finishedAt = now()
     delete job.workflowWait
     job.announcedAt = null
     save()
+    return true
+  }
+  function start(job, launch = false) {
+    if (job.lifecycle?.state === 'RUNNING') return !launch && !job.lifecycleBlocked
+    const launches = job.workflow.stepLaunches ?? 0
+    if (launch && launches > MAX_ATTEMPTS) {
+      job.notify = true
+      if (setState(job, 'failed', { reason: 'attempts-exhausted' }))
+        finish(job, 'failed', 'Достигнут предел попыток.', true)
+      return false
+    }
+    if (!setState(job, 'queued', { state: 'RUNNING', reason: 'workflow-step' })) return false
+    if (launch) job.workflow.stepLaunches = launches + 1
+    return true
+  }
+  function review(job, reason = 'action-approval') {
+    return start(job) && setState(job, 'waiting-confirmation', { reason })
   }
   function uncertain(job) {
     job.notify = true
@@ -150,8 +177,21 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       ? 'Подтверждение отправки не получено. Проверьте папку «Отправленные». Автоматического повтора не будет.'
       : 'Сервис не подтвердил изменение. Проверьте результат в самом сервисе. Автоматического повтора не будет.')
   }
-  for (const job of state.jobs.filter(job => job.workflow && !FINAL.has(job.status))) {
-    if (job.workflow.dispatched) uncertain(job)
+  function startedWrite(job) {
+    return Object.values(writes).some(write => write.jobId === job.id && write.status === 'started')
+  }
+  for (const job of state.jobs.filter(job => job.workflow)) {
+    if (startedWrite(job)) {
+      job.workflow.dispatched = true
+      if (TERMINAL.includes(job.lifecycle?.state)) save()
+      else uncertain(job)
+    } else if (isFinal(job)) continue
+    else if (unknownOutcome(job)) uncertain(job)
+    else if (job.lifecycle?.state === 'RUNNING') {
+      job.workflow.stepLaunches ??= 1
+      recoverLease(job, now(), setState, true)
+      save()
+    }
   }
 
   // The owner's explicit «Отправь письмо» is the approval for one Gmail send (owner policy 2026-12-06).
@@ -182,27 +222,22 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
         const draft = mailDraft(job)
         return draft && String(draft.to).trim().toLowerCase() === recipient
       })
-      const existing = related.find(job => job.workflow.dispatched || (!FINAL.has(job.status) && !canRenew(job)))
+      const existing = related.find(job => job.workflow.dispatched || !isFinal(job))
         ?? related.find(job => job.status === 'done' && sameMail(mailDraft(job), mail.args))
       if (existing && immediate && existing.status === 'waiting-confirmation' && !existing.workflow.dispatched
           && existing.workflow.confirmation?.mail && sameMail(mailDraft(existing), mail.args))
         approve(existing.workflow.confirmation.code, 'send', true)
       if (existing) return existing
-      // An expired draft can be reused only when the requested letter is exactly the same.
-      const expired = related.find(job => canRenew(job) && sameMail(mailDraft(job), mail.args))
-      if (expired && !activeOffers().some(job => job.id !== expired.id) && renewOffer(expired, false)) {
-        if (immediate) approve(expired.workflow.confirmation.code, 'send', true)
-        return expired
-      }
-      if (expired && (completedMailMatch(expired.workflow.confirmation) || otherDispatch(expired, expired.workflow.confirmation)))
-        throw new Error('Проверьте результат предыдущей отправки этого письма.')
     }
-    if (state.jobs.filter(job => job.workflow && !FINAL.has(job.status)).length >= 5) throw new Error('В очереди уже пять поручений.')
+    if (state.jobs.filter(job => job.workflow && !isFinal(job)).length >= 5) throw new Error('В очереди уже пять поручений.')
     const job = {
       id: `j-${now().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex')}`,
-      agent: 'jarvis', by: 'jarvis', type: 'text', count: 1, task, theme: task.slice(0, 300),
-      createdAt: now(), status: 'queued', notify: true, items: [{ n: 1, status: 'queued' }],
+      agent: 'jarvis', by: 'jarvis', type: 'text', count: 1, task, rulesProject: 'tech', theme: task.slice(0, 300),
+      createdAt: now(), notify: true, status: 'queued', items: [{ n: 1, status: 'queued' }],
       workflow: { steps: plan, next: 0, outputs: {}, ...(immediate ? { sendNow: true } : {}) },
+    }
+    if (!initializeJob(job)) {
+      throw Object.assign(new Error(job.lifecycleBlocked ?? 'Журнал переходов недоступен.'), { code: 'LIFECYCLE_UNAVAILABLE' })
     }
     state.jobs.push(job)
     save()
@@ -241,28 +276,32 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (!action?.approved) return false
     // An approval without its fingerprint (given before this check existed) is not trusted either (codex audit).
     if (action.approvedFingerprint && fingerprintOf(job) === action.approvedFingerprint) return true
+    if (!review(job)) return false
     action.approved = false
     delete action.approvedFingerprint
     // A new revision: a token or an approval issued for the letter as it was can never apply again.
     action.revision = (action.revision ?? 0) + 1
-    job.status = 'waiting-confirmation'
     job.note = 'Письмо изменилось после разрешения. Прежнее разрешение аннулировано, нужно новое.'
     job.notify = true
     save()
     return false
   }
 
-  function activeOffers() {
-    return state.jobs.filter(job => job.status === 'waiting-confirmation' && job.workflow?.confirmation?.until > Date.now()
-      && !job.workflow.confirmation.approved && !job.workflow.dispatched)
+  function activeOffers(renew = false) {
+    return state.jobs.filter(job => {
+      const action = job.workflow?.confirmation
+      return action && !action.approved && !job.workflow.dispatched && !startedWrite(job) &&
+        !isFinal(job) && !pastDeadline(job) &&
+        (job.status === 'waiting-confirmation' && action.until > Date.now() ||
+          renew && ['waiting-confirmation', 'expired'].includes(job.status) && action.until <= Date.now())
+    })
   }
 
-  function canRenew(job) {
-    const plan = job.workflow
-    const action = plan?.confirmation
-    return Boolean(action && !action.approved && !plan.dispatched && action.until <= Date.now()
-      && (['waiting-confirmation', 'expired'].includes(job.status) || (job.status === 'failed' && job.note === 'Срок подтверждения действия истёк.'))
-      && Date.parse(job.createdAt) + DAY > Date.now() && !writes[writeKey(action)])
+  function nextCode() {
+    let code
+    do { code = String(randomInt(100000, 1000000)) }
+    while (state.jobs.some(job => job.workflow?.confirmation?.code === code || job.workflow?.usedCodes?.includes(code)))
+    return code
   }
 
   function completedMailMatch(action) {
@@ -276,47 +315,33 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
   function otherDispatch(job, action) {
     const key = writeKey(action)
     return state.jobs.some(other => other !== job && other.workflow?.confirmation
-      && (other.workflow.dispatched || (!FINAL.has(other.status) && other.workflow.confirmation.approved))
+      && (other.workflow.dispatched || (!isFinal(other) && other.workflow.confirmation.approved))
       && writeKey(other.workflow.confirmation) === key)
   }
 
-  function renewOffer(job, spoken) {
-    if (!canRenew(job) || completedMailMatch(job.workflow.confirmation) || otherDispatch(job, job.workflow.confirmation)) return false
-    const action = job.workflow.confirmation
-    action.until = Date.now() + 15 * 60_000
-    action.revision = (action.revision ?? 0) + 1
-    job.status = 'waiting-confirmation'
-    job.items[0].status = 'queued'
-    job.finishedAt = null
-    job.note = null
-    job.notify = true
-    job.announcedAt = spoken ? now() : null
-    save()
-    return true
-  }
-
   function voiceOffer(renew = false, effect, subject) {
-    let offered = activeOffers()
-    if (renew && !offered.length) {
-      const match = typeof subject === 'string' && subject.trim() ? subject.trim().toLowerCase() : null
-      const expired = state.jobs.filter(job => canRenew(job) && !completedMailMatch(job.workflow.confirmation) && !otherDispatch(job, job.workflow.confirmation)
-        && (!effect || job.workflow.confirmation.effect === effect)
-        && (!match || (job.workflow.confirmation.mail && job.workflow.confirmation.args.subject.trim().toLowerCase() === match)))
-      // Multiple records are equivalent only when every parameter of the frozen action is the same.
-      const byAction = new Map()
-      for (const job of expired) {
-        const key = writeKey(job.workflow.confirmation)
-        if (!byAction.has(key)) byAction.set(key, job)
-      }
-      if (byAction.size > 1) return { reason: 'ambiguous' }
-      const job = byAction.values().next().value
-      if (job && renewOffer(job, true)) offered = [job]
-    }
+    const active = activeOffers()
+    const offered = renew && !active.length ? activeOffers(true) : active
     if (offered.length !== 1) return { reason: offered.length ? 'ambiguous' : 'missing' }
     const job = offered[0]
     const action = job.workflow.confirmation
     if ((effect && action.effect !== effect) || (subject && (!action.mail
         || action.args.subject.trim().toLowerCase() !== subject.trim().toLowerCase()))) return { reason: 'different-action' }
+    if (action.until <= Date.now()) {
+      if (!renew || !setState(job, 'waiting-confirmation', { reason: 'renewed', actor: 'owner' }))
+        return { reason: 'expired' }
+      const code = nextCode()
+      job.workflow.usedCodes = [...new Set([...(job.workflow.usedCodes ?? []), action.code, code])]
+      action.code = code
+      action.revision = (action.revision ?? 0) + 1
+      action.until = Date.now() + APPROVAL_WINDOW
+      delete action.approvedFingerprint
+      delete job.finishedAt
+      job.items[0].status = 'queued'
+      job.note = null
+      job.announcedAt = null
+      save()
+    }
     return { id: job.id, token: tokenFor(job), fingerprint: fingerprintOf(job), revision: action.revision ?? 0, effect: action.effect, alreadyAnnounced: Boolean(job.announcedAt), noticeId: `${job.id}-a${action.code}`, ...preview(job.id) }
   }
 
@@ -325,7 +350,7 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     const action = job?.workflow.confirmation
     if (!action || action.approved || job.workflow.dispatched || typeof token !== 'string')
       return { reason: 'changed' }
-    if (action.until <= Date.now()) return { reason: 'expired' }
+    if (pastDeadline(job) || action.until <= Date.now()) return { reason: 'expired' }
     if (job.status !== 'waiting-confirmation' || tokenFor(job) !== token) return { reason: 'changed' }
     if (activeOffers().length !== 1) return { reason: 'ambiguous' }
     if (decision === 'reject') return cancel(id) ? { id } : { reason: 'changed' }
@@ -335,14 +360,14 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
   }
 
   function approve(code, kind, ownerRequest = false, expect = null) {
-    const job = state.jobs.find(j => j.status === 'waiting-confirmation' && j.workflow?.confirmation?.code === code)
-    if (!job || job.workflow.confirmation.until <= Date.now()) return null
+    const job = state.jobs.find(j => !isFinal(j) && j.status === 'waiting-confirmation' && j.workflow?.confirmation?.code === code)
+    if (!job || pastDeadline(job) || job.workflow.confirmation.until <= Date.now()) return null
     if (kind && kind !== (job.workflow.steps[job.workflow.next].effect === 'send' ? 'send' : 'write')) return null
     // An approval given for a letter the owner heard holds only for exactly that letter.
     if (expect && (expect.id !== job.id || expect.token !== tokenFor(job))) return null
+    if (!setState(job, 'queued', { actor: 'owner', reason: 'approved' })) return null
     job.workflow.confirmation.approved = true
     job.workflow.confirmation.approvedFingerprint = fingerprintOf(job)
-    job.status = 'queued'
     // An owner-requested send reports its real result by voice; a spoken approval keeps the old silent path.
     job.notify = ownerRequest
     job.announcedAt = null
@@ -352,8 +377,11 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
 
   function advance(job, step, result, reply = {}) {
     const plan = job.workflow
+    const final = plan.next + 1 === plan.steps.length
+    if (final && (!start(job) || !setState(job, 'done', { intermediate: result }))) return
     plan.outputs[step.id] = result
     plan.next++
+    delete plan.stepLaunches
     delete plan.child
     delete plan.excluded
     delete plan.retryAt
@@ -390,28 +418,40 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     job.items[0].summary = step.effect === 'send'
       ? (sentTo ? `Письмо для ${sentTo} отправлено. Gmail подтвердил отправку.${filesNote}` : 'Сервис подтвердил отправку.')
       : step.effect === 'read' ? 'Поручение выполнено. Результат доступен в хабе.' : 'Сервис подтвердил изменение. Результат доступен в хабе.'
-    finish(job, 'done', null)
+    finish(job, 'done', null, true)
   }
 
   async function run(job) {
     const plan = job.workflow
     const step = plan.steps[plan.next]
-    if (job.status === 'waiting-confirmation') {
-      if (plan.confirmation.until <= Date.now()) {
-        // Expiration is a recoverable draft state and needs no final failure notification.
+    if (['waiting-confirmation', 'expired'].includes(job.status)) {
+      if (pastDeadline(job)) {
+        if (setState(job, 'expired', { state: 'TIMEOUT', reason: 'deadline' })) {
+          job.notify = false
+          finish(job, 'expired', 'Истёк срок выполнения.', true)
+        }
+      } else if (job.status === 'waiting-confirmation' && plan.confirmation.until <= Date.now() &&
+          setState(job, 'expired', { state: 'REVIEW', reason: 'expired' })) {
         job.notify = false
-        finish(job, 'expired', 'Срок подтверждения действия истёк.')
+        finish(job, 'expired', 'Срок подтверждения действия истёк.', true)
       }
       return
     }
-    if (Date.parse(job.createdAt) + DAY <= Date.now() || (plan.confirmation && plan.confirmation.until <= Date.now())) {
+    if (!canLaunch(job)) return
+    if (pastDeadline(job) || (plan.confirmation && plan.confirmation.until <= Date.now())) {
       job.notify = true
       finish(job, 'failed', 'Истёк срок выполнения. Проверьте подключение и разрешения.')
       return
     }
+    if (plan.dispatched) return uncertain(job)
+    if (job.lifecycle?.state === 'RETRY') {
+      if (!queueRetry(job, now(), setState)) return
+      plan.stepLaunches ??= 1
+      save()
+    }
     if (plan.child) {
       const child = state.jobs.find(x => x.id === plan.child)
-      if (child && !FINAL.has(child.status)) return
+      if (child && !isFinal(child)) return
       if (child?.status === 'done' && child.items[0]?.text) return advance(job, step, child.items[0].text)
       plan.excluded = [...new Set([...(plan.excluded ?? []), child?.agent].filter(Boolean))]
       plan.retryAt = Date.now() + 120_000
@@ -424,10 +464,11 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
         throw new Error('Для письма или отчёта нужны текстовые части.')
       const document = parts.join('\n\n')
       if (!document.trim() || document.length > 40_000) throw new Error('Подготовленный текст пуст или длиннее 40 000 знаков.')
-      return advance(job, step, document)
+      if (start(job, true)) return advance(job, step, document)
+      return
     }
     const agents = await inventory(step.tool)
-    if (job.status !== 'queued') return
+    if (isShuttingDown() || job.status !== 'queued' || !canLaunch(job)) return
     if (plan.retryAt && Date.now() >= plan.retryAt) {
       delete plan.excluded
       delete plan.retryAt
@@ -437,6 +478,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     const route = candidates.find(({ agent }) => !agent.busy)
     if (!route) {
       if (!candidates.length && !job.workflowWait) {
+        if (job.lifecycle?.state !== 'PAUSED' &&
+            !setState(job, 'queued', { state: 'PAUSED', reason: 'workflow-wait' })) return
         job.note = 'Ожидаю инструмент с необходимыми правами. Если сервис требует входа или разрешения, подключите его штатным способом.'
         job.workflowWait = true
         job.notify = true
@@ -452,12 +495,10 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
         if (route.tool.grant?.mailSent) args = gmailArgs(args)
         if (route.tool.grant?.denyArgs?.some(key => Object.hasOwn(args, key) && args[key] != null))
           throw new Error('Параметр записи запрещён политикой подключения.')
-        let code
-        do { code = String(randomInt(100000, 1000000)) }
-        while (state.jobs.some(j => j.workflow?.confirmation?.code === code || j.workflow?.usedCodes?.includes(code)))
+        const code = nextCode()
         plan.usedCodes = [...(plan.usedCodes ?? []), code]
         plan.confirmation = { code, args, agent: route.agent.id, tool: route.tool.id,
-          effect: step.effect, policy: route.tool.policy, mail: route.tool.grant?.mailSent === true, app: route.tool.app, until: Date.now() + 15 * 60_000 }
+          effect: step.effect, policy: route.tool.policy, mail: route.tool.grant?.mailSent === true, app: route.tool.app, until: Date.now() + APPROVAL_WINDOW }
         if (plan.sendNow && plan.confirmation.mail && step.effect === 'send') {
           // Frozen exactly as a confirmed letter would be and dispatched on this same run;
           // the duplicate ledger and the «dispatched» guard below still apply.
@@ -468,7 +509,10 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
           job.note = null
           save()
         } else {
-          job.status = 'waiting-confirmation'
+          if (!review(job)) {
+            delete plan.confirmation
+            return
+          }
           delete job.workflowWait
           job.notify = true
           job.note = null
@@ -486,6 +530,8 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (step.tool === 'research.public') {
       if (typeof args.task !== 'string' || args.task.trim().length < 3 || args.task.length > 2000)
         throw new Error('Укажите задачу исследования длиной от 3 до 2 000 знаков.')
+      if (!start(job, true)) return
+      save()
       spawnResearch(route.agent.id, args.task, job)
       return
     }
@@ -498,9 +544,15 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     }
     // the letter as Gmail gets it: the approved files read again and checked byte for byte (throws: nothing is sent)
     const sendArgs = plan.confirmation?.mail ? files.wire(args) : args
+    // Keep the legacy queued status while a step runs so workflow callers can still cancel it.
+    if (!start(job, true)) return
+    save()
+    const seq = job.lifecycle?.seq
+    const stillRunning = () => !isShuttingDown() && job.status === 'queued' && job.lifecycle?.seq === seq &&
+      (!job.lease || Date.parse(job.lease.expiresAt) > Date.now())
     try {
       const result = await invoke(route.agent.id, { id: route.tool.id, effect: step.effect, policy: plan.confirmation?.policy, args: sendArgs, beforeCall() {
-        if (job.status !== 'queued' || (plan.confirmation && plan.confirmation.until <= Date.now())) return false
+        if (!stillRunning() || (plan.confirmation && plan.confirmation.until <= Date.now())) return false
         if (step.effect !== 'read') {
           if (plan.dispatched || !plan.confirmation?.approved) return false
           // Checked again at the very moment of the call: nothing about the letter may differ from what was approved.
@@ -515,9 +567,14 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
           save()
         }
         return true
-      } })
-      if (job.status !== 'queued') return
+      } }, job)
+      if (!stillRunning()) return
       if (result?.ok && typeof result.text === 'string') return advance(job, step, result.text, result)
+      if (result?.refused && !plan.dispatched) {
+        job.notify = true
+        finish(job, 'failed', result.error)
+        return
+      }
       if (result?.unavailable && !plan.dispatched) return
       if (step.effect === 'read') {
         plan.excluded = [...new Set([...(plan.excluded ?? []), route.agent.id])]
@@ -527,37 +584,47 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
       }
       throw new Error(result?.error ?? 'Сервис не подтвердил выполнение действия.')
     } catch (error) {
+      if (!stillRunning()) return
       if (plan.dispatched) {
         uncertain(job)
         return
       }
-      if (!FINAL.has(job.status)) job.note = 'Ожидает восстановления подключения.'
+      if (!isFinal(job)) job.note = 'Ожидает восстановления подключения.'
     }
   }
 
   async function tick() {
+    if (isShuttingDown()) return
     for (const job of state.jobs) {
-      if (!job.workflow || active.has(job.id) || !['queued', 'waiting-confirmation'].includes(job.status)) continue
+      if (!job.workflow || isFinal(job) || active.has(job.id) ||
+          job.workflow.dispatched || startedWrite(job) || !['queued', 'waiting-confirmation', 'expired'].includes(job.status)) continue
       active.add(job.id)
       void run(job).catch(error => {
+        if (isShuttingDown()) return
         job.notify = true
         finish(job, 'failed', error.message)
-      }).finally(() => active.delete(job.id))
+      }).finally(() => {
+        if (!isShuttingDown() && job.status === 'queued' && job.lifecycle?.state === 'RUNNING' &&
+            (!job.lease || Date.parse(job.lease.expiresAt) > Date.now()) &&
+            setState(job, 'queued', { state: 'PAUSED', reason: 'workflow-between-steps' })) save()
+        active.delete(job.id)
+      })
     }
   }
 
   function cancel(id) {
     const job = get(id)
-    if (!job || FINAL.has(job.status) || job.workflow.dispatched) return false
+    if (!job || isFinal(job) || job.status === 'expired' || job.workflow.dispatched || startedWrite(job)) return false
+    if (!setState(job, 'cancelled', { actor: 'owner', reason: 'cancelled' })) return false
     if (job.workflow.child) cancelChild(job.workflow.child)
     job.notify = true
-    finish(job, 'cancelled', 'Поручение отменено.')
+    finish(job, 'cancelled', 'Поручение отменено.', true)
     return true
   }
 
   function preview(id) {
     const job = get(id)
-    if (job?.status !== 'waiting-confirmation' || job.workflow.confirmation.until <= Date.now()) return null
+    if (job?.status !== 'waiting-confirmation' || pastDeadline(job) || job.workflow.confirmation.until <= Date.now()) return null
     const { args, until, mail, app, tool, effect } = job.workflow.confirmation
     const expiresAt = new Date(until).toISOString()
     return mail ? { to: args.to, ...(args.cc ? { cc: args.cc } : {}), ...(args.bcc ? { bcc: args.bcc } : {}), subject: args.subject, body: args.payload.body.content,
@@ -580,14 +647,14 @@ export function createWorkflows({ state, save, inventory, spawnResearch, invoke,
     if (!state) return null
     const job = get(id)
     const confirmation = job.workflow.confirmation
-    if (job.status === 'waiting-confirmation' && confirmation?.until > Date.now()) {
+    if (!isFinal(job) && !pastDeadline(job) && job.status === 'waiting-confirmation' && confirmation?.until > Date.now()) {
       return { ...state, confirmation: { code: confirmation.code, kind: confirmation.effect === 'send' ? 'send' : 'write' } }
     }
     void tick()
     return state
   }
 
-  /** «Отправь письмо» about a saved letter: send the one pending (or same-day expired) draft without another question. */
+  /** «Отправь письмо» about a saved letter: send the one pending draft without another question. */
   function sendPending(subject, heard = null) {
     const offer = voiceOffer(true, 'send', subject)
     if (!offer.id) return offer

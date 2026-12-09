@@ -1,41 +1,42 @@
+import { assertHttpGuards, loadHttp, request } from './serverSource.mjs'
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import http from 'node:http'
-import { readFileSync } from 'node:fs'
 import { openKnowledge } from '../bridge/knowledge.mjs'
-import { KNOWLEDGE_ANSWER_PATH, MAX_BODY, knowledgeAnswer } from '../bridge/http/knowledge.mjs'
+import { answerRequest } from '../bridge/knowledgeRoute.mjs'
+import { createFactPointers, clientFromHeaders } from '../bridge/factPointer.mjs'
+import { projectFor } from '../bridge/recall.mjs'
+import { answerQuery } from '../bridge/memoryQuery.mjs'
+
+const KNOWLEDGE_ANSWER_PATH = '/knowledge/answer'
+const MAX_BODY = 4096
 
 /**
- * POST /knowledge/answer (bridge/http/knowledge.mjs) over real HTTP: status
- * codes, bodies and headers as the page gets them. Written against the route
- * while it was still in server.mjs (the last test checked the copy matched),
- * so a change in what the page receives shows up here.
+ * The active /knowledge/answer handler against an in-memory SQLite database.
  */
 
-const CORS = { 'access-control-allow-origin': 'https://page.example', vary: 'origin' }
-let kb, server, base
+let kb
 const deferred = []
 const logs = []
 let withKb = true
+const FACT_POINTERS = createFactPointers()
+const deps = {
+  get KNOWLEDGE() { return { kb: withKb ? kb : null } },
+  projectFor, answerRequest, answerQuery, FACT_POINTERS, clientFromHeaders,
+  memoryDeps: () => ({ kb: withKb ? kb : null, mem: null, facts: null }),
+  console: { log: (line) => logs.push(line), warn: (line) => logs.push(line) },
+  setImmediate: (fn) => deferred.push(fn),
+}
 
-before(async () => {
+before(() => {
   kb = openKnowledge({ dir: ':memory:' })
   kb.add({ question: 'Какой у меня любимый кофе', answer: 'Капучино без сахара', provenance: 'user-explicit' })
-  server = http.createServer((req, res) => {
-    if (req.method === 'POST' && req.url === KNOWLEDGE_ANSWER_PATH) {
-      return void knowledgeAnswer(req, res, { cors: CORS, kb: withKb ? kb : null, log: (l) => logs.push(l), defer: (fn) => deferred.push(fn) })
-    }
-    res.writeHead(404).end()
-  })
-  await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  base = `http://127.0.0.1:${server.address().port}${KNOWLEDGE_ANSWER_PATH}`
 })
-after(async () => {
-  await new Promise((r) => server.close(r))
-  kb.close()
-})
+after(() => kb.close())
 
-const post = (body) => fetch(base, { method: 'POST', body, headers: { 'content-type': 'application/json' } })
+async function post(body) {
+  const res = await request(loadHttp(deps), { method: 'POST', url: KNOWLEDGE_ANSWER_PATH, body })
+  return new Response(res.body, { status: res.status, headers: res.headers })
+}
 
 test('a question the user has answered before: 200, the answer and its id, no-store, the CORS headers; the use is counted after', async () => {
   deferred.length = 0
@@ -51,6 +52,7 @@ test('a question the user has answered before: 200, the answer and its id, no-st
   assert.equal(typeof j.id, 'number', 'the record id, as the knowledge base keeps it')
   assert.equal(typeof j.ms, 'number')
   assert.equal(deferred.length, 1, 'counting the use waits until the answer is sent')
+  assert.deepEqual(FACT_POINTERS.get(clientFromHeaders({})), [j.id])
   deferred[0]()
 })
 
@@ -87,36 +89,29 @@ test('a body that is not JSON: 400 "bad json", with the CORS headers', async () 
   assert.equal(r.headers.get('access-control-allow-origin'), 'https://page.example')
 })
 
-test(`a body over ${MAX_BODY} characters is refused: 413 "body too large", or the connection is cut while it is still sending`, async () => {
+test(`a body over ${MAX_BODY} characters destroys the request and attempts a 413`, async () => {
   assert.equal(MAX_BODY, 4096)
-  try {
-    const r = await post(JSON.stringify({ text: 'x'.repeat(MAX_BODY + 100) }))
-    assert.equal(r.status, 413)
-    assert.equal(await r.text(), 'body too large')
-  } catch (err) {
-    // The handler destroys the request as soon as it is too long; a client
-    // still writing can see the socket close before it reads the 413.
-    assert.match(String(err?.cause?.code ?? err?.code ?? err), /ECONNRESET|EPIPE|UND_ERR_SOCKET|other side closed/)
-  }
+  const res = await request(loadHttp(deps), {
+    method: 'POST', url: KNOWLEDGE_ANSWER_PATH, body: JSON.stringify({ text: 'x'.repeat(MAX_BODY + 100) }),
+  })
+  assert.equal(res.status, 413)
+  assert.equal(res.body.toString(), 'body too large')
+  assert.equal(res.requestDestroyed, true)
 })
 
 test('logs carry hit or miss and timings, never the words asked', () => {
-  assert.ok(logs.some((l) => /knowledge_hit id=/.test(l)))
-  assert.ok(logs.some((l) => /knowledge_miss reason=/.test(l)))
+  assert.ok(logs.some((l) => /knowledge_hit id=\d+.*\dms/.test(l)))
+  assert.ok(logs.some((l) => /knowledge_miss reason=\S+.*\dms/.test(l)))
   assert.ok(logs.every((l) => !/кофе|собак/i.test(l)))
 })
 
-test('wiring: the bridge routes the same request to this handler, after its Host and Origin checks', () => {
-  const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.equal(KNOWLEDGE_ANSWER_PATH, '/knowledge/answer')
-  assert.match(server, /import \{ KNOWLEDGE_ANSWER_PATH, knowledgeAnswer \} from '\.\/http\/knowledge\.mjs'/)
-  const route = "if (req.method === 'POST' && req.url === KNOWLEDGE_ANSWER_PATH) {\n    return knowledgeAnswer(req, res, { cors, kb: KNOWLEDGE.kb, log: (line) => console.log(line), defer: setImmediate })"
-  assert.ok(server.includes(route), 'same arguments as the code it replaced')
-  const at = server.indexOf(route)
-  const handler = server.indexOf('const handleRequest = async (req, res) => {')
-  for (const guard of ['if (!hostAllowed(req.headers.host)) {', 'if (origin && !originAllowed(origin)) {', 'const cors = corsFor(req)']) {
-    const g = server.indexOf(guard, handler)
-    assert.ok(g > handler && g < at, `${guard} still runs before the route`)
+test('wiring: /knowledge/answer uses the active knowledge and memory paths behind access checks', async () => {
+  assertHttpGuards("if (req.method === 'POST' && req.url === '/knowledge/answer')")
+  const r = await request(loadHttp(deps, { trusted: false }), { method: 'POST', url: KNOWLEDGE_ANSWER_PATH })
+  assert.equal(r.status, 403)
+  for (const headers of [{ host: 'evil.example' }, { origin: 'https://evil.example' }]) {
+    const denied = await request(loadHttp(deps), { method: 'POST', url: KNOWLEDGE_ANSWER_PATH, headers })
+    assert.equal(denied.status, 403)
+    assert.equal(denied.headers['access-control-allow-origin'], undefined)
   }
-  assert.ok(!server.includes("req.url === '/knowledge/answer'"), 'the old inline route is gone')
 })

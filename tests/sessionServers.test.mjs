@@ -1,48 +1,54 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { sessionServers } from '../bridge/sessionServers.mjs'
+import { loadSource } from './serverSource.mjs'
+import { opening, sessionBindings } from './sessionSource.mjs'
 
-/**
- * The MCP servers one connection's agent session is given
- * (bridge/sessionServers.mjs), moved out of server.mjs's session options
- * unchanged. Written after the move: these are only reached from inside a
- * model turn. The display tools are called through the MCP SDK's own handler
- * table, as tests/display.test.mjs does.
- */
+const constructors = async () => ({
+  displayServer: (await import('../bridge/panels.mjs')).displayServer,
+  uiServer: (await import('../bridge/ui.mjs')).uiServer,
+  chromeServer: (await import('../bridge/chrome.mjs')).chromeServer,
+  visionServer: (await import('../bridge/vision.mjs')).visionServer,
+  controlPanelServer: (await import('../bridge/controlPanel.mjs')).controlPanelServer,
+  pcServer: (await import('../bridge/pc.mjs')).pcServer,
+  musicServer: (await import('../bridge/music.mjs')).musicServer,
+  calendarServer: (await import('../bridge/calendar.mjs')).calendarServer,
+  balanceServer: (await import('../bridge/balance.mjs')).balanceServer,
+})
 
 const CARD = { title: 'ПОГОДА', html: '<div><span class="hud-metric">+9</span><span class="hud-unit">Москва</span></div>' }
 
-function rig({ live = true, mayShow = true, configured = {} } = {}) {
+async function rig({ live = true, mayShow = true, configured = {} } = {}) {
   const sent = []
   const state = { live, mayShow }
-  const servers = sessionServers({
-    configured,
-    send: (f) => sent.push(f),
-    live: () => state.live,
-    mayShow: () => state.mayShow,
-    ask: async () => ({}),
-    allowWrites: false,
-    pcRoots: [process.cwd()],
-    ym: {},
-    cal: {},
-  })
-  const call = (server, tool, args) => servers[server].instance._registeredTools[tool].handler(args, {})
-  return { servers, sent, state, call }
+  const servers = loadSource(
+    'let turnMayShow = state.mayShow\n' + opening,
+    '{ openSession, setMayShow(value) { turnMayShow = value } }',
+    sessionBindings({
+      ...await constructors(), TEST_AGENT: false, state, chan: {},
+      send: (f) => sent.push(f), turns: { live: () => state.live }, ask: async () => ({}),
+      ALLOW_WRITES: false, PC_ROOTS: [process.cwd()], YM: {}, CAL: {}, balanceSources: () => [],
+      LIVE_REGISTRY: { configured: () => configured, attach() {} },
+      query: (req) => req.options.mcpServers,
+    }),
+  )
+  const setMayShow = (value) => servers.setMayShow(value)
+  const { agent } = servers.openSession(null)
+  const call = (server, tool, args) => agent[server].instance._registeredTools[tool].handler(args, {})
+  return { servers: agent, sent, state, call, setMayShow }
 }
 
-test('everything Claude Code has configured, then the bridge\'s own seven, which win a name clash', () => {
-  const r = rig({ configured: { alpha: { command: 'a' }, jarvis: { command: 'impostor' } } })
-  assert.deepEqual(Object.keys(r.servers), ['alpha', 'jarvis', 'jarvis_ui', 'jarvis_chrome', 'jarvis_eyes', 'jarvis_pc', 'jarvis_music', 'jarvis_calendar'])
+test('everything Claude Code has configured, then the bridge\'s own nine, which win a name clash', async () => {
+  const r = await rig({ configured: { alpha: { command: 'a' }, jarvis: { command: 'impostor' } } })
+  assert.deepEqual(Object.keys(r.servers), ['alpha', 'jarvis', 'jarvis_ui', 'jarvis_chrome', 'jarvis_eyes', 'jarvis_panel', 'jarvis_pc', 'jarvis_music', 'jarvis_calendar', 'jarvis_balance'])
   assert.equal(r.servers.alpha.command, 'a')
   assert.notEqual(r.servers.jarvis.command, 'impostor')
-  for (const k of ['jarvis', 'jarvis_ui', 'jarvis_chrome', 'jarvis_eyes', 'jarvis_pc', 'jarvis_music', 'jarvis_calendar']) {
+  for (const k of ['jarvis', 'jarvis_ui', 'jarvis_chrome', 'jarvis_eyes', 'jarvis_panel', 'jarvis_pc', 'jarvis_music', 'jarvis_calendar', 'jarvis_balance']) {
     assert.equal(r.servers[k].type, 'sdk', `${k} is an in-process server`)
   }
 })
 
 test('what the display draws reaches the page only while the turn is still wanted, read when the tool is called', async () => {
-  const r = rig()
+  const r = await rig()
   await r.call('jarvis', 'display', CARD)
   assert.equal(r.sent.length, 1)
   // display composes its card as a blade (panels.mjs), sent through the same live() gate.
@@ -58,22 +64,28 @@ test('what the display draws reaches the page only while the turn is still wante
 
 test('a composed panel only when the question asked to see something, read when the tool is called', async (t) => {
   t.mock.method(console, 'log', () => {})
-  const r = rig({ mayShow: false })
+  const r = await rig({ mayShow: false })
   await r.call('jarvis', 'display', CARD)
   assert.equal(r.sent.length, 0)
-  r.state.mayShow = true
+  r.setMayShow(true)
   await r.call('jarvis', 'display', CARD)
   assert.equal(r.sent.length, 1)
 })
 
-test('server.mjs builds the set per connection with its own send, the turn queue\'s live, the question\'s mayShow and the camera\'s ask', () => {
-  const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(
-    server,
-    /mcpServers: sessionServers\(\{\n {12}configured: MCP_SERVERS,\n {12}send,\n(?: {12}\/\/.*\n)? {12}live: \(\) => turns\.live\(\),\n {12}mayShow: \(\) => s\.turnMayShow,\n {12}ask,\n {12}allowWrites: ALLOW_WRITES,\n {12}pcRoots: PC_ROOTS,\n {12}ym: YM,\n {12}cal: CAL,\n {10}\}\),/,
-  )
-  // Inside the session's `open` (sessionLifecycle.mjs calls it for every session), so a new set each time, as before.
-  const open = server.indexOf('    open: (resume) =>\n      query({')
-  const end = server.indexOf('    pump: (q, gen) => pump(q, gen),', open)
-  assert.ok(open > 0 && server.indexOf('mcpServers: sessionServers({', open) > open && server.indexOf('mcpServers: sessionServers({', open) < end)
+test('each session owns its MCP wiring, and the scripted agent excludes ambient tools', () => {
+  assert.match(opening, /const initial = LIVE_REGISTRY\?\.configured\(\) \?\? \{\}/)
+  assert.match(opening, /request\.options\.mcpServers = \{ \.\.\.initial, \.\.\.local \}\n    const agent = query\(request\)/)
+  assert.match(opening, /\(panel\) => turns\.live\(\) && send\(\{ type: 'panel', panel \}\)/)
+  assert.match(opening, /\(blade\) => turns\.live\(\) && send\(\{ type: 'blade', blade \}\)/)
+  assert.match(opening, /mayShow: \(\) => turnMayShow/)
+  assert.match(opening, /jarvis_eyes: visionServer\(ask\)/)
+  assert.match(opening, /jarvis_panel: controlPanelServer\(ask\)/)
+  assert.match(opening, /chromeServer\(\{ allowWrites: ALLOW_WRITES \}\)/)
+  assert.match(opening, /pcServer\(\{ roots: PC_ROOTS,/)
+  assert.match(opening, /musicServer\(YM\)/)
+  assert.match(opening, /calendarServer\(CAL\)/)
+  const open = loadSource(opening, 'openSession', sessionBindings({ chan: {}, query: (req) => req.options.mcpServers }))
+  const a = open().agent
+  assert.deepEqual(Object.keys(a), ['jarvis', 'jarvis_ui'])
+  assert.notEqual(open().agent, a)
 })

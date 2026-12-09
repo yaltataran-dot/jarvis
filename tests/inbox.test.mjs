@@ -1,3 +1,4 @@
+import { sourceBetween } from './serverSource.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -78,25 +79,17 @@ test('the socket closing ends the generator too', async () => {
 
 test('server.mjs: one inbox per session, closed before it is replaced, read as next ?? wait, handed with put', () => {
   const server = readFileSync(new URL('../bridge/server.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  // The inbox lives on the socket's state, `s` (socketState.mjs), and is read by the input
-  // generator (sessionInput.mjs) that each session is opened on.
-  const input = readFileSync(new URL('../bridge/sessionInput.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.match(input, /const item = ch\.next\(\) \?\? \(await ch\.wait\(\)\)\n {6}if \(s\.closed \|\| ch\.closed \|\| item == null\) return/)
-  assert.match(server, /prompt: userMessages\(s\.chan\),/)
-  assert.equal(input.match(/s\.chan\.|\.put\(/g), null, 'the reader neither puts nor reaches past the inbox it is given')
-  // A session replaced closes its inbox first (sessionLifecycle.mjs: switch login, restart, resume).
-  const life = readFileSync(new URL('../bridge/sessionLifecycle.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.equal(life.match(/s\.chan\.close\(\)\n\s+s\.chan = createInbox\(\)/g)?.length, 3, 'switch login, restart, resume')
-  assert.equal(life.match(/s\.chan\.close\(\)/g)?.length, 3)
-  assert.equal(server.match(/s\.chan\.close\(\)/g)?.length, 1, 'and on a closed socket')
-  // A dead stream closes it too, then the socket (sessionStream.mjs).
-  const stream = readFileSync(new URL('../bridge/sessionStream.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
-  assert.equal(stream.match(/s\.chan\.close\(\)/g)?.length, 1, 'and on a dead stream')
-  assert.match(stream, /s\.closed = true\n\s+turns\.close\(\)\n\s+s\.chan\.close\(\)\n\s+q\.close\?\.\(\)\n\s+closeSocket\(\)/)
-  assert.match(server, /closeSocket: \(\) => socket\.close\(\),/)
-  assert.equal(stream.match(/s\.chan\.put\(/g), null, 'the stream puts no question in')
-  assert.equal(server.match(/s\.chan\.put\(/g)?.length, 1, 'only primary.hand puts a question in')
+  const input = sourceBetween('async function* userMessages(', '  const send =')
+  assert.match(input, /const item = ch\.next\(\) \?\? \(await ch\.wait\(\)\)\n {6}if \(closed \|\| ch\.closed \|\| item == null\) return/)
+  assert.match(server, /prompt: userMessages\(chan, async /)
+  assert.doesNotMatch(input, /\bchan\b|\.put\(/)
+  const rulesChange = sourceBetween('if (session && sessionRules !== rules.prompt)', 'sessionRules = rules.prompt')
+  assert.match(rulesChange, /chan\.close\(\)\n\s+chan = createInbox\(\)/)
+  assert.equal(server.replace(rulesChange, '').match(/chan\.close\(\)\n\s+chan = createInbox\(\)/g)?.length, 2, 'restart and resume')
+  assert.equal(server.match(/chan\.close\(\)/g)?.length, 5)
+  assert.match(server, /closed = true\n\s+turns\.close\(\)\n\s+chan\.close\(\)\n\s+s\.close\?\.\(\)\n\s+socket\.close\(\)/)
+  assert.match(server, /socket\.on\('close',[\s\S]*?closed = true[\s\S]*?turns\.close\(\)\n\s+chan\.close\(\)/)
+  assert.equal(server.match(/chan\.put\(/g)?.length, 1)
   assert.doesNotMatch(server, /chan\.(inbox|deliver)|chan\.closed = /)
-  const state = readFileSync(new URL('../bridge/socketState.mjs', import.meta.url), 'utf8')
-  assert.match(state, /chan: createInbox\(\),/, 'one inbox from the start, per connection')
+  assert.match(server, /wss\.on\('connection',[\s\S]*?let chan = createInbox\(\)/)
 })
