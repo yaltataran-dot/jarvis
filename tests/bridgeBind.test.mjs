@@ -87,8 +87,8 @@ let withHosts
 before(async () => {
   home = mkdtempSync(join(tmpdir(), 'jarvis-bind-'))
   ;[plain, withHosts] = await Promise.all([
-    boot(),
-    boot({ JARVIS_ALLOWED_ORIGINS: 'http://box.example:15173', JARVIS_ALLOWED_HOSTS: 'Jarvis.Example' }),
+    boot({ JARVIS_RULES_MODE: 'off' }),
+    boot({ JARVIS_RULES_MODE: 'off', JARVIS_ALLOWED_ORIGINS: 'http://box.example:15173', JARVIS_ALLOWED_HOSTS: 'Jarvis.Example' }),
   ])
 })
 after(async () => {
@@ -113,6 +113,12 @@ after(async () => {
 
 test('the bridge says it listens on loopback, by default', () => {
   assert.match(plain.log(), new RegExp(`bridge listening on ws://127\\.0\\.0\\.1:${plain.port}`))
+})
+
+test('the bridge starts and serves /health without rules configuration', async () => {
+  const plain = await boot()
+  assert.match(plain.log(), /\[rules\] mode=required\b/)
+  assert.equal(await get({ port: plain.port, host: 'localhost' }), 200)
 })
 
 const external = Object.values(networkInterfaces())

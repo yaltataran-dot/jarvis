@@ -35,7 +35,7 @@ writeRegistry()
 const uiHeaders = { 'x-jarvis-client': 'ui', 'x-jarvis-key': key }
 const bridgeHeaders = { 'x-jarvis-client': 'bridge', 'x-jarvis-hub-token': token }
 const env = { ...process.env, HUB_DATA: join(dir, 'data'), HUB_SOCKET: socketPath,
-  HUB_CALLER_HASH: join(dir, 'hash'), HUB_CLIENTS: registryPath, HUB_LEGACY_TOKEN: '1' }
+  HUB_CALLER_HASH: join(dir, 'hash'), HUB_CLIENTS: registryPath, HUB_LEGACY_TOKEN: '1', HUB_RULES_MODE: 'off' }
 delete env.HUB_SOCKET_GROUP
 delete env.JARVIS_DOT_TOKEN
 const startHub = (overrides = {}) => spawn(process.execPath, [join(HERE, '..', 'server.mjs')], {
@@ -379,6 +379,7 @@ test('concurrent POSTs with the same request key create one job and survive rest
 test('startup reads a legacy running job and recovers its saved answer', async () => {
   const id = 'j-20261208-000004'
   const expiredId = 'j-20261208-000005'
+  const inconsistentId = 'j-20261208-000006'
   const data = join(dir, 'recovery')
   const socket = join(dir, 'recovery.sock')
   const jobDir = join(data, 'jobs', id)
@@ -390,6 +391,10 @@ test('startup reads a legacy running job and recovers its saved answer', async (
   }, {
     id: expiredId, agent: 'dot', type: 'text', status: 'queued', by: 'jarvis', notify: true,
     createdAt: '2020-01-01T00:00:00.000Z', items: [{ n: 1, status: 'queued' }],
+  }, {
+    id: inconsistentId, agent: 'chatgpt', type: 'text', status: 'queued', by: 'jarvis',
+    createdAt: new Date().toISOString(), items: [{ n: 1, status: 'queued' }],
+    lifecycle: { state: 'COMPLETED', seq: 4, attempt: 1, since: null, reason: null },
   }] }))
   const instance = startHub({ HUB_DATA: data, HUB_SOCKET: socket })
   try {
@@ -406,6 +411,18 @@ test('startup reads a legacy running job and recovers its saved answer', async (
     assert.equal(notice.status, 200)
     assert.deepEqual(notice.body.jobs.map(j => j.id), [expiredId])
     assert.equal(notice.body.jobs[0].note, 'Срок ожидания исполнителя истёк')
+    assert.equal(notice.body.jobs[0].lifecycle.state, 'TIMEOUT')
+    const inconsistentPath = '/api/jobs/' + inconsistentId
+    const cancel = await call('POST', inconsistentPath + '/cancel', bridgeHeaders, {}, socket)
+    assert.equal(cancel.status, 409)
+    const unchanged = await call('GET', inconsistentPath, bridgeHeaders, undefined, socket)
+    assert.equal(unchanged.body.status, 'queued')
+    assert.equal(unchanged.body.lifecycle.state, 'COMPLETED')
+    const journal = readFileSync(join(data, 'job-transitions.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(journal.findLast(entry => entry.job === expiredId).to, 'TIMEOUT')
+    const refusal = journal.findLast(entry => entry.job === inconsistentId)
+    assert.deepEqual([refusal.event, refusal.from, refusal.to, refusal.seq],
+      ['violation', 'COMPLETED', 'CANCELLED', 4])
   } finally {
     if (instance.exitCode === null) {
       instance.kill()
@@ -498,6 +515,116 @@ test('ChatGPT is a pull-only text agent for bridge and Claude', async () => {
   assert.equal((await call('GET', '/api/inbox', bridgeHeaders)).status, 403)
 })
 
+test('coordinator routes require jobs:read and return bounded, visible metadata', { skip: !root }, async t => {
+  const gatewayKey = randomBytes(32).toString('base64url')
+  const client = { id: 'chatgpt-gateway', kind: 'external', scopes: ['jobs:read'], keys: [hash(gatewayKey)] }
+  registryClients.push(client)
+  writeRegistry()
+  t.after(() => {
+    registryClients.splice(registryClients.indexOf(client), 1)
+    writeRegistry()
+  })
+  const gateway = { 'x-jarvis-client': client.id, 'x-jarvis-key': gatewayKey }
+  const data = join(dir, 'coordinator')
+  const socket = join(dir, 'coordinator.sock')
+  mkdirSync(data)
+  const planted = 'canary-text'
+  const since = new Date(Date.now() - 10 * 60_000).toISOString()
+  const expiresAt = new Date(Date.now() + 2 * 60_000).toISOString()
+  const states = {
+    CREATED: 'created', QUEUED: 'queued', CLAIMED: 'running', RUNNING: 'running', PAUSED: 'queued',
+    RETRY: 'queued', REVIEW: 'waiting-confirmation', COMPLETED: 'done', FAILED: 'failed',
+    CANCELLED: 'cancelled', TIMEOUT: 'expired',
+  }
+  const makeJob = (state, i, own = true) => ({
+    id: 'j-20261208-' + i.toString(16).padStart(6, '0'), by: own ? client.id : 'jarvis',
+    agent: 'chatgpt', type: 'text', status: states[state], createdAt: since, task: planted,
+    deadlineAt: states[state] === 'queued' ? expiresAt : since,
+    items: [{ n: 1, status: states[state], text: planted }],
+    lifecycle: { state, attempt: state === 'RETRY' ? 2 : 1, since, seq: 105 },
+    ...(['CLAIMED', 'RUNNING'].includes(state) ? {
+      lease: { holder: client.id, expiresAt, renewedAt: since }, inboxClaim: planted,
+    } : {}),
+  })
+  const jobs = Object.keys(states).map((state, i) => makeJob(state, i))
+  const running = jobs.find(job => job.lifecycle.state === 'RUNNING')
+  const foreign = makeJob('RUNNING', 999, false)
+  const reviews = Array.from({ length: 105 }, (_, i) => makeJob('REVIEW', 100 + i))
+  const failures = Array.from({ length: 225 }, (_, i) => makeJob('FAILED', 300 + i))
+  const completed = jobs.find(job => job.lifecycle.state === 'COMPLETED')
+  writeFileSync(join(data, 'state.json'), JSON.stringify({ jobs: [...jobs, foreign, ...reviews, ...failures],
+    workflowWrites: { receipt: { jobId: completed.id, status: 'started' } },
+  }))
+  const journal = [...jobs, ...failures].flatMap(job => {
+    const count = job === running ? 105 : 1
+    return Array.from({ length: count }, (_, i) => ({
+      event: 'migration', job: job.id, seq: 106 - count + i, to: job.lifecycle.state, from: null, at: since,
+      rules: { seq: 1, text: planted }, error: job.lifecycle.state === 'FAILED' ? planted : null,
+      intermediate: { note: planted, length: 14, sha256: 'a'.repeat(64) },
+    }))
+  })
+  for (const job of [running, foreign]) journal.push({
+    event: 'intermediate', job: job.id, seq: 105, at: since, intermediate: { length: 14, sha256: 'a'.repeat(64) },
+  })
+  const orphanId = 'j-20261208-abcdef'
+  mkdirSync(join(data, 'jobs', orphanId, 'work'), { recursive: true })
+  writeFileSync(join(data, 'jobs', orphanId, 'work', 'file.txt'), 'staged')
+  journal.push({ event: 'created', job: orphanId, seq: 1, to: 'CREATED', at: since })
+  const journalPath = join(data, 'job-transitions.jsonl')
+  writeFileSync(journalPath, journal.map(entry => JSON.stringify(entry) + '\n').join('') + 'invalid\n')
+  const instance = startHub({ HUB_DATA: data, HUB_SOCKET: socket })
+  t.after(() => instance.kill())
+  await ready(instance, socket)
+  const api = (path, headers = gateway) => call('GET', path, headers, undefined, socket)
+  const path = '/api/jobs/' + running.id + '/history'
+  for (const endpoint of ['/api/overview', path]) {
+    assert.equal((await api(endpoint, uiHeaders)).status, 403)
+    assert.equal((await api(endpoint, {})).status, 403)
+  }
+  const overview = await api('/api/overview')
+  assert.equal(overview.status, 200)
+  assert.ok(overview.body.warnings.some(warning => warning.includes('corrupt lifecycle journal')))
+  assert.ok(!overview.body.needsOwner.some(row => row.job === orphanId))
+  const ownerOverview = await api('/api/overview', { ...bridgeHeaders, 'x-jarvis-client': 'claude' })
+  assert.equal(ownerOverview.status, 200)
+  assert.ok(ownerOverview.body.needsOwner.some(row => row.job === orphanId && row.reason === 'orphan'))
+  assert.ok(readFileSync(journalPath, 'utf8').includes('"event":"orphan"'))
+  const { at, rules, counts, active, agents, stuck, overdue, attempts, errors, intermediate, needsOwner } = overview.body
+  assert(Number.isFinite(Date.parse(at)))
+  assert.deepEqual(Object.keys(rules), ['mode', 'seq'])
+  assert.deepEqual(counts.byState, {
+    CREATED: 1, QUEUED: 2, CLAIMED: 1, RUNNING: 1, PAUSED: 1, RETRY: 0,
+    REVIEW: 106, COMPLETED: 1, FAILED: 226, CANCELLED: 1, TIMEOUT: 1,
+  })
+  assert.deepEqual(Object.keys(active[0]), ['id', 'agent', 'type', 'project', 'state', 'attempt', 'since', 'leaseExpiresAt', 'executor'])
+  assert.equal(active.length, 2)
+  assert(agents.every(agent => Array.isArray(agent.activeJobs) && typeof agent.busy === 'boolean' &&
+    typeof agent.free === 'boolean' && Object.hasOwn(agent, 'hold')))
+  assert(stuck.some(job => job.id === running.id))
+  assert.equal(overdue.length, 100)
+  assert.equal(attempts.jobsWithRetries.length, 1)
+  assert.equal(attempts.max, 3)
+  assert.equal(errors.length, 20)
+  const recentFailures = new Set(failures.slice(-200).map(job => job.id))
+  assert.ok(errors.every(error => recentFailures.has(error.job)))
+  assert.equal(needsOwner.length, 100)
+  assert.ok(ownerOverview.body.needsOwner.some(row => row.job === completed.id && row.reason === 'write-without-result'), JSON.stringify(ownerOverview.body.needsOwner.filter(row => row.job === completed.id)))
+  assert.deepEqual(intermediate.map(result => result.job), [running.id])
+  assert.equal(intermediate[0].length, 14)
+  assert(intermediate[0].note.length > 0 && intermediate[0].note.length <= 200)
+  assert(!JSON.stringify(overview.body).includes(foreign.id))
+  const history = await api(path)
+  assert.equal(history.status, 200)
+  assert.deepEqual(history.body.transitions.map(entry => entry.seq), Array.from({ length: 100 }, (_, i) => i + 6))
+  const failedHistory = await api('/api/jobs/' + failures[0].id + '/history')
+  assert.equal(failedHistory.status, 200)
+  assert.equal(failedHistory.body.transitions[0].error, 'Execution failed')
+  assert.equal((await api('/api/jobs/' + foreign.id + '/history')).status, 404)
+  for (const body of [overview.body, history.body, failedHistory.body]) {
+    assert.doesNotMatch(JSON.stringify(body), /"task"|"answer"|planted-private-coordinator-text/)
+  }
+})
+
 test('gateway inbox claims and results are atomic, durable, scoped and announceable', { skip: !root }, async () => {
   const gatewayKey = randomBytes(32).toString('base64url')
   registryClients.push({ id: 'chatgpt-gateway', kind: 'external', scopes: ['inbox', 'jobs:research', 'jobs:read'], keys: [hash(gatewayKey)] })
@@ -506,6 +633,8 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
   const data = join(dir, 'inbox')
   const socket = join(dir, 'inbox.sock')
   const stateFile = join(data, 'state.json')
+  const journal = join(data, 'job-transitions.jsonl')
+  const history = id => readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.job === id && entry.event !== 'shutdown')
   const foreignId = 'j-20261208-000031'
   const ownId = 'j-20261208-000032'
   const createdAt = new Date().toISOString()
@@ -555,10 +684,26 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
 
     const submit = headers => api('POST', '/api/jobs', headers, { type: 'text', agent: 'chatgpt', task, notify: true })
     const claude = { ...bridgeHeaders, 'x-jarvis-client': 'claude' }
+    for (const field of ['lifecycle', 'state', 'lease', 'transition', 'status']) {
+      const rejected = await api('POST', '/api/jobs', claude, { type: 'text', agent: 'chatgpt', task, [field]: 'running' })
+      assert.equal(rejected.status, 400, field)
+    }
+    const beforeCreate = JSON.parse(readFileSync(stateFile)).jobs.map(saved => saved.id)
+    renameSync(journal, journal + '.backup')
+    mkdirSync(journal)
+    try {
+      assert.equal((await submit(claude)).status, 503)
+      assert.deepEqual(JSON.parse(readFileSync(stateFile)).jobs.map(saved => saved.id), beforeCreate)
+    } finally {
+      rmSync(journal, { recursive: true })
+      renameSync(journal + '.backup', journal)
+    }
     const { body: job } = await submit(claude)
+    assert.equal(job.lifecycle.state, 'QUEUED')
     const path = '/api/inbox/' + job.id
     assert.deepEqual((await api('GET', '/api/inbox')).body.jobs, [
-      { id: job.id, task, createdAt: job.createdAt, deadlineAt: job.deadlineAt },
+      // the task text is delivered only by claim, together with the mandatory rules block (5.1 audit)
+      { id: job.id, createdAt: job.createdAt, deadlineAt: job.deadlineAt },
     ])
     assert.equal((await api('GET', '/api/jobs/' + job.id)).status, 404)
     const action = (suffix, body) => api('POST', path + '/' + suffix, gateway, body)
@@ -566,6 +711,7 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
     const winner = claims.find(r => r.body.claimed)
     assert.deepEqual(claims.find(r => !r.body.claimed).body, { claimed: false })
     assert.equal(winner.body.task, task)
+    assert.equal((await api('GET', '/api/jobs/' + job.id, claude)).body.lifecycle.state, 'CLAIMED')
     assert.deepEqual((await api('GET', '/api/inbox')).body.jobs, [])
     await stop()
     await start()
@@ -576,23 +722,56 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
       { proposals: [proposal, proposal, proposal, proposal] }, { proposals: [{ ...proposal, extra: true }] }]) {
       assert.equal((await action('result', { ...result, ...invalid })).status, 400)
     }
+    const beforeResult = readFileSync(stateFile)
     assert.equal((await action('result', { ...result, claim: 'wrong' })).status, 404)
     assert.equal((await api('POST', '/api/inbox/' + foreignId + '/result', gateway, result)).status, 404)
     assert.equal((await action('result', result)).status, 200)
     assert.equal(readFileSync(join(data, 'jobs', job.id, 'answer.md'), 'utf8'), result.report)
+    assert.equal((await api('GET', '/api/jobs/' + job.id, claude)).body.lifecycle.state, 'COMPLETED')
+    const entries = history(job.id)
+    assert.deepEqual(entries.map(entry => entry.to), ['CREATED', 'QUEUED', 'CLAIMED', 'RUNNING', 'COMPLETED'])
+    assert(entries.every(entry => Object.hasOwn(entry.rules, 'seq') && Object.hasOwn(entry.rules, 'fingerprint')))
+    assert.equal(entries.at(-1).intermediate.length, Buffer.byteLength(result.report))
+    assert(!readFileSync(journal, 'utf8').includes(result.report))
+    assert.equal(history(ownId).filter(entry => entry.reason === 'migration').length, 1)
     const notices = (await api('GET', '/api/jobs?pending=announce', bridgeHeaders)).body.jobs
     assert.equal(notices[0].id, job.id)
     assert.equal(notices[0].summary, result.report)
     assert.equal(notices[0].announcedAt, null)
+    // Simulate SIGKILL after COMPLETED was fsynced and before the snapshot rename.
+    instance.kill('SIGKILL')
+    await once(instance, 'exit')
+    rmSync(socket, { force: true })
+    const pending = JSON.parse(beforeResult)
+    const delivery = { delivery: 'inbox-recovery-fixture', job: job.id, channel: 'inbox', executor: 'chatgpt' }
+    pending.jobs.find(saved => saved.id === job.id).ruleDeliveries = {
+      inbox: { id: delivery.delivery, state: 'planned' },
+    }
+    const deliveryJournal = join(data, 'rule-deliveries.jsonl')
+    writeFileSync(deliveryJournal, [
+      { ...delivery, event: 'delivery' }, { ...delivery, event: 'outcome', outcome: 'orphan-recovered' },
+    ].map(entry => JSON.stringify(entry) + '\n').join(''))
+    writeFileSync(stateFile, JSON.stringify(pending))
+    await start()
+    assert.equal((await api('GET', '/api/jobs/' + job.id, claude)).body.lifecycle.state, 'CLAIMED')
+    assert.equal(history(job.id).at(-1).event, 'diverged')
+    assert.deepEqual((await action('claim', {})).body, { claimed: false })
+    assert.deepEqual(await action('result', result), { status: 200, body: { accepted: true } })
+    const completed = JSON.parse(readFileSync(stateFile)).jobs.find(saved => saved.id === job.id)
+    assert.deepEqual(completed.proposals, [proposal])
+    assert.ok(completed.inboxReceipt)
     await stop()
     await start()
     assert.equal((await action('result', result)).status, 200)
     assert.equal((await action('result', { ...result, report: 'Changed' })).status, 409)
+    assert.deepEqual(readFileSync(deliveryJournal, 'utf8').trim().split('\n').map(JSON.parse)
+      .filter(entry => entry.event === 'outcome').map(entry => entry.outcome), ['orphan-recovered', 'done'])
 
     const { body: cancelled } = await submit(bridgeHeaders)
     const cancelPath = '/api/inbox/' + cancelled.id
     const { body: { claim } } = await api('POST', cancelPath + '/claim', gateway, {})
     assert.equal((await api('POST', '/api/jobs/' + cancelled.id + '/cancel', bridgeHeaders, {})).body.status, 'cancelled')
+    assert.equal(history(cancelled.id).at(-1).to, 'CANCELLED')
     assert.equal((await api('POST', cancelPath + '/result', gateway, { ...result, claim })).status, 404)
 
     const { body: leased } = await submit(bridgeHeaders)
@@ -609,9 +788,62 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
     assert.notEqual(newClaim.claim, oldClaim.claim)
     assert.equal((await api('POST', leasePath + '/result', gateway, { ...result, claim: newClaim.claim, outcome: 'failed' })).status, 200)
     assert.equal((await api('GET', '/api/jobs/' + leased.id, bridgeHeaders)).body.status, 'failed')
+    assert.deepEqual(history(leased.id).slice(-5).map(entry => entry.to),
+      ['RETRY', 'QUEUED', 'CLAIMED', 'RUNNING', 'FAILED'])
+
+    const blocked = (await submit(bridgeHeaders)).body
+    renameSync(journal, journal + '.saved')
+    mkdirSync(journal)
+    try {
+      const action = await api('POST', '/api/inbox/' + blocked.id + '/claim', gateway, {})
+      assert.equal(action.body.claimed, false)
+      assert.ok(action.body.reason)
+      const { body: view } = await api('GET', '/api/jobs/' + blocked.id, bridgeHeaders)
+      assert.equal(view.status, 'queued')
+      assert.equal(view.lifecycle.reason, action.body.reason)
+    } finally {
+      rmSync(journal, { recursive: true })
+      renameSync(journal + '.saved', journal)
+    }
+    assert.equal((await api('POST', '/api/inbox/' + blocked.id + '/claim', gateway, {})).body.claimed, true)
   } finally {
     await stop()
     registryClients.pop()
     writeRegistry()
   }
+})
+
+test('startup preserves invalid and unreadable snapshots unless empty recovery is enabled', async t => {
+  const data = join(dir, 'invalid-state')
+  mkdirSync(data)
+  const stateFile = join(data, 'state.json')
+  const socket = join(data, 'hub.sock')
+  const launch = extra => startHub({ HUB_DATA: data, HUB_SOCKET: socket, HUB_ALLOW_EMPTY_STATE: '0', ...extra })
+  async function refused() {
+    const instance = launch()
+    let errors = ''
+    instance.stderr.on('data', chunk => { errors += chunk })
+    const [code] = await once(instance, 'close')
+    assert.notEqual(code, 0)
+    assert.match(errors, /Cannot load state\.json/)
+    assert.equal(existsSync(socket), false)
+  }
+  mkdirSync(stateFile)
+  await refused()
+  assert.equal(existsSync(stateFile), true)
+  rmSync(stateFile, { recursive: true })
+  for (const invalid of ['{"jobs":', '{"jobs":null}']) {
+    writeFileSync(stateFile, invalid)
+    await refused()
+    assert.equal(readFileSync(stateFile, 'utf8'), invalid)
+  }
+  const instance = launch({ HUB_ALLOW_EMPTY_STATE: '1' })
+  t.after(async () => {
+    if (instance.exitCode === null) {
+      instance.kill()
+      await once(instance, 'exit')
+    }
+  })
+  await ready(instance, socket)
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).jobs, [])
 })

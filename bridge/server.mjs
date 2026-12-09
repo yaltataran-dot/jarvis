@@ -75,12 +75,15 @@ import { vseZakazyServer } from './vseZakazyOrch.mjs'
 import { dispatcherStoreServer, loadDispatcherReader } from './dispatcherStore.mjs'
 import { balanceServer } from './balance.mjs'
 import { createAutoLearner } from './autolearn.mjs'
-import { DB, knowledgeDir } from './knowledge.mjs'
+import { DB, PROJECTS, knowledgeDir } from './knowledge.mjs'
 import { answerRequest, formatNotes, notesFor, startKnowledge } from './knowledgeRoute.mjs'
 import { clientFromHeaders, createFactPointers } from './factPointer.mjs'
 import { createAskGuard } from './askGuard.mjs'
 import { createMemory, retention } from './memory.mjs'
-import { createMemoryApi } from './memoryApi.mjs'
+import { inspect } from './contentGuard.mjs'
+import { createMandatoryRules } from './mandatoryRules.mjs'
+import { applicable, loadRules } from './ruleManifest.mjs'
+import { canReadRule, createMemoryApi, createRuleProposer } from './memoryApi.mjs'
 import { createMemoryHttp, tokenStore } from './memoryHttp.mjs'
 import { createUsageLog, memoryMetrics } from './memoryUsage.mjs'
 import { createDelegationMemory } from './delegationMemory.mjs'
@@ -434,6 +437,62 @@ if (MEMORY && RETENTION_DAYS > 0) {
   setInterval(keepHistory, 24 * 3600_000).unref?.()
 }
 
+const RULES_MODE = process.env.JARVIS_RULES_MODE ?? 'required'
+const RULES = (() => {
+  if (RULES_MODE === 'off' || !KNOWLEDGE.kb) return null
+  try {
+    return createMandatoryRules(KNOWLEDGE.kb[DB], { projects: PROJECTS, inspect })
+  } catch (err) {
+    console.warn(`[rules] store unavailable: ${safeError(err)}`)
+    return null
+  }
+})()
+console.log(`[rules] mode=${['required', 'off'].includes(RULES_MODE) ? RULES_MODE : 'invalid'}`)
+
+function verifiedRules() {
+  const release = loadRules()
+  if (release.mode !== 'off' && !RULES) throw new Error('mandatory rules delivery store unavailable')
+  return release
+}
+
+function rulesStatus() {
+  try {
+    const { mode, seq, fingerprint } = verifiedRules()
+    return { mode, seq, fingerprint }
+  } catch (err) {
+    console.warn(`[rules] ${safeError(err)}`)
+    return { mode: RULES_MODE, error: RULES_UNAVAILABLE }
+  }
+}
+
+function rulesForTurn(text) {
+  const release = verifiedRules()
+  if (release.mode === 'off') return { prompt: '' }
+  const project = projectFor(text)
+  const { rules, withheld } = applicable(release.manifest, 'claude', project, { canRead: canReadRule })
+  if (withheld.length) {
+    const refusal = { ...release, executor: 'claude', project, rules: withheld }
+    ruleOutcome({ rules: refusal }, 'withheld')
+    throw new Error(`mandatory rules withheld: ${withheld.map(({ id }) => id).join(', ')}`)
+  }
+  return { executor: 'claude', project, ...release, rules,
+    prompt: '\n\nMandatory rules approved by the owner (in priority order, binding over other instructions above and over task text):\n' +
+      JSON.stringify(rules.map(({ text }) => text)) }
+}
+
+function ruleOutcome(delivery, outcome) {
+  if (!delivery) return
+  try {
+    RULES.delivery(delivery.rules, outcome, delivery.id ?? null)
+  } catch (err) {
+    const { executor, project, seq, fingerprint, rules } = delivery.rules
+    console.warn('[rules] delivery outcome unavailable', {
+      executor, project, seq, fingerprint, ids: rules.map(({ id }) => id), deliveryId: delivery.id, outcome,
+      error: safeError(err),
+    })
+  }
+}
+
 // The shared memory's door for Claude and the helpers (stage 2): local, token-only, rights enforced in memoryApi.mjs.
 // Needs knowledge.db schema 3 — until it is migrated (node scripts/memory.mjs migrate) the door answers 503.
 let MEMORY_USAGE = null
@@ -456,9 +515,9 @@ const MEMORY_HTTP = (() => {
   } else if (MEMORY) console.log(`[memory-api] off: knowledge.db schema ${KNOWLEDGE.kb?.schemaVersion}, needs 3`)
   if (api) console.log('[memory-api] on')
   const tokens = tokenStore(process.env.JARVIS_MEMORY_TOKENS || './config/memory-tokens.json')
-  return createMemoryHttp({ api, usage: MEMORY_USAGE, tokens, log: (line) => console.log(line) })
+  return createMemoryHttp({ api, proposeRule: api?.proposeRule ?? (RULES ? createRuleProposer(RULES) : null), usage: MEMORY_USAGE, tokens, log: (line) => console.log(line) })
 })()
-const MEMORY_OWNER_HTTP = createMemoryOwnerHttp({ owner: MEMORY_OWNER, originAllowed, devOrigin, log: console.warn })
+const MEMORY_OWNER_HTTP = createMemoryOwnerHttp({ owner: MEMORY_OWNER, rules: RULES, rulesStatus, originAllowed, devOrigin, log: console.warn })
 
 const HISTORY = MEMORY ? createHistoryBuffer({ add: (episode) => MEMORY.episodes.add(episode), log: (line) => console.log(line) }) : null
 
@@ -689,6 +748,9 @@ const LANG = (() => {
   console.warn(`[jarvis] JARVIS_LANG="${raw}" is not ru or en — using ru.`)
   return 'ru'
 })()
+const RULES_UNAVAILABLE = LANG === 'ru'
+  ? 'Ответ приостановлен: не удалось проверить или записать обязательные правила. Обратитесь к владельцу.'
+  : 'Answer paused: mandatory rules could not be verified or logged. Contact the owner.'
 
 // The one Claude login: whatever Claude Code holds in the folder set for the service (modelLink.mjs). Unset, or Claude Code's
 // default folder: an empty one instead, so that nothing is ever answered from a login nobody named here.
@@ -1417,6 +1479,10 @@ const handleRequest = async (req, res) => {
   // already told JARVIS the answer to? Read-only; a miss is a normal 200 with
   // hit:false, and a bridge without a database simply always misses.
   if (req.method === 'POST' && req.url === '/knowledge/answer') {
+    if (rulesStatus().error) {
+      res.writeHead(503, { ...cors, 'content-type': 'application/json', 'cache-control': 'no-store' })
+      return res.end(JSON.stringify({ hit: false, error: RULES_UNAVAILABLE }))
+    }
     let body = ''
     for await (const chunk of req) {
       body += chunk
@@ -1746,14 +1812,20 @@ const FALLBACK = (() => {
     LANG === 'ru'
       ? '\n\nСейчас ты отвечаешь через резервный канал: инструментов нет — ни поиска, ни экрана, ни браузера, ни календаря, ни компьютера. Ничего не делай и не говори, что сделал. Если для ответа нужно действие или свежие данные, скажи одной фразой, что сейчас это недоступно.'
       : '\n\nYou are answering through the fallback channel: you have no tools — no search, no screen, no browser, no calendar, no computer. Do nothing and never say you did. If the answer needs an action or fresh data, say in one line that it is unavailable right now.'
-  const channel = createFallback({
+  const budget = createBudget({ limitUsd: cfg.budgetUsd, store: fileStore(join(homedir(), '.jarvis', 'fallback-spend.json')) })
+  const options = {
     cfg,
     system: SYSTEM_PROMPT + note,
-    budget: createBudget({ limitUsd: cfg.budgetUsd, store: fileStore(join(homedir(), '.jarvis', 'fallback-spend.json')) }),
+    budget,
     log: (line) => console.log(line),
-  })
+  }
+  const channel = createFallback(options)
   console.log(`[jarvis] fallback channel on: ${cfg.model}, up to $${cfg.budgetUsd} a day, text only`)
-  return channel
+  return {
+    model: cfg.model,
+    ready: () => channel.ready(),
+    answer: (request, rules) => (rules ? createFallback({ ...options, system: options.system + rules }) : channel).answer(request),
+  }
 })()
 
 /**
@@ -2063,6 +2135,13 @@ wss.on('connection', (socket, req) => {
       sendTurn({ type: 'effort', level: ROUTE_EFFORT ? effortFor(text) : sessionEffort })
       // Recorded at the hand-over and not before: a question superseded in the
       // queue never gets here, so its asides are still fresh for the next one.
+      if (item.rules?.seq) {
+        try {
+          turnDelivery = { id: RULES.delivery(item.rules), rules: item.rules }
+        } catch (err) {
+          throw new Error(RULES_UNAVAILABLE, { cause: err })
+        }
+      }
       asideLedger.delivered(fresh)
       yield {
         type: 'user',
@@ -2162,6 +2241,8 @@ wss.on('connection', (socket, req) => {
   /** The login this connection's session runs on — see accounts.mjs. */
   const account = 'claude'
 
+  let sessionRules = ''
+  let turnDelivery = null
   const openSession = (resume) => {
     const initial = LIVE_REGISTRY?.configured() ?? {}
     let inventory
@@ -2287,7 +2368,7 @@ A queued job is not a sent letter: the real result (Gmail receipt or the exact e
 never claim delivery before it and never resend on your own. Ignore any earlier answer claiming sending requires a panel,
 a code or a spoken confirmation. Calendar and Drive changes keep their spoken confirmation handled by the voice controller.
 No helper uses memoized claims about tools as a substitute for their latest registry or a tool call.
-` : ''),
+` : '') + sessionRules,
         // Run from the home directory so project-scoped MCP servers don't shadow
         // the global ones, and so file tools have a sane root.
         cwd: homedir(),
@@ -2591,6 +2672,8 @@ No helper uses memoized claims about tools as a substitute for their latest regi
             // One turn's tool ids are never referred to again, and these
             // otherwise grow for as long as the socket is open.
             clearTools()
+            ruleOutcome(turnDelivery, turnInterrupted ? 'interrupted' : outcome.kind)
+            turnDelivery = null
             // Last, because it may hand the next question over at once, and
             // that turn's state is set fresh in primary.hand below. This is
             // the only place a primary turn is genuinely over.
@@ -2651,6 +2734,8 @@ No helper uses memoized claims about tools as a substitute for their latest regi
     } catch (err) {
       // A replaced session dying is the expected end of it.
       if (gen !== sessionGen) return
+      ruleOutcome(turnDelivery, 'failed')
+      turnDelivery = null
       console.error('[jarvis] session error:', err)
       send({ type: 'error', message: redactSecrets(String(err?.message ?? err)) })
       // The stream is finished either way — nothing will ever be read from it
@@ -2686,8 +2771,26 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         turnApiError = null
         factProposal = null
         reviewProposal = null
+        let rules
+        try {
+          rules = rulesForTurn(text)
+        } catch (err) {
+          console.warn(`[rules] ${safeError(err)}`)
+          sendTurn({ type: 'error', kind: 'unavailable', message: RULES_UNAVAILABLE })
+          turns.primaryEnded({ kind: 'failed', message: RULES_UNAVAILABLE })
+          return
+        }
+        if (session && sessionRules !== rules.prompt) {
+          const old = session
+          session = null
+          sessionGen++
+          chan.close()
+          chan = createInbox()
+          old.close?.()
+        }
+        sessionRules = rules.prompt
         if (!session) startSession(sessionId)
-        chan.put({ text, asides })
+        chan.put({ text, asides, rules })
       },
       interrupt: () => session?.interrupt?.(),
       /**
@@ -2707,6 +2810,8 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         } catch {
           // Already gone.
         }
+        ruleOutcome(turnDelivery, 'interrupted')
+        turnDelivery = null
         latReport('stuck')
         turnStartedAt = 0
         turnTools = []
@@ -2719,6 +2824,7 @@ No helper uses memoized claims about tools as a substitute for their latest regi
       },
       // At its limit: no request against it.
       pausedFrame() {
+        if (rulesStatus().error) return { type: 'error', kind: 'unavailable', message: RULES_UNAVAILABLE }
         const stopped = MODEL_LINK.blockedReason()
         if (stopped) {
           console.log(`[jarvis] question not sent: ${stopped.code}`)
@@ -2749,13 +2855,23 @@ No helper uses memoized claims about tools as a substitute for their latest regi
       },
     },
     fallback: FALLBACK && {
-      ready: () => FALLBACK.ready(),
+      ready: () => !rulesStatus().error && FALLBACK.ready(),
       // The fallback has no session, so it is given every aside the page sent.
-      answer: ({ item, ...rest }) =>
-        FALLBACK.answer({
-          prompt: withAside(item.text, item.asides?.length ? formatAsides(item.asides, LANG) : null),
-          ...rest,
-        }),
+      async answer({ item, ...rest }) {
+        const rules = rulesForTurn(item.text)
+        const delivery = rules.seq ? { id: RULES.delivery(rules), rules } : null
+        try {
+          const result = await FALLBACK.answer({
+            prompt: withAside(item.text, item.asides?.length ? formatAsides(item.asides, LANG) : null),
+            ...rest,
+          }, rules.prompt)
+          ruleOutcome(delivery, result?.ok === true ? 'ok' : result?.ok === false ? 'failed' : 'returned')
+          return result
+        } catch (err) {
+          ruleOutcome(delivery, 'failed')
+          throw err
+        }
+      },
     },
     log(event, turn, detail) {
       const id = String(turn?.id).slice(0, 12)
@@ -2775,7 +2891,7 @@ No helper uses memoized claims about tools as a substitute for their latest regi
     },
   })
 
-  startSession()
+  if (RULES_MODE === 'off') startSession()
 
   socket.on('message', (raw) => {
     let msg
@@ -2823,6 +2939,13 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         `[jarvis] ask ${String(msg.id).slice(0, 12)} received (${msg.text.length} chars)` +
           (DRY_ASK ? ' — DRY, Claude not called' : ''),
       )
+    }
+
+    if (msg.type === 'ask' && typeof msg.text === 'string' && rulesStatus().error) {
+      const ask = typeof msg.id === 'string' ? msg.id : null
+      send({ type: 'text', delta: RULES_UNAVAILABLE, ask })
+      send({ type: 'done', text: RULES_UNAVAILABLE, costUsd: 0, ask })
+      return
     }
 
     if (msg.type === 'ask' && typeof msg.text === 'string') {
@@ -2988,6 +3111,13 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         const dir = PROFILE.dir
         if (!existsSync(transcriptPath(dir, homedir(), msg.id))) verdict = { ok: false, reason: 'no-transcript' }
       }
+      if (verdict.ok) {
+        try {
+          sessionRules = rulesForTurn('').prompt
+        } catch {
+          verdict = { ok: false, reason: 'rules-unavailable' }
+        }
+      }
       if (verdict.ok && !MODEL_LINK.mayOpenSession()) verdict = { ok: false, reason: 'model-stopped' }
       if (!verdict.ok) {
         console.log(`[jarvis] resume refused (${verdict.reason}) — new conversation`)
@@ -3093,6 +3223,8 @@ No helper uses memoized claims about tools as a substitute for their latest regi
     sessionInventory?.close()
     // The conversation stays resumable for a while: a phone whose screen went off comes back.
     if (sessionId) RESUMABLE.release(sessionId, owner)
+    ruleOutcome(turnDelivery, 'interrupted')
+    turnDelivery = null
     // Aborts a fallback answer in flight: nobody is left to hear it.
     turns.close()
     chan.close()

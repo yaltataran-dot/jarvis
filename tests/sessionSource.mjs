@@ -4,7 +4,7 @@ import { createAsideLedger } from '../bridge/turnText.mjs'
 
 const connection = sourceBetween("wss.on('connection', (socket, req) => {", '  const openSession =')
 const stateFields = ['closed', 'chan', 'sessionEffort', 'turnMayShow', 'asideLedger', 'lat', 'turnStartedAt',
-  'turnTools', 'turnApiError', 'session', 'sessionGen', 'sessionId', 'asked', 'account']
+  'turnTools', 'turnApiError', 'session', 'sessionGen', 'sessionId', 'asked', 'account', 'turnDelivery']
 
 export const stateSource = stateFields.map((name) => {
   const declaration = connection.match(new RegExp(`^  (?:let|const) ${name} = [^\\n]+$`, 'gm'))

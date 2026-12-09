@@ -1,5 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { createLifecycle, setState as changeState } from '../jobLifecycle.mjs'
 import { createWorkflows } from '../workflows.mjs'
 
 /**
@@ -8,10 +11,15 @@ import { createWorkflows } from '../workflows.mjs'
  */
 const tool = { id: 'gmail.send_email', aliases: ['gmail.send_email'], effect: 'send', permission: 'confirmation-required',
   grant: { mailSent: true }, policy: 'p1', app: 'gmail' }
-function stand() {
+function stand(t) {
+  const data = mkdtempSync(join('tests', 'mail-binding-'))
+  t.after(() => rmSync(data, { recursive: true, force: true }))
   const state = { jobs: [] }
   const calls = []
+  const lifecycle = createLifecycle(data)
+  const setState = (job, status, ctx) => changeState(job, status, { ...ctx, lifecycle })
   const wf = createWorkflows({
+    setState, initializeJob: job => setState(job, 'queued', { initial: 'created', reason: 'enqueued' }),
     state, save() {}, spawnResearch() {},
     inventory: async () => [{ id: 'codex', status: 'ready', underCap: true, queued: 0, tools: [tool] }],
     invoke: async (_agent, call) => {
@@ -23,11 +31,11 @@ function stand() {
   const settle = async () => { await wf.tick(); await new Promise((r) => setTimeout(r, 20)) }
   const letter = (body = 'Текст письма') => wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
     args: { to: 'test@example.invalid', subject: 'Проверка', body } }])
-  return { state, calls, wf, settle, letter }
+  return { state, calls, wf, settle, letter, setState }
 }
 
-test('a spoken approval with the token of the letter heard sends exactly that letter, once', async () => {
-  const s = stand()
+test('a spoken approval with the token of the letter heard sends exactly that letter, once', async (t) => {
+  const s = stand(t)
   const job = s.letter()
   await s.settle()
   assert.equal(job.status, 'waiting-confirmation')
@@ -42,8 +50,8 @@ test('a spoken approval with the token of the letter heard sends exactly that le
   assert.equal(s.wf.voiceDecision({ id: offer.id, token: offer.token, decision: 'approve' }).reason, 'changed')
 })
 
-test('a letter changed before the approval: the old token no longer approves it', async () => {
-  const s = stand()
+test('a letter changed before the approval: the old token no longer approves it', async (t) => {
+  const s = stand(t)
   const job = s.letter()
   await s.settle()
   const offer = s.wf.voiceOffer()
@@ -61,8 +69,8 @@ for (const [what, change] of [
   ['a copy added', (a) => { a.cc = 'other@example.invalid' }],
   ['a hidden copy added', (a) => { a.bcc = 'other@example.invalid' }],
 ]) {
-  test(`a letter changed after the approval (${what}) is not sent; the approval is void`, async () => {
-    const s = stand()
+  test(`a letter changed after the approval (${what}) is not sent; the approval is void`, async (t) => {
+    const s = stand(t)
     const job = s.letter()
     await s.settle()
     const offer = s.wf.voiceOffer()
@@ -76,8 +84,8 @@ for (const [what, change] of [
   })
 }
 
-test('a renewed draft has a new revision: the approval for the old one does not carry over', async () => {
-  const s = stand()
+test('a renewed draft has a new revision: the approval for the old one does not carry over', async (t) => {
+  const s = stand(t)
   const job = s.letter()
   await s.settle()
   const offer = s.wf.voiceOffer()
@@ -89,8 +97,8 @@ test('a renewed draft has a new revision: the approval for the old one does not 
   assert.equal(s.calls.length, 0)
 })
 
-test('«Отправь письмо» about another letter than the one heard sends nothing', async () => {
-  const s = stand()
+test('«Отправь письмо» about another letter than the one heard sends nothing', async (t) => {
+  const s = stand(t)
   s.letter()
   await s.settle()
   const offer = s.wf.voiceOffer()
@@ -100,8 +108,8 @@ test('«Отправь письмо» about another letter than the one heard se
   assert.equal(s.calls.length, 0)
 })
 
-test('the owner’s direct «Отправь письмо» (send-now policy) still sends at once, bound to the frozen letter', async () => {
-  const s = stand()
+test('the owner’s direct «Отправь письмо» (send-now policy) still sends at once, bound to the frozen letter', async (t) => {
+  const s = stand(t)
   const job = s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
     args: { to: 'test@example.invalid', subject: 'Сразу', body: 'Отправить сейчас' } }], { sendNow: true })
   await s.settle()
@@ -110,13 +118,13 @@ test('the owner’s direct «Отправь письмо» (send-now policy) sti
   assert.equal(job.status, 'done')
 })
 
-test('an approval without a fingerprint (legacy) is not trusted; a voided approval moves the revision on (codex audit)', async () => {
-  const s = stand()
+test('an approval without a fingerprint (legacy) is not trusted; a voided approval moves the revision on (codex audit)', async (t) => {
+  const s = stand(t)
   const job = s.letter()
   await s.settle()
   const offer = s.wf.voiceOffer()
   job.workflow.confirmation.approved = true
-  job.status = 'queued'
+  assert.equal(s.setState(job, 'queued', { reason: 'approved', actor: 'owner' }), true)
   await s.settle()
   assert.equal(s.calls.length, 0)
   assert.equal(job.workflow.confirmation.revision, 1)
@@ -132,8 +140,8 @@ for (const [what, extra, said] of [
   ['files under another key', { files: ['x.pdf'] }, /Вложение передано в неверном виде/],
   ['a copy with a bad address', { cc: 'boss@' }, /некорректный адрес: письмо не отправлено/],
 ]) {
-  test(`a letter with ${what} is refused at once, and the owner is told why`, async () => {
-    const s = stand()
+  test(`a letter with ${what} is refused at once, and the owner is told why`, async (t) => {
+    const s = stand(t)
     assert.throws(() => s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
       args: { to: 'test@example.invalid', subject: 'С файлом', body: 'Текст', ...extra } }], { sendNow: true }), said)
     await s.settle()
@@ -141,8 +149,8 @@ for (const [what, extra, said] of [
     assert.equal(s.state.jobs.length, 0)
   })
 }
-test('an empty attachments list is not a file: the letter goes as before', async () => {
-  const s = stand()
+test('an empty attachments list is not a file: the letter goes as before', async (t) => {
+  const s = stand(t)
   const job = s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
     args: { to: 'test@example.invalid', subject: 'Без файла', body: 'Текст', attachments: [] } }], { sendNow: true })
   await s.settle()

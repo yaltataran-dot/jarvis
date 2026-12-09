@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { connectorPayload } from '../agents/connectorRpc.mjs'
+import { createLifecycle, setState as changeState } from '../jobLifecycle.mjs'
 import { createWorkflows } from '../workflows.mjs'
 import { attachmentsMatch, createMailFiles, recipientsOf, sentAttachments } from '../mailFiles.mjs'
 
@@ -14,11 +14,17 @@ import { attachmentsMatch, createMailFiles, recipientsOf, sentAttachments } from
 const tool = { id: 'gmail.send_email', aliases: ['gmail.send_email'], effect: 'send', permission: 'confirmation-required',
   grant: { mailSent: true }, policy: 'p1', app: 'gmail' }
 const b64 = (t) => Buffer.from(t).toString('base64')
-function stand({ reply, save = () => {} } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'mailfiles-'))
+function stand(t, { reply, save = () => {} } = {}) {
+  const data = mkdtempSync(join('tests', 'mailfiles-'))
+  t.after(() => rmSync(data, { recursive: true, force: true }))
+  const dir = join(data, 'attachments')
+  mkdirSync(dir)
   const state = { jobs: [] }
   const calls = []
+  const lifecycle = createLifecycle(data)
+  const setState = (job, status, ctx) => changeState(job, status, { ...ctx, lifecycle })
   const wf = createWorkflows({
+    setState, initializeJob: job => setState(job, 'queued', { initial: 'created', reason: 'enqueued' }),
     state, save, spawnResearch() {}, files: createMailFiles(dir),
     inventory: async () => [{ id: 'codex', status: 'ready', underCap: true, queued: 0, tools: [tool] }],
     invoke: async (_agent, call) => {
@@ -37,8 +43,8 @@ const report = { filename: 'otchet.md', mime_type: 'text/markdown', base64: b64(
 const echo = (args) => ({ mime_type: 'multipart/mixed', parts: args.payload.parts.map((p) => p.filename
   ? { filename: p.filename, body: { size: Buffer.from(p.body.base64_url_content, 'base64url').length } } : { mime_type: p.mime_type }) })
 
-test('a letter with a file, cc and bcc reaches Gmail as one multipart letter, the file byte for byte', async () => {
-  const s = stand({ reply: echo })
+test('a letter with a file, cc and bcc reaches Gmail as one multipart letter, the file byte for byte', async (t) => {
+  const s = stand(t, { reply: echo })
   const job = s.send({ attachments: [report], cc: 'a@example.invalid; B@example.invalid', bcc: ['c@example.invalid'] })
   await s.settle()
   assert.equal(s.calls.length, 1)
@@ -59,8 +65,8 @@ test('a letter with a file, cc and bcc reaches Gmail as one multipart letter, th
   assert.equal(readdirSync(s.dir).length, 1)
 })
 
-test('a file changed after the approval: nothing is sent and the owner is told', async () => {
-  const s = stand()
+test('a file changed after the approval: nothing is sent and the owner is told', async (t) => {
+  const s = stand(t)
   s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
     args: { to: 'owner@example.invalid', subject: 'Файл', body: 'Текст', attachments: [report] } }])
   await s.settle()
@@ -75,20 +81,20 @@ test('a file changed after the approval: nothing is sent and the owner is told',
   assert.match(job.note, /изменилось или пропало после разрешения: письмо не отправлено/)
 })
 
-test('Gmail reporting another set of files is said plainly, not hidden', async () => {
-  const s = stand({ reply: () => ({ parts: [{ mime_type: 'text/plain' }] }) })
+test('Gmail reporting another set of files is said plainly, not hidden', async (t) => {
+  const s = stand(t, { reply: () => ({ parts: [{ mime_type: 'text/plain' }] }) })
   const job = s.send({ attachments: [report] })
   await s.settle()
   assert.equal(job.status, 'done')
   assert.match(job.items[0].summary, /Gmail сообщает другой состав вложений/)
-  const quiet = stand()
+  const quiet = stand(t)
   const j2 = quiet.send({ attachments: [report] })
   await quiet.settle()
   assert.match(j2.items[0].summary, /состав Gmail не вернул/)
 })
 
-test('the same text with another file is another letter, not «already sent»', async () => {
-  const s = stand()
+test('the same text with another file is another letter, not «already sent»', async (t) => {
+  const s = stand(t)
   s.send({ attachments: [report] })
   await s.settle()
   const other = s.send({ attachments: [{ ...report, base64: b64('другой файл') }] })
@@ -101,8 +107,8 @@ test('the same text with another file is another letter, not «already sent»', 
   assert.equal(s.calls.length, 2)
 })
 
-test('the preview names copies and files by name and size, without their bytes', async () => {
-  const s = stand()
+test('the preview names copies and files by name and size, without their bytes', async (t) => {
+  const s = stand(t)
   const job = s.wf.create('письмо', [{ id: 'm', tool: 'gmail.send', effect: 'send',
     args: { to: 'owner@example.invalid', subject: 'Файл', body: 'Текст', cc: 'a@example.invalid', attachments: [report] } }])
   await s.settle()
@@ -121,8 +127,8 @@ for (const [what, extra, said] of [
   ['more than 20 copies', { cc: Array.from({ length: 21 }, (_, i) => `c${i}@example.invalid`) }, /больше 20 адресов/],
   ['a copy taken from another step', { cc: { $result: 'x' } }, /Ссылка должна указывать|текстом/],
 ]) {
-  test(`a letter with ${what} is refused with the reason; nothing is sent`, async () => {
-    const s = stand()
+  test(`a letter with ${what} is refused with the reason; nothing is sent`, async (t) => {
+    const s = stand(t)
     let error
     try {
       s.send(extra)
@@ -153,8 +159,8 @@ test('the sent letter read back from Gmail proves the file: name and size (shape
   assert.equal(connectorPayload({ isError: true, content: [] }), null)
 })
 
-test('Gmail receives only approved fields and rebuilt MIME parts', () => {
-  const files = createMailFiles(stand().dir)
+test('Gmail receives only approved fields and rebuilt MIME parts', (t) => {
+  const files = createMailFiles(stand(t).dir)
   const [file] = files.store([report])
   const fields = { to: 'owner@example.invalid', cc: 'a@example.invalid', bcc: 'b@example.invalid',
     subject: 'Test', response_fields: ['id', 'label_ids', 'payload'] }
@@ -168,8 +174,8 @@ test('Gmail receives only approved fields and rebuilt MIME parts', () => {
       content_disposition: 'attachment', body: { base64_url_content: Buffer.from(report.base64, 'base64').toString('base64url') } }] } })
 })
 
-test('a workflow with two mail steps is refused before saving jobs or files', () => {
-  const s = stand({ save() { assert.fail('a rejected workflow must not be saved') } })
+test('a workflow with two mail steps is refused before saving jobs or files', (t) => {
+  const s = stand(t, { save() { assert.fail('a rejected workflow must not be saved') } })
   const second = { ...report, filename: 'second.md', base64: b64('second attachment') }
   const steps = [report, second].map((file, i) => ({
     id: `m${i}`, tool: 'gmail.send', effect: 'send',
@@ -181,8 +187,8 @@ test('a workflow with two mail steps is refused before saving jobs or files', ()
   assert.deepEqual(readdirSync(s.dir), [])
 })
 
-test('a mail step saves only approved fields and attachment references', () => {
-  const s = stand()
+test('a mail step saves only approved fields and attachment references', (t) => {
+  const s = stand(t)
   const hidden = b64('unexpected payload bytes')
   const copies = { cc: 'a@example.invalid', bcc: 'b@example.invalid' }
   const job = s.send({ ...copies, attachments: [report], from: 'other@example.invalid', thread_id: 'other',
@@ -200,8 +206,8 @@ test('a mail step saves only approved fields and attachment references', () => {
   assert.equal(readdirSync(s.dir).length, 1)
 })
 
-test('a rejected attachment list leaves no new files on disk', () => {
-  const { dir } = stand()
+test('a rejected attachment list leaves no new files on disk', (t) => {
+  const { dir } = stand(t)
   const files = createMailFiles(dir)
   for (const [invalid, error] of [
     [[report, { ...report, filename: 'bad/name.md' }], /имя вложения/],
@@ -219,8 +225,8 @@ test('a rejected attachment list leaves no new files on disk', () => {
   assert.deepEqual(readdirSync(dir), [`${sha256}.bin`])
 })
 
-test('attachment order does not change the letter, but MIME type does', async () => {
-  const s = stand()
+test('attachment order does not change the letter, but MIME type does', async (t) => {
+  const s = stand(t)
   const other = { ...report, filename: 'other.md' }
   const first = s.send({ attachments: [report, other] })
   await s.settle()
@@ -233,11 +239,11 @@ test('attachment order does not change the letter, but MIME type does', async ()
   assert.equal(s.calls.length, 2)
 })
 
-test('To and copies reject dotted local-part and hyphenated domain-label errors', async () => {
+test('To and copies reject dotted local-part and hyphenated domain-label errors', async (t) => {
   for (const address of ['.a@example.invalid', 'a.@example.invalid', 'a..b@example.invalid',
     'a@-example.invalid', 'a@example-.invalid', 'a@example.-invalid', 'a@example.invalid-']) {
     assert.throws(() => recipientsOf(address), /некорректный адрес/)
-    const s = stand()
+    const s = stand(t)
     const job = s.send({ to: address })
     await s.settle()
     assert.equal(s.calls.length, 0)
@@ -264,8 +270,8 @@ test('a sent payload must belong to the message identified by the SENT receipt',
     content: [{ type: 'text', text: JSON.stringify({ data: { id: receipt, payload } }) }] }, receipt), payload)
 })
 
-test('a letter sent before the key format changed is still recognized: the repeat is not sent', async () => {
-  const s = stand()
+test('a letter sent before the key format changed is still recognized: the repeat is not sent', async (t) => {
+  const s = stand(t)
   const first = s.send({ attachments: [report] })
   await s.settle()
   assert.equal(first.status, 'done')

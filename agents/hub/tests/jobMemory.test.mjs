@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { createLifecycle, setState as changeState } from '../jobLifecycle.mjs'
 import { handOffText, recoverJob } from '../jobQueue.mjs'
 import { memoryPackOf, memoryRefsOf } from '../jobMemory.mjs'
 
@@ -22,7 +23,7 @@ async function dotFixture(t, memoryPack, prepare = () => {}) {
   t.after(() => rmSync(data, { recursive: true, force: true }))
   const dot = createDot({ data, socket: join(data, 'hub.sock'), token: 'a'.repeat(64), probe: true, log: () => {} })
   const job = { id: 'j-20261208-000000', agent: 'dot', type: 'text', task: 'Research task', memoryPack }
-  prepare(job, dot.agent)
+  prepare(job, dot.agent, data)
   const finished = dot.agent.run({ job }, { onChild: (child) => t.after(() => child.kill()) }).then((result) => {
     // Model the hub's completion so MCP can acknowledge the stored receipt.
     job.dotReceipt = result.receipt
@@ -107,14 +108,21 @@ test('an unclaimed Dot delivery times out before its result timeout', async (t) 
 
 test('a requeued Dot delivery claims the same job with only its backup memory', async (t) => {
   const at = new Date().toISOString()
-  const { claimed, submit, finished } = await dotFixture(t, 'GPT-only context', (job, agent) => {
-    Object.assign(job, { agent: 'gpt', backupMemoryPack: 'Dot backup context', items: [{ status: 'running' }] })
-    assert.equal(handOffText(job, agent, at, 'transport', 'Connection interrupted'), true)
-    Object.assign(job, { status: 'running', startedAt: at })
-    recoverJob(job, at, () => null)
+  const { claimed, submit, finished } = await dotFixture(t, 'GPT-only context', (job, agent, data) => {
+    const lifecycle = createLifecycle(data)
+    const setState = (job, status, ctx) => changeState(job, status, { ...ctx, lifecycle })
+    const start = () => {
+      if (job.lifecycle.state === 'RETRY') assert.equal(setState(job, 'queued', { at, reason: 'ready' }), true)
+      assert.equal(setState(job, 'running', { at }), true)
+      job.startedAt = at
+    }
+    Object.assign(job, { agent: 'gpt', status: 'running', backupMemoryPack: 'Dot backup context', items: [{ status: 'running' }] })
+    assert.equal(handOffText(job, agent, at, 'transport', 'Connection interrupted', setState), true)
+    start()
+    recoverJob(job, at, () => null, undefined, undefined, setState)
     assert.equal(job.status, 'queued')
     assert.equal(job.agent, 'dot')
-    Object.assign(job, { status: 'running', startedAt: at })
+    start()
   })
   assert.equal(claimed.job_id, 'j-20261208-000000')
   assert.match(claimed.context, /Dot backup context/)

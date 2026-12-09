@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync 
 import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { acquireProfileLock } from './profileLock.mjs'
-import { taskIsolation } from './codex.mjs'
+import { codexInstructionArgs, taskIsolation } from './codex.mjs'
 import { profileAllows, readInstalledApps, waitForConnectorTools } from './connectorReadiness.mjs'
 import { classifyTool, readGrants, writeReceipt } from './connectorGrants.mjs'
 import { connectorReceipt, connectorPayload, listConnectorTools, withConnectorRpc } from './connectorRpc.mjs'
@@ -167,7 +167,10 @@ function discoverTools() {
   return discoveryInFlight
 }
 
-async function invokeTool({ id, effect, policy, args, beforeCall }) {
+const invokeRulesError = 'Прямой вызов коннектора GPT не поддерживает передачу обязательных правил.'
+
+async function invokeTool({ id, effect, policy, args, beforeCall, instructions }) {
+  if (instructions) return { ok: false, refused: true, error: invokeRulesError }
   return liveConnectors(async (rpc, threadId) => {
     const tool = (await connectorTools(rpc, threadId)).find(t => t.id === id && t.effect === effect && t.policy === policy
       && t.permission === (effect === 'read' ? 'allowed' : 'confirmation-required'))
@@ -277,6 +280,7 @@ export const gpt = {
       description: 'Public web research, monitoring and reports.' }, ...(wanted === 'research.public' ? [] : await discoverTools())]
   },
   invokeTool,
+  invokeRulesError,
   connectorDiagnostics: () => diagnostics,
   discoveredTools: () => discovered,
   async status() {
@@ -299,10 +303,11 @@ export const gpt = {
       return await new Promise((resolve) => {
         const child = spawn(
           BIN,
-          ['exec', '--json', '--ephemeral', ...taskIsolation(CWD, true), '--skip-git-repo-check', '-C', CWD, '-c', 'web_search="live"', ...pol.args, '-o', last, '-'],
+          ['exec', ...codexInstructionArgs(task.instructions), '--json', '--ephemeral', ...taskIsolation(CWD, true), '--skip-git-repo-check', '-C', CWD, '-c', 'web_search="live"', ...pol.args, '-o', last, '-'],
           { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true },
         )
         const killTree = (sig) => {
+          if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
           try {
             process.kill(-child.pid, sig)
           } catch {
@@ -311,13 +316,15 @@ export const gpt = {
             } catch {}
           }
         }
-        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); setTimeout(() => killTree('SIGKILL'), 5000).unref() } }, child)
+        ctx.onChild?.({ kill: (sig = 'SIGTERM') => { killTree(sig); if (sig !== 'SIGKILL') setTimeout(() => killTree('SIGKILL'), 5000).unref() } }, child)
         let events = ''
         let err = ''
         child.stdout.on('data', (d) => {
+          ctx.onOutput?.()
           if (events.length < 4_000_000) events += d
         })
         child.stderr.on('data', (d) => {
+          ctx.onOutput?.()
           if (err.length < 200_000) err += d
         })
         // a program that dies before reading its task must not take the hub with it (EPIPE)
