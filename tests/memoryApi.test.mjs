@@ -1,8 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { DB, PROJECTS, openKnowledge } from '../bridge/knowledge.mjs'
 import { createMemory } from '../bridge/memory.mjs'
 import { createMemoryApi, DEFAULT_PRINCIPALS } from '../bridge/memoryApi.mjs'
@@ -19,7 +17,7 @@ function open() {
 }
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'jarvis-memory-api-'))
+  dir = mkdtempSync('./jarvis-memory-api-')
   open()
 })
 afterEach(() => {
@@ -38,6 +36,8 @@ test('default rights matrix for search, submission, review and the review queue'
     codex: [['jarvis', 'tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
     qwen: [['jarvis', 'tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
     gpt: [['jarvis', 'tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
+    dot: [['tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
+    chatgpt: [['tech', 'helpers', 'yug-transfer'], ['tech', 'helpers', 'yug-transfer'], []],
     instagram: [['yug-transfer'], ['yug-transfer'], []],
     'yug-dev': [['yug-transfer'], ['yug-transfer'], []],
   }
@@ -87,6 +87,8 @@ test('search filters by one project before limiting and hides unconfirmed memory
 test('a gateway uses only configured agents on its allowlist and records both identities', () => {
   assert.equal(api.submit(gateway('codex'), fact('tech')).ok, true)
   assert.deepEqual([audit()[0].principal, audit()[0].via], ['codex', 'hub'])
+  assert.equal(api.search(gateway('dot'), { project: 'tech', text: 'fixture' }).ok, true)
+  assert.equal(api.search(gateway('dot'), { project: 'yug-transfer', text: 'fixture' }).ok, true)
   for (const id of ['instagram', 'owner', 'claude', 'antigravity', 'unknown']) {
     deny(api.search(gateway(id), { project: 'tech' }), 'no-principal')
   }
@@ -263,4 +265,23 @@ test('search and candidates withhold unsafe stored records across targets and au
   })
   assert.equal(api.candidates(owner, { project }).items.length, queue.items.length + 3)
   assert.ok(!JSON.stringify(audit()).includes(phone))
+})
+
+test('ChatGPT has the same visibility and redaction as Dot', () => {
+  const project = 'yug-transfer'
+  const add = (answer, fields = {}) => kb.add({ project, answer, provenance: 'user-explicit', ...fields })
+  const ordinary = add('Transfer pickup details at 192.0.2.10')
+  const tariff = add('Transfer tariff is 3500', { project: 'shared', topic: 'цены' })
+  add('Transfer driver payouts')
+  add('Transfer private note', { project: 'shared', topic: 'internal' })
+  add('Transfer internal project', { project: 'jarvis' })
+  add('Transfer unconfirmed candidate', { provenance: 'extracted' })
+  const search = (who, scope = project) => api.search(who, { project: scope, text: 'transfer' })
+  const result = search('chatgpt')
+  assert.deepEqual(result, search('dot'))
+  assert.deepEqual(result.items.map(({ id }) => id).sort((a, b) => a - b), [ordinary.id, tariff.id])
+  assert.match(JSON.stringify(result), /‹ip›/)
+  assert.doesNotMatch(JSON.stringify(result), /192\.0\.2\.10|payouts|private note|unconfirmed/)
+  deny(search('chatgpt', 'jarvis'), 'no-read')
+  deny(search('chatgpt', 'shared'), 'no-read')
 })

@@ -1,26 +1,25 @@
+import { loadSource, sourceBetween } from './serverSource.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { createPageFrames } from '../bridge/pageFrames.mjs'
+import { createInbox } from '../bridge/inbox.mjs'
+import { asidesFrom } from '../bridge/turnText.mjs'
 import { createResumable, transcriptPath } from '../bridge/resumable.mjs'
-import { createSocketState } from '../bridge/socketState.mjs'
+const handler = sourceBetween("  socket.on('message', (raw)", '  // The code says who ended it')
+const latency = sourceBetween('  const latNew =', '  const ms =')
 
 /**
- * The page's frames on one agent socket (bridge/pageFrames.mjs), moved out of
- * server.mjs unchanged, on a stand-in turn queue and session. The same code
- * through the real connection handler: tests/sessionCore.test.mjs (resume) and
- * tests/bridgeSocket.test.mjs (ping, ask, interrupt in DRY mode).
+ * The active connection's message handler with a stand-in turn queue and SDK session.
  */
 
 const A = '0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d'
 const B = '1b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d'
 
 /** A socket with its frame handler; `init` is how the next replaced session starts. */
-function rig({ dryAsk = false, init = () => Promise.resolve() } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'jarvis-frames-'))
-  const s = createSocketState({ effort: 'medium', account: 'primary' })
+function rig({ dryAsk = false, init = () => Promise.resolve(), mayOpen = true } = {}) {
+  const dir = mkdtempSync(join(process.cwd(), 'jarvis-frames-'))
   const sent = []
   const asked = []
   const replies = []
@@ -28,30 +27,35 @@ function rig({ dryAsk = false, init = () => Promise.resolve() } = {}) {
   let interrupts = 0
   const resumable = createResumable()
   const owner = { close() {} }
-  const replace = (resume) => {
-    replaced.push(resume)
-    s.sessionGen++
-    s.session = { initializationResult: init }
-    return s.sessionGen
-  }
-  const onFrame = createPageFrames({
-    s,
-    send: (f) => sent.push(f),
+  let onFrame
+  const s = loadSource(`
+    let sessionGen = 0, closed = false, asked = false, sessionId = null, session = null
+    let chan = createInbox(), sessionEffort = EFFORT
+    const startSession = (resume) => {
+      replaced.push(resume)
+      sessionGen++
+      session = { initializationResult: init }
+    }
+    ${latency}
+    ${handler}
+  `, `{
+    get asked() { return asked }, set asked(value) { asked = value },
+    set sessionId(value) { sessionId = value }, set closed(value) { closed = value },
+    get sessionGen() { return sessionGen }, set sessionGen(value) { sessionGen = value },
+  }`, {
+    socket: { on: (event, fn) => { assert.equal(event, 'message'); onFrame = fn } },
+    createInbox, asidesFrom, transcriptPath, existsSync, homedir, init, replaced, owner,
+    TRACE: false, DIALOG_LOG: false, TURN_LOG: null, recordTrace: () => {},
+    DRY_ASK: dryAsk, DRY_REPLY: 'Готово.', EFFORT: 'medium', MEMORY: null,
+    ASK_GUARD: { check: () => 'go' }, factClient: 'test',
+    AGENT_NOTICES: null, AGENTS_HUB: null, ownerReview: null, ownerVoice: false,
+    RESUMABLE: resumable, account: 'claude', PROFILE: { dir: join(dir, 'claude') },
+    MODEL_LINK: { mayOpenSession: () => mayOpen },
+    send: (f) => sent.push(f), reply: (f) => replies.push(f),
     turns: { ask: (id, item) => asked.push([id, item]), interrupt: () => interrupts++ },
-    replace,
-    replied: (msg) => replies.push(msg),
-    owner,
-    resumable,
-    accounts: { env: (account, base) => ({ ...base, CLAUDE_CONFIG_DIR: join(dir, account) }), switchable: () => false },
-    agentEnv: {},
-    trace: false,
-    dialogLog: false,
-    turnLog: null,
-    dryAsk,
-    dryReply: 'Готово.',
   })
   const frame = (f) => onFrame(Buffer.from(typeof f === 'string' ? f : JSON.stringify(f)))
-  const transcript = (id, account = 'primary') => {
+  const transcript = (id, account = 'claude') => {
     const p = transcriptPath(join(dir, account), homedir(), id)
     mkdirSync(dirname(p), { recursive: true })
     writeFileSync(p, '')
@@ -101,10 +105,10 @@ test('a question goes to the turn queue with its asides read and a latency recor
 test('each question keeps the session resumable for this socket', () => {
   const r = rig()
   r.frame({ type: 'ask', id: 'q1', text: 'Привет' })
-  assert.equal(r.resumable.check(A, 'primary').ok, false, 'no session id yet')
+  assert.equal(r.resumable.check(A, 'claude').ok, false, 'no session id yet')
   r.s.sessionId = A
   r.frame({ type: 'ask', id: 'q2', text: 'Ещё' })
-  assert.deepEqual(r.resumable.check(A, 'primary'), { ok: true, holder: r.owner })
+  assert.deepEqual(r.resumable.check(A, 'claude'), { ok: true, holder: r.owner })
   r.done()
 })
 
@@ -133,10 +137,10 @@ test('a resume is refused once a question is under way, for a session not handed
   const r = rig()
   r.transcript(A)
   r.transcript(B, 'backup')
-  r.resumable.issue(A, 'primary', r.owner)
+  r.resumable.issue(A, 'claude', r.owner)
   r.resumable.issue(B, 'backup', r.owner)
   const C = '2b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d'
-  r.resumable.issue(C, 'primary', r.owner)
+  r.resumable.issue(C, 'claude', r.owner)
   r.frame({ type: 'resume', id: 'not-an-id' })
   r.frame({ type: 'resume', id: '3b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d' })
   r.frame({ type: 'resume', id: B })
@@ -153,11 +157,11 @@ test('a resume: the old holder ended, the session replaced on it and handed to t
   r.transcript(A)
   let closed = 0
   const old = { close: () => closed++ }
-  r.resumable.issue(A, 'primary', old)
+  r.resumable.issue(A, 'claude', old)
   r.frame({ type: 'resume', id: A })
   assert.equal(closed, 1, 'two sockets never share a session')
   assert.deepEqual(r.replaced, [A])
-  assert.deepEqual(r.resumable.check(A, 'primary'), { ok: true, holder: r.owner })
+  assert.deepEqual(r.resumable.check(A, 'claude'), { ok: true, holder: r.owner })
   assert.deepEqual(r.sent, [], 'not before the session has started')
   await settle()
   assert.deepEqual(r.sent, [{ type: 'resumed', ok: true }])
@@ -165,12 +169,25 @@ test('a resume: the old holder ended, the session replaced on it and handed to t
   r.done()
 })
 
+test('resume refuses a valid transcript while the model is stopped', () => {
+  const r = rig({ mayOpen: false })
+  try {
+    r.transcript(A)
+    r.resumable.issue(A, 'claude', { close: () => assert.fail('holder closed on refusal') })
+    r.frame({ type: 'resume', id: A })
+    assert.deepEqual(r.sent, [{ type: 'resumed', ok: false }])
+    assert.deepEqual(r.replaced, [])
+  } finally {
+    r.done()
+  }
+})
+
 test('this socket holding the session already is not ended by its own resume', async () => {
   const r = rig()
   r.transcript(A)
   let closed = 0
   r.owner.close = () => closed++
-  r.resumable.issue(A, 'primary', r.owner)
+  r.resumable.issue(A, 'claude', r.owner)
   r.frame({ type: 'resume', id: A })
   await settle()
   assert.equal(closed, 0)
@@ -182,7 +199,7 @@ test('a resumed session that will not start: a fresh one in its place and the pa
     let fail
     const r = rig({ init: () => new Promise((_, reject) => (fail = reject)) })
     r.transcript(A)
-    r.resumable.issue(A, 'primary', r.owner)
+    r.resumable.issue(A, 'claude', r.owner)
     r.frame({ type: 'resume', id: A })
     if (askedMeanwhile) r.frame({ type: 'ask', id: 'q', text: 'Привет' })
     fail(new Error('no transcript loaded'))
@@ -198,7 +215,7 @@ test('a resume overtaken by another session, or by the socket closing, says noth
     for (const init of [() => Promise.resolve(), () => Promise.reject(new Error('x'))]) {
       const r = rig({ init })
       r.transcript(A)
-      r.resumable.issue(A, 'primary', r.owner)
+      r.resumable.issue(A, 'claude', r.owner)
       r.frame({ type: 'resume', id: A })
       overtake(r)
       await settle()

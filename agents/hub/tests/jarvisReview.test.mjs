@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync, chownSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -147,21 +148,40 @@ test('the JARVIS code prompt requests a voice summary before the full report', (
 })
 
 test('snapshot records unreadable files and lists at most 20 in the task', (t) => {
-  const { teamIn, put, build } = fixture(t)
+  const { root, teamIn, put, build } = fixture(t)
   const skipped = Array.from({ length: 21 }, (_, i) => `tests/blocked-${10 + i}.mjs`)
-  const blocked = put(skipped[0])
-  chmodSync(blocked, 0o000)
-  try {
-    readFileSync(blocked)
-    t.skip('Current process can read a file with mode 000 (for example, when running as root)')
-    return
-  } catch (error) {
-    if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error
-  }
-  for (const path of skipped.slice(1)) chmodSync(put(path), 0o000)
-  put('tests/unit.mjs')
+  for (const path of skipped) chmodSync(put(path), 0o000)
+  chmodSync(put('tests/unit.mjs'), 0o644)
 
-  const dir = join(teamIn, build())
+  let inbox
+  if (process.getuid?.() === 0) {
+    // Root can read mode-000 files. Run the same snapshot with real OS permissions.
+    const uid = 65534
+    const gid = 65534
+    chownSync(dirname(root), uid, gid)
+    chmodSync(root, 0o755)
+    chmodSync(join(root, 'tests'), 0o755)
+    inbox = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict'
+      import { constants, openSync, readFileSync } from 'node:fs'
+      import { join } from 'node:path'
+      import { buildReviewInbox } from ${JSON.stringify(new URL('../jarvisReview.mjs', import.meta.url).href)}
+      const [fixture, task, blocked, uid, gid] = process.argv.slice(1)
+      // Anchor the fixture before dropping privileges, even in a root-only checkout.
+      const fd = openSync(fixture, constants.O_RDONLY | constants.O_DIRECTORY)
+      const root = \`/proc/self/fd/\${fd}/source\`
+      const teamIn = \`/proc/self/fd/\${fd}/team-in\`
+      process.setgroups([])
+      process.setgid(Number(gid))
+      process.setuid(Number(uid))
+      assert.throws(() => readFileSync(join(root, blocked)), { code: 'EACCES' })
+      console.log(buildReviewInbox({ root, teamIn, task }))
+    `, dirname(root), task, skipped[0], String(uid), String(gid)], { encoding: 'utf8' }).trim()
+  } else {
+    assert.throws(() => readFileSync(join(root, skipped[0])), { code: 'EACCES' })
+    inbox = build()
+  }
+  const dir = join(teamIn, inbox)
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'))
   assert.deepEqual(manifest.skipped, skipped)
   assert.deepEqual(manifest.files.map(file => file.path), ['tests/unit.mjs'])

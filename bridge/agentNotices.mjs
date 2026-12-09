@@ -16,7 +16,16 @@ import { join } from 'node:path'
  * pages or to this process.
  */
 
-const AGENT_NAMES = { codex: 'Codex', claude: 'Claude', gpt: 'GPT' }
+const AGENT_NAMES = { codex: 'Codex', claude: 'Claude', gpt: 'GPT', chatgpt: 'ChatGPT', dot: 'Дот' }
+
+/** A helper's summary as it can be said aloud (owner TZ §18): no source links, no addresses with paths, no markup. */
+export function speakable(value) {
+  return String(value ?? '')
+    .replace(/(?:\s*[·|,;]?\s*!?\[[^\]]*\]\([^)]*\)?)+\s*$/, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/([^/\s)]+)[^\s)]*?(?=[.,;:!?]?(?:\s|\)|$))/g, '$1')
+    .replace(/\*\*|`|^#{1,6}\s*/gm, '')
+}
 
 /** A GPT text task: its spoken summary when done, else what stopped it. */
 function textNotice(j) {
@@ -24,7 +33,7 @@ function textNotice(j) {
   const reason = clip(j.note, 200) || clip(j.items?.[0]?.error, 200)
   switch (j.status) {
     case 'done':
-      return `${who} выполнил задачу. ${clip(j.summary, 300) || 'Ответ в хабе агентов.'}`.trim()
+      return `${who} выполнил задачу. ${clip(speakable(j.summary), 300) || 'Ответ в хабе агентов.'}`.trim()
     case 'limit':
       return `${who} остановился: достигнут лимит подписки ChatGPT Plus. Повторно не запускаю.`
     case 'unauthorized':
@@ -104,11 +113,11 @@ export function noticeText(j, report = null) {
       }
       return `Письмо для ${to}, тема «${subject}». Отправить? Можно попросить прочитать письмо перед отправкой.`
     }
-    if (j.status === 'done') return clip(j.summary, 300) || 'Поручение выполнено.'
+    if (j.status === 'done') return clip(speakable(j.summary), 300) || 'Поручение выполнено.'
     return clip(j.note, 300) || 'Поручение не выполнено.'
   }
   if (j.research) {
-    if (j.status === 'done') return 'Исследование завершено. ' + (clip(j.summary, 300) || 'Отчёт доступен в хабе.')
+    if (j.status === 'done') return 'Исследование завершено. ' + (clip(speakable(j.summary), 300) || 'Отчёт доступен в хабе.')
     if (j.status === 'cancelled') return 'Исследование отменено.'
     return 'Исследование завершилось с ошибкой. Подробности доступны в хабе.'
   }
@@ -171,7 +180,7 @@ export function noticeText(j, report = null) {
  *   saveReport?: (job: object) => ({ name: string } | null) }} o
  */
 export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onFinished = null, saveReport = null, logError = console.error }) {
-  /** jobs already handed to onFinished (a finished text task that carried memory refs) */
+  /** jobs already handed to onFinished */
   const finishedSeen = new Set()
   /** connected page sockets → the notice ids already sent on each */
   const sockets = new Map()
@@ -249,11 +258,16 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
         } else {
           next.set(id, noticeText(j))
         }
-        if (onFinished && j.status === 'done' && j.type === 'text' && j.memoryRefs?.length && !finishedSeen.has(j.id)) {
-          finishedSeen.add(j.id)
-          // The list may not carry the answer: read the job once, whole.
-          const full = typeof j.answer === 'string' ? j : (await hub.call('GET', `/api/jobs/${j.id}`)).body
-          if (full) onFinished(full)
+        if (onFinished && j.status === 'done' && j.type === 'text' && !finishedSeen.has(j.id)) {
+          // The list may omit the proposals or the answer (which can carry an experience block).
+          const result = j.proposals?.length && (!j.memoryRefs?.length || typeof j.answer === 'string')
+            ? { ok: true, body: j } : await hub.call('GET', `/api/jobs/${j.id}`)
+          if (result.ok && result.body) {
+            const full = { ...j, ...result.body }
+            finishedSeen.add(j.id)
+            if (full.memoryRefs?.length || full.proposals?.length ||
+                (typeof full.answer === 'string' && full.answer.includes('```experience'))) onFinished(full)
+          }
         }
         if (j.confirmation?.to) confirmationNotices.add(id)
       }

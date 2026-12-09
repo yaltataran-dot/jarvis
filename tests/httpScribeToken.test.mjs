@@ -1,11 +1,11 @@
-import { test, before, after, beforeEach } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
-import http from 'node:http'
+import { request } from './serverSource.mjs'
 import { readFileSync } from 'node:fs'
 import { SCRIBE_TOKEN_PATH, SCRIBE_TOKEN_URL, scribeTokenRequest } from '../bridge/http/scribe-token.mjs'
 
 /**
- * GET /scribe-token (bridge/http/scribe-token.mjs) over real HTTP, with a fake
+ * GET /scribe-token (bridge/http/scribe-token.mjs), with a fake
  * ElevenLabs and a fake clock. Mostly the refusals: the strict Origin rule, no
  * key, the rate gap, every upstream failure, and nothing secret leaking. The
  * token itself is single-use by ElevenLabs' rules; the bridge neither keeps
@@ -31,39 +31,21 @@ function reset() {
 }
 reset()
 
-let server, url
-before(async () => {
-  server = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === SCRIBE_TOKEN_PATH) {
-      return void scribeTokenRequest(req, res, {
-        cors: CORS,
-        origin: req.headers.origin,
-        // As the bridge decides it: a listed origin, or no Origin only when JARVIS_ALLOW_NO_ORIGIN is set.
-        originAllowed: (o) => (o ? o === GOOD : state.allowNoOrigin),
-        elevenKey: () => state.key,
-        gap: { ms: 2000, last: () => state.last, mark: (t) => void (state.last = t) },
-        fetch: async (u, init) => (state.calls.push({ u, init }), state.upstream()),
-        now: () => state.clock,
-        log: (l) => state.logs.push(l),
-      })
-    }
-    res.writeHead(404).end()
-  })
-  await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  url = `http://127.0.0.1:${server.address().port}${SCRIBE_TOKEN_PATH}`
-})
-after(() => new Promise((r) => server.close(r)))
 beforeEach(reset)
 
-// Node's fetch sends no Origin unless told; http.get is used where none must be sent.
-const get = (origin) =>
-  new Promise((ok, no) => {
-    const r = http.get(url, { headers: origin ? { origin } : {} }, (res) => {
-      let body = ''
-      res.on('data', (d) => (body += d)).on('end', () => ok({ status: res.statusCode, headers: res.headers, body }))
-    })
-    r.on('error', no)
-  })
+async function get(origin) {
+  const res = await request((req, res) => scribeTokenRequest(req, res, {
+    cors: CORS,
+    origin: req.headers.origin,
+    originAllowed: (o) => o ? o === GOOD : state.allowNoOrigin,
+    elevenKey: () => state.key,
+    gap: { ms: 2000, last: () => state.last, mark: (t) => void (state.last = t) },
+    fetch: async (u, init) => (state.calls.push({ u, init }), state.upstream()),
+    now: () => state.clock,
+    log: (l) => state.logs.push(l),
+  }), { url: SCRIBE_TOKEN_PATH, headers: { origin } })
+  return { status: res.status, headers: res.headers, body: res.body.toString() }
+}
 
 test('allowed origin, a key, ElevenLabs answers: 200 {token}, no-store; asked once, with the key in its header', async () => {
   const r = await get(GOOD)
@@ -203,7 +185,7 @@ test('wiring: the bridge routes the same request here with its own Origin rule, 
   const access = readFileSync(new URL('../bridge/access.mjs', import.meta.url), 'utf8').replace(/\r/g, '')
   assert.match(access, /function originAllowed\(origin\) \{\n {4}if \(!origin\) return ALLOW_NO_ORIGIN/)
   assert.match(access, /const ALLOW_NO_ORIGIN = env\.JARVIS_ALLOW_NO_ORIGIN === '1'/)
-  assert.match(srv, /^const \{ originAllowed, hostAllowed, extraOrigins: EXTRA_ORIGINS, allowNoOrigin: ALLOW_NO_ORIGIN \} = createAccess\(process\.env\)$/m)
+  assert.match(srv, /^const \{ originAllowed, devOrigin, hostAllowed, extraOrigins: EXTRA_ORIGINS, allowNoOrigin: ALLOW_NO_ORIGIN \} = createAccess\(process\.env\)$/m)
   const at = srv.indexOf(route)
   const handler = srv.indexOf('const handleRequest = async (req, res) => {')
   for (const guard of ['if (!hostAllowed(req.headers.host)) {', 'const origin = req.headers.origin', 'if (origin && !originAllowed(origin)) {', 'const cors = corsFor(req)']) {
