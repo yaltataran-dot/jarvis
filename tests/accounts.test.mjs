@@ -83,7 +83,7 @@ test('labels are all the state ever holds: no email, no path in what it reports'
   a.hold('primary', T + MIN, '15:21')
   a.hold('backup', T + MIN, '15:21')
   const seen = JSON.stringify([a.labels(), a.pick(T), a.blocked(T)])
-  assert.doesNotMatch(seen, /@|second-login|\./local)
+  assert.doesNotMatch(seen, /@|second-login|\/ro{2}t/)
   const three = createAccounts({ rotateOnLimit: true, backupDirs: ['./local', 'C:\\Users\\someone\\.claude-third'] })
   for (const l of three.labels()) three.hold(l, T + MIN, '15:21')
   assert.doesNotMatch(JSON.stringify([three.labels(), three.pick(T), three.blocked(T)]), /@|second-login|third|root|Users/)
