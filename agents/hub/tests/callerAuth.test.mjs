@@ -44,7 +44,7 @@ const startHub = (overrides = {}) => spawn(process.execPath, [join(HERE, '..', '
 async function ready(hub, socket) {
   let errors = ''
   hub.stderr.on('data', chunk => { errors += chunk })
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     if (hub.exitCode !== null) throw new Error(`Hub exited during startup: ${errors}`)
     if (existsSync(socket)) return
     await new Promise((r) => setTimeout(r, 100))

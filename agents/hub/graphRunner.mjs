@@ -25,13 +25,14 @@ export function createGraphRunner({ state, save, launchText, jobView, cancelJob,
     for (const graph of finished.slice(0, Math.max(0, finished.length - KEEP_FINISHED))) state.graphs.splice(state.graphs.indexOf(graph), 1)
   }
 
-  function create(body, client) {
+  // A caller may stage a related state change for the same snapshot and return its rollback.
+  function create(body, client, stage) {
     const owner = typeof client === 'string' ? client : client?.id
-    if (!owner || client?.job?.graph || client?.graph)
+    if (!owner || client?.job?.graph || client?.graph || client?.job?.plan || client?.plan)
       return failure(403, 'Узел графа не может создавать графы.')
     if (!body || typeof body !== 'object' || Array.isArray(body))
       return failure(400, 'Нужен JSON-объект.')
-    if (Object.hasOwn(body, 'graph') || Object.hasOwn(body, 'parentGraph'))
+    if (Object.hasOwn(body, 'graph') || Object.hasOwn(body, 'parentGraph') || Object.hasOwn(body, 'plan') || Object.hasOwn(body, 'parentPlan'))
       return failure(400, 'Поля связи с графом запрещены.')
     const { project, nodes, requestKey } = body
     if (requestKey === undefined) return failure(400, 'Нужен ключ запроса (requestKey): повтор запроса не должен создавать второй граф.')
@@ -44,7 +45,11 @@ export function createGraphRunner({ state, save, launchText, jobView, cancelJob,
 
     let graph
     try {
-      graph = createGraph({ id: `g-${randomUUID()}`, owner, project, nodes, createdAt: now(), key: requestKey })
+      // A save can throw after publishing the snapshot. Retrying approval must reuse its graph ID.
+      const id = requestKey.startsWith('plan-')
+        ? createHash('sha256').update(JSON.stringify([owner, requestKey])).digest('hex').slice(0, 32)
+        : randomUUID()
+      graph = createGraph({ id: `g-${id}`, owner, project, nodes, createdAt: now(), key: requestKey })
     } catch (error) {
       return failure(400, error instanceof GraphError ? error.message : 'Некорректный план.')
     }
@@ -55,19 +60,33 @@ export function createGraphRunner({ state, save, launchText, jobView, cancelJob,
     const existing = state.graphs.find(g => g.owner === owner && g.project === project && g.key === requestKey)
     if (!existing && keys[keyId]) return keys[keyId] === fingerprint ? failure(409, 'Граф с этим ключом уже был создан и удалён из истории.')
       : failure(409, 'Ключ запроса уже использован для другого плана.')
-    if (existing) return existing.fingerprint === fingerprint ? { code: 200, graph: view(existing) }
-      : failure(409, 'Ключ запроса уже использован для другого плана.')
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) return failure(409, 'Ключ запроса уже использован для другого плана.')
+      if (stage) {
+        const undo = stage(existing)
+        try { save() } catch (error) { undo(); throw error }
+      }
+      return { code: 200, graph: view(existing) }
+    }
     if (state.graphs.filter(open).length >= LIMITS.maxOpenGraphs)
       return failure(429, 'Достигнут предел открытых графов.')
     graph.fingerprint = fingerprint
     cascade(graph)
+    const previousGraphs = state.graphs.slice()
+    const previousKeys = { ...keys }
     prune()
     state.graphs.push(graph)
     keys[keyId] = fingerprint
     for (const old of Object.keys(keys).slice(0, Math.max(0, Object.keys(keys).length - 1000))) delete keys[old]
-    try { save() } catch (error) {
-      state.graphs.pop()
-      delete keys[keyId]
+    let undo
+    try {
+      undo = stage?.(graph)
+      save()
+    } catch (error) {
+      undo?.()
+      state.graphs = previousGraphs
+      for (const key of Object.keys(keys)) delete keys[key]
+      Object.assign(keys, previousKeys)
       throw error
     }
     return { code: 201, graph: view(graph) }
