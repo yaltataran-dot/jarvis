@@ -771,10 +771,10 @@ test('shutdown leaves killed local jobs RUNNING for startup to retry or review',
   }
   const sources = {
     'node:http': 'export const { createServer } = g',
-    './agents/index.mjs': 'export const AGENTS = g.agents, LOCAL_MODELS = [], descriptorOf = a => a.descriptor, byId = id => AGENTS.find(a => a.id === id), registerAgent = () => {}',
+    './agents/index.mjs': 'export const AGENTS = g.agents, LOCAL_MODELS = [], descriptorOf = a => a.descriptor ?? ({ id: a.id, label: a.id, connection: { type: "cli" }, categories: [...new Set([...(a.delegation ?? []), ...(a.capabilities ?? [])])], execution: { mode: "auto" }, tools: [], security: ["sandboxed"], limits: { unit: "tasks", perDay: null, timezone: "UTC" }, slot: a.id }), byId = id => AGENTS.find(a => a.id === id), registerAgent = () => {}',
     './agentState.mjs': 'export const statusOf = () => "ready"',
     './jobMemory.mjs': 'export const memoryPackOf = String, memoryRefsOf = () => []',
-    './hubRules.mjs': 'export const createHubRules = () => ({status: () => ({}), prepare: g.prepare, check() {}, reconcile() {}, outcome(entry, result) { g.outcomes.push([entry, result]) }}), hasRuleFields = () => false; export class RulesBlocked extends Error {}',
+    './hubRules.mjs': 'export const createHubRules = () => ({status: () => ({}), prepare: g.prepare, check() {}, canReadProject: () => true, reconcile() {}, outcome(entry, result) { g.outcomes.push([entry, result]) }}), hasRuleFields = () => false; export class RulesBlocked extends Error {}',
     './clients.mjs': 'export const loadClients = () => null, hasScope = () => false',
     './agents/dot.mjs': 'export const createDot = () => null, validProposals = () => true',
     './agents/gpt.mjs': 'export const summaryOf = String, taskPrompt = String',

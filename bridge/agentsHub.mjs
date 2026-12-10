@@ -14,6 +14,7 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { codeSummary } from './agentNotices.mjs'
 import { resolveAttachments } from './mailAttachments.mjs'
+import { projectEvidence, CLARIFY_RU } from './projectEvidence.mjs'
 
 const TIMEOUT_MS = 8000
 const REQUEST_KEY_MS = 60_000
@@ -81,6 +82,16 @@ export function createHubClient(socketPath, { timeoutMs = TIMEOUT_MS, key = hubC
 const clip = (v, n = 400) => (typeof v === 'string' ? v.slice(0, n) : v)
 const text = (obj) => ({ content: [{ type: 'text', text: `${DATA}\n${JSON.stringify(obj, null, 1)}` }] })
 const fail = (message) => ({ isError: true, content: [{ type: 'text', text: message }] })
+// The project of a delegated task comes from evidence in the owner's words (projectEvidence.mjs), never from a default.
+// None of the two named projects proven → the general «helpers» memory only; both, or an unknown name → the owner is asked.
+const projectOf = (task, explicit) => {
+  const e = projectEvidence(task, explicit)
+  if (e.project) return { project: e.project }
+  if (e.error) return { fail: fail('Неизвестный проект. Допустимо: yug-transfer или tech.') }
+  if (e.reason === 'none') return { project: 'helpers' }
+  return { fail: text({ needsProject: true, candidates: e.candidates, askTheOwner: CLARIFY_RU,
+    note: 'The task is NOT handed over yet. Ask the owner this question in one sentence, wait for the answer, then call this tool again with the same task and the project they named.' }) }
+}
 const refused = (r) =>
   r.body?.error
     ? fail(clip(r.body.error))
@@ -332,11 +343,14 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
         {
           task: z.string().min(3).max(2000),
           research: z.enum(['standard', 'deep', 'monitoring']),
+          project: z.enum(['yug-transfer', 'tech']).optional().describe('The project the research is for, only if the owner named it. If unsure leave it out: the tool asks.'),
         },
-        async ({ task, research }) => {
-          const pack = memory?.pack(task, 'dot', 2000)
-          const r = await submitJob('agent_research', { task, research }, { type: 'text', task, research, notify: true,
-            ...(pack?.refs.length ? { memoryRefs: pack.refs, memoryPack: pack.text } : {}) },
+        async ({ task, research, project }) => {
+          const chosen = projectOf(task, project)
+          if (chosen.fail) return chosen.fail
+          const pack = memory?.pack(task, 'dot', 2000, { project: chosen.project })
+          const r = await submitJob('agent_research', { task, research, project: chosen.project }, { type: 'text', task, research, notify: true,
+            project: chosen.project, ...(pack?.refs.length ? { memoryRefs: pack.refs, memoryPack: pack.text } : {}) },
           pack?.refs.length ? (id) => memory.offered(id, 'dot', pack.refs) : undefined)
           return r.ok ? text({ sayExactlyAndEndTheTurn: HANDED_OVER, jobId: r.body.id }) : refused(r)
         },
@@ -346,17 +360,20 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
         'Hand a task to GPT (the owner\'s ChatGPT Plus, no API key), READ ONLY: internet search and research, reading Gmail, Google Calendar, Google Drive, and Yandex Metrika visits statistics (site_statistics). Also for «передай задачу GPT / спроси джипити». Returns a jobId at once; the answer comes by voice when ready (usually 1–3 minutes). This legacy text tool is read-only. For confirmed external actions, use agent_workflow.',
         {
           task: z.string().min(3).max(2000).describe('The task in the owner\'s words, in Russian, with what GPT needs (period, site, what to look for). No customer data beyond what the owner said.'),
+          project: z.enum(['yug-transfer', 'tech']).optional().describe('The project of the task, ONLY if the owner named it or answered the clarifying question. Leave it out otherwise: the tool decides from the words or asks.'),
           memoryQuery: z.string().max(300).optional().describe('The gist of the task as search keywords in BOTH English and Russian (e.g. «rebuild production web page build deploy · пересобрать веб-страницу»): the shared memory\'s lessons and skills are mostly written in English. JARVIS sends GPT the confirmed records it finds.'),
         },
-        async ({ task, memoryQuery }) => {
+        async ({ task, memoryQuery, project }) => {
+          const chosen = projectOf(task, project)
+          if (chosen.fail) return chosen.fail
           // The shared memory goes with the task: confirmed records GPT may read, within the hub's 2000 characters;
           // what was offered is logged against the job (delegationMemory.mjs, owner TZ 07.12.2026).
           // The pack travels apart from the task (memoryPack): the hub gives it to GPT only, job views show the task alone.
-          const pack = memory?.pack(task, 'gpt', 2000, { query: memoryQuery }) ?? { text: '', refs: [] }
+          const pack = memory?.pack(task, 'gpt', 2000, { query: memoryQuery, project: chosen.project }) ?? { text: '', refs: [] }
           // For the case GPT cannot take it and Dot does: a pack built with Dot's narrower rights, never GPT's.
-          const spare = memory?.pack(task, 'dot', 2000, { query: memoryQuery })
-          const r = await submitJob('agent_ask_gpt', { task, memoryQuery },
-            { ...gptRequest({ task }), ...(pack.refs.length ? { memoryRefs: pack.refs, memoryPack: pack.text } : {}),
+          const spare = memory?.pack(task, 'dot', 2000, { query: memoryQuery, project: chosen.project })
+          const r = await submitJob('agent_ask_gpt', { task, memoryQuery, project: chosen.project },
+            { ...gptRequest({ task }), project: chosen.project, ...(pack.refs.length ? { memoryRefs: pack.refs, memoryPack: pack.text } : {}),
               ...(spare?.refs.length ? { backupMemoryRefs: spare.refs, backupMemoryPack: spare.text } : {}) },
             pack.refs.length ? (id) => memory.offered(id, 'gpt', pack.refs) : undefined)
           return r.ok ? text({ sayExactlyAndEndTheTurn: HANDED_OVER, ...jobBrief(r.body) }) : refused(r)

@@ -122,7 +122,7 @@ test('every helper carries a verdict from facts (no job ever run → not «respo
 test('a GPT task keeps its memory pack out of job views and UI cannot attach refs', async (t) => {
   const bridge = { 'x-jarvis-client': 'bridge', 'x-jarvis-hub-token': token }
   const pack = '\n\n---\nConfirmed records … SECRET-RECORD-TEXT'
-  const r = await call('POST', '/api/jobs', bridge, { agent: 'gpt', type: 'text', task: 'тестовая задача', memoryRefs: ['skill#2', 'bad#x'], memoryPack: pack })
+  const r = await call('POST', '/api/jobs', bridge, { agent: 'gpt', type: 'text', task: 'тестовая задача', project: 'tech', memoryRefs: ['skill#2', 'bad#x'], memoryPack: pack })
   // The hub refuses a task for a GPT that is not signed in on this machine: then this path cannot be exercised here
   // (it runs in full on the server, where GPT is signed in; the field rules are tested in jobMemory.test.mjs).
   if (r.status === 503) return t.skip('GPT is not signed in on this machine')
@@ -492,7 +492,7 @@ test('a private GPT job keeps bridge backup memory in state through restart and 
 })
 
 test('ChatGPT is a pull-only text agent for bridge and Claude', async () => {
-  const body = { type: 'text', agent: 'chatgpt', task: 'Summarize this for the owner', notify: true,
+  const body = { type: 'text', agent: 'chatgpt', task: 'Summarize this for the owner', notify: true, project: 'tech',
     memoryRefs: ['lesson#42'], memoryPack: 'private memory', backupMemoryPack: 'private backup' }
   const created = await call('POST', '/api/jobs', bridgeHeaders, body)
   assert.equal(created.status, 201)

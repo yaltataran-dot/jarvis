@@ -344,7 +344,7 @@ test('hub dispatch, workflow and pull routes use the journal before entering ada
   }
   const publicExports = {
     'node:http': 'export const { createServer } = g',
-    './agents/index.mjs': 'export const AGENTS = g.agents, LOCAL_MODELS = [], descriptorOf = a => a.descriptor, byId = id => AGENTS.find(a => a.id === id), registerAgent = a => AGENTS.push(a)',
+    './agents/index.mjs': 'export const AGENTS = g.agents, LOCAL_MODELS = [], descriptorOf = a => a.descriptor ?? ({ id: a.id, label: a.id, connection: { type: "cli" }, categories: [...new Set([...(a.delegation ?? []), ...(a.capabilities ?? [])])], execution: { mode: "auto" }, tools: [], security: ["sandboxed"], limits: { unit: "tasks", perDay: null, timezone: "UTC" }, slot: a.id }), byId = id => AGENTS.find(a => a.id === id), registerAgent = a => AGENTS.push(a)',
     './clients.mjs': 'export const { loadClients, hasScope } = g',
     './agentState.mjs': 'export const { statusOf } = g',
     './agents/dot.mjs': 'export const { createDot } = g; export const validProposals = () => true',

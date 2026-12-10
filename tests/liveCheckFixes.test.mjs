@@ -195,7 +195,8 @@ test('the delegation pack asks for optional proposals and experience submits the
   const answer = '```experience\n' + JSON.stringify({ result: 'checked', used: [], proposals: [
     { type: 'recommendation', question: 'What should the build check?', text: 'Check the cache age before reusing artifacts', evidence },
   ] }) + '\n```'
-  assert.equal(d.proposals({ id: 'j-20261208-cccccc', status: 'done', agent: 'codex', answer }), 1)
+  assert.equal(d.proposals({ id: 'j-20261208-cccccc', status: 'done', agent: 'codex', answer }), 0)
+  assert.equal(d.proposals({ id: 'j-20261208-cccccc', status: 'done', agent: 'codex', answer, project: 'tech' }), 1)
   assert.deepEqual(Object.values(kb[DB].prepare('SELECT project, confidence, evidence FROM knowledge').get()),
     ['tech', 'unverified', evidence])
 })
@@ -229,7 +230,9 @@ test('delegated proposals validate type, project, size and executor and can come
     { type: 'garbage', text: 'Invalid proposal' },
   ] }) + '\n```'
   assert.equal(proposals({ ...job, proposals: [], answer }), 0)
-  assert.equal(proposals({ ...job, agent: 'codex', answer }), 1)
+  // The candidate takes the project the job was given; a job without one is not guessed into «tech».
+  assert.equal(proposals({ ...job, agent: 'codex', answer }), 0)
+  assert.equal(proposals({ ...job, agent: 'codex', answer, project: 'tech' }), 1)
   assert.deepEqual(kb[DB].prepare('SELECT kind, project, confidence FROM knowledge').all().map((r) => Object.values(r)),
     [['qa', 'tech', 'unverified']])
 })

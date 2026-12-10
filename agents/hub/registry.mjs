@@ -61,11 +61,7 @@ export function validateDescriptor(descriptor, id) {
   }
 }
 
-export function projectHelper({ descriptor, role, reported, storedHold, load, counters = [], stats, statsAvailable = true,
-  now = Date.now(), holdExpired = (hold, at) => Date.parse(hold.until) <= at }) {
-  const hold = holds.includes(storedHold?.kind) && !holdExpired(storedHold, now)
-    ? { kind: storedHold.kind, until: Number.isFinite(Date.parse(storedHold.until)) ? new Date(storedHold.until).toISOString() : null }
-    : null
+export function projectLimits(descriptor, counters) {
   const daily = counters.map(({ unit, perDay, used, timezone }) => ({
     unit, perDay, used, timezone, remaining: Math.max(0, perDay - used),
   }))
@@ -73,15 +69,24 @@ export function projectHelper({ descriptor, role, reported, storedHold, load, co
     (limit.unit === DAILY_UNIT.images ? category === 'images'
       : limit.unit === DAILY_UNIT.text ? category === 'text'
       : limit.unit === DAILY_UNIT.code ? category !== 'images' : limit.unit === descriptor.limits.unit)))
+  return { daily, limitedCategories, subscriptionRemaining: null }
+}
+
+export function projectHelper({ descriptor, role, reported, storedHold, load, counters = [], stats, statsAvailable = true,
+  now = Date.now(), holdExpired = (hold, at) => Date.parse(hold.until) <= at }) {
+  const hold = holds.includes(storedHold?.kind) && !holdExpired(storedHold, now)
+    ? { kind: storedHold.kind, until: Number.isFinite(Date.parse(storedHold.until)) ? new Date(storedHold.until).toISOString() : null }
+    : null
+  const limits = projectLimits(descriptor, counters)
   const observed = statusOf({ role }, reported, { hold, busy: load.slotBusy || load.activeJobs > 0 || load.leases > 0 })
   const status = hold ? observed
     : descriptor.security.includes('region-blocked') ? 'unavailable'
     : descriptor.execution.mode === 'manual' ? 'waiting'
-    : limitedCategories.length > 0 && limitedCategories.length === descriptor.categories.length && ['ready', 'busy'].includes(observed) ? 'limited'
+    : limits.limitedCategories.length > 0 && limits.limitedCategories.length === descriptor.categories.length && ['ready', 'busy'].includes(observed) ? 'limited'
     : statuses.includes(observed) ? observed : 'unknown'
   return {
     descriptor: validateDescriptor(descriptor), status, hold, load: { ...load },
-    limits: { daily, limitedCategories, subscriptionRemaining: null },
+    limits,
     stats: statsAvailable ? { available: true, categories: stats?.categories ?? {}, lastSuccess: stats?.lastSuccess ?? null, lastFailure: stats?.lastFailure ?? null } : { available: false },
     recentErrors: statsAvailable ? stats?.recentErrors ?? [] : [],
   }
