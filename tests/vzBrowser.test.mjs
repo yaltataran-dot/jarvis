@@ -1,13 +1,17 @@
-import { test, before, after } from 'node:test'
+import { test as baseTest, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BrowserBlocked, allowedDocument, createVzBrowser, templateOf } from '../browser/vzBrowser.mjs'
-import { composeOrch, createBrowserOrch } from '../browser/orchAdapter.mjs'
-import { vzAccount, vzDetail, vzFind, vzSources } from '../bridge/vseZakazyOrch.mjs'
+import { createRequire as __cr } from 'node:module'
+// The browser tests need playwright-core (browser/package.json: `npm ci` in browser/). Without it they are skipped, not failed.
+const havePlaywright = (() => { try { __cr(new URL('../browser/package.json', import.meta.url))('playwright-core'); return true } catch { return false } })()
+const test = havePlaywright ? baseTest : (name, ...rest) => baseTest(name, { skip: 'needs playwright-core (run npm ci in browser/)' }, () => {})
+const { BrowserBlocked, allowedDocument, createVzBrowser, templateOf } = havePlaywright ? await import('../browser/vzBrowser.mjs') : {}
+const { composeOrch, createBrowserOrch } = havePlaywright ? await import('../browser/orchAdapter.mjs') : {}
+const { vzAccount, vzDetail, vzFind, vzSources } = havePlaywright ? await import('../bridge/vseZakazyOrch.mjs') : {}
 
 /**
  * The browser module against a made-up site on 127.0.0.1: the real Chromium and the real code, but nothing real to read.
@@ -30,6 +34,7 @@ const accountHtml = '<!doctype html><html><body class="logged-in">' + pairs([['Ð
 const loginHtml = '<!doctype html><html><body class="page"><form><input type="password" name="p"></form></body></html>'
 
 before(async () => {
+  if (!havePlaywright) return
   dir = mkdtempSync(join(tmpdir(), 'vzbr-'))
   server = createServer((req, res) => {
     const u = new URL(req.url, 'http://x')
@@ -51,6 +56,7 @@ before(async () => {
   site = `http://127.0.0.1:${server.address().port}`
 })
 after(async () => {
+  if (!havePlaywright) return
   await Promise.all(browsers.map((b) => b.close().catch(() => {})))
   server.close()
   rmSync(dir, { recursive: true, force: true })

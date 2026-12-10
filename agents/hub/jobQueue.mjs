@@ -4,12 +4,14 @@ const projects = new Set(['tech', 'helpers', 'jarvis', 'yug-transfer'])
 const hour = 60 * 60_000
 export const deadlineNote = 'Срок ожидания исполнителя истёк'
 
+const waitHours = job => job.type === 'text' && job.agent !== 'chatgpt' ? 6 : 24
+
 export function queueFields(job) {
   const created = Date.parse(job.createdAt)
   return {
     project: projects.has(job.project) ? job.project : 'tech',
     priority: Number.isInteger(job.priority) && job.priority >= 0 && job.priority <= 2 ? job.priority : 1,
-    deadlineAt: job.deadlineAt ?? (Number.isFinite(created) ? new Date(created + (job.type === 'text' && job.agent !== 'chatgpt' ? 6 : 24) * hour).toISOString() : null),
+    deadlineAt: job.deadlineAt ?? (Number.isFinite(created) ? new Date(created + waitHours(job) * hour).toISOString() : null),
     attempts: job.attempts ?? (job.type === 'code' ? job.tried?.length ?? 0 : job.startedAt ? 1 : 0),
   }
 }
@@ -38,6 +40,8 @@ export function nextQueued(jobs, eligible) {
 }
 
 export function startDeadline(job) {
+  const handoff = Date.parse(job.handoffAt ?? job.route?.handoffs?.at(-1)?.at)
+  if (job.type === 'code' && phaseOf(job) === 'queued' && Number.isFinite(handoff)) return handoff + waitHours(job) * hour
   const deadline = Date.parse(job.deadlineAt)
   return job.acceptedAt || job.tried?.some(attempt => attempt.acceptedAt) || !Number.isFinite(deadline) ? Infinity : deadline
 }
@@ -45,9 +49,10 @@ export function startDeadline(job) {
 export function expireJob(job, at, changeState = setState) {
   if (!(startDeadline(job) <= Date.parse(at))) return false
   if (!changeState(job, 'failed', { state: 'TIMEOUT', at, reason: 'deadline' })) return false
-  Object.assign(job, { finishedAt: at, note: deadlineNote })
+  const note = job.handoffAt || job.route?.handoffs?.length ? `${deadlineNote} после передачи задачи` : deadlineNote
+  Object.assign(job, { finishedAt: at, note })
   for (const item of job.items) {
-    if (['queued', 'running'].includes(item.status)) Object.assign(item, { status: 'failed', error: deadlineNote })
+    if (['queued', 'running'].includes(item.status)) Object.assign(item, { status: 'failed', error: note })
   }
   return true
 }

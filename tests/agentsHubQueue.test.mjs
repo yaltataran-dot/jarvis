@@ -102,9 +102,9 @@ test('research queues a budgeted Dot memory pack and logs it only after successf
   await handler({ task, research: 'standard' }, {})
   const longTask = 'x'.repeat(2000)
   await handler({ task: longTask, research: 'standard' }, {})
-  assert.deepEqual(calls[0], ['POST', '/api/jobs', { type: 'text', task, research: 'standard', notify: true,
+  assert.deepEqual(calls[0], ['POST', '/api/jobs', { type: 'text', task, research: 'standard', notify: true, project: 'helpers',
     memoryRefs: refs, memoryPack: 'Confirmed data', requestKey: calls[0][2].requestKey }])
-  assert.deepEqual(calls[2], ['POST', '/api/jobs', { type: 'text', task: longTask, research: 'standard', notify: true, requestKey: calls[2][2].requestKey }])
+  assert.deepEqual(calls[2], ['POST', '/api/jobs', { type: 'text', task: longTask, research: 'standard', notify: true, project: 'helpers', requestKey: calls[2][2].requestKey }])
   assert.deepEqual(offered, [[id, 'dot', refs]])
 })
 

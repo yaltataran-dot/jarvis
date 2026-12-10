@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { registerHooks } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import { codeTimezone, DAILY_UNIT, DAY_TIMEZONE, projectHelper } from '../registry.mjs'
+import { backupFor } from '../router.mjs'
 import { classifyAttempt, createRegistryStats } from '../registryStats.mjs'
 
 const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8')
@@ -121,15 +122,18 @@ test('[REAL] 8 local adapter with unavailable endpoint records failure and prese
   t.after(() => hook.deregister())
   const { ollamaAgent } = await import('../agents/ollama.mjs')
   const agent = ollamaAgent({ id: 'qwen', model: 'qwen', url: 'http://127.0.0.1:65534' })
-  const codeCanTake = runInNewContext(section('const codeCanTake =', 'const codeFreeNow =') + 'codeCanTake', {
-    holdOf: () => null, codeToday: () => 0, DAILY_CODE: { codex: 40 },
-  })
-  const backup = { id: 'codex', canRun: () => true }
+  const backup = { id: 'codex' }
   job.order = [agent.id, backup.id]
   job.tried = [{ agent: agent.id }]
-  const nextHelper = () => runInNewContext(section('  const next = job.order.map(byId)', '  if (next) {') + 'next', {
-    job, byId: id => id === backup.id ? backup : agent, codeCanTake,
-  })
+  const nextHelper = () => runInNewContext(section('function codeBackup', '/**\n * The development task') + 'codeBackup', {
+    byId: id => id === backup.id ? backup : agent,
+    rules: { canReadProject: () => true }, codeCanTake: () => true, backupFor,
+    codeRouting: (kind, baseOrder, priority) => ({
+      kind, baseOrder, priority, views: [agent, backup].map(({ id }) => ({
+        descriptor: { id, execution: { mode: 'auto' }, categories: ['research'] }, status: 'ready',
+      })),
+    }),
+  })(job, agent.id)
   assert.equal(nextHelper(), backup)
   assert.equal(view().status, 'ready')
   const reported = await agent.status()
@@ -313,7 +317,7 @@ test('Codex migrates the larger Moscow count and rolls over at UTC midnight', as
   const descriptor = { id: 'codex', label: 'codex', connection: { type: 'cli' }, categories: ['code', 'images'],
     execution: { mode: 'auto' }, tools: [], security: [], slot: 'codex',
     limits: { unit: DAILY_UNIT.code, perDay: 40, timezone: codeTimezone('codex') } }
-  const registryView = runInNewContext(section('async function registryView', '/**\n * The Instagram banner') + 'registryView', {
+  const registryView = runInNewContext(section('function registryCounters', '/**\n * The Instagram banner') + 'registryView', {
     descriptorOf: () => descriptor, state: { ...state, jobs: [], agents: {} }, running: new Map(), toolRunning: new Set(),
     codeToday: id => codeToday(id, boundary), DAILY_CODE: { codex: 40 }, DAILY_IMAGES: 20,
     codeTimezone, DAILY_UNIT, DAY_TIMEZONE, today: () => '2026-12-10', holdOver: () => false, projectHelper,

@@ -63,10 +63,11 @@ export function createDelegationMemory({ api, usage, log = () => {} }) {
    * owner speaks Russian (live check 07.12.2026: «пересобрать рабочую веб-страницу» found nothing, the skill is
    * «How do I rebuild the production web page?»). The model that hands the task over says it in both; no translation here.
    */
-  function pack(task, executor, budget = Infinity, { query = '' } = {}) {
+  function pack(task, executor, budget = Infinity, { query = '', project: given } = {}) {
     const actFor = readerFor(executor)
     if (!actFor) return { text: '', refs: [], executor, withheld: 'executor-has-no-memory-rights' }
-    const projects = [...new Set([projectFor(task) === 'yug-transfer' ? 'yug-transfer' : 'tech', 'helpers', 'tech'])]
+    // The project is the caller's (proven from the owner's words or chosen by them); the old guess «tech unless Yug-Transfer is named» is gone.
+    const projects = given ? [...new Set([given, 'helpers'])] : [...new Set([projectFor(task) === 'yug-transfer' ? 'yug-transfer' : 'tech', 'helpers', 'tech'])]
     const items = []
     let reachable = Boolean(api)
     for (const text of [short(query, 300), short(task, 480)].filter(Boolean)) for (const project of reachable ? projects : []) {
@@ -131,7 +132,8 @@ export function createDelegationMemory({ api, usage, log = () => {} }) {
     let accepted = 0
     for (const [index, proposal] of list.slice(0, 3).entries()) {
       const type = (fromExperience && EXPERIENCE_TYPES.get(proposal?.type)) || proposal?.type
-      const project = fromExperience ? (projectFor(job.task ?? '') === 'yug-transfer' ? 'yug-transfer' : 'tech') : proposal?.project
+      // A candidate belongs to the project the job was given (proven or chosen by the owner), never to a guess from its words.
+      const project = fromExperience ? job.project : proposal?.project
       if (!PROPOSAL_TYPES.has(type) || !['tech', 'helpers', 'yug-transfer'].includes(project)) {
         log(`[memory] delegation proposal ${index + 1} rejected (type or project)`)
         continue

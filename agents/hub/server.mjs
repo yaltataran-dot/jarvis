@@ -23,9 +23,10 @@ import { resolve, join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AGENTS, LOCAL_MODELS, byId, descriptorOf, registerAgent } from './agents/index.mjs'
 import { statusOf } from './agentState.mjs'
-import { codeTimezone, DAILY_UNIT, DAY_TIMEZONE, projectHelper } from './registry.mjs'
-import { classifyAttempt, createRegistryStats } from './registryStats.mjs'
+import { codeTimezone, DAILY_UNIT, DAY_TIMEZONE, projectHelper, projectLimits } from './registry.mjs'
+import { classifyAttempt, createRegistryStats, safeErrorCode } from './registryStats.mjs'
 import { queueFields, phaseOf, nextQueued, expireJob, refreshInboxJob, findRequestJob, canRetryTextFailure, publicForDot, dotAccessNote, dotBackupDenied, textBackup, tryTextAgent, recordTextFailure, useDotBackupMemory, handOffText, recoverJob, recoverLease, queueRetry } from './jobQueue.mjs'
+import { backupFor, PROJECTS, resolveProject, routeTask, SKIP, skipReason } from './router.mjs'
 import { memoryPackOf, memoryRefsOf } from './jobMemory.mjs'
 import { createMailFiles } from './mailFiles.mjs'
 import { createHubRules, hasRuleFields, RulesBlocked } from './hubRules.mjs'
@@ -64,12 +65,15 @@ const CODE_KINDS = {
 }
 /** The helpers of a kind in turn: the local models that lead it, the base order, the local models that back it up. */
 function kindOrder(kind) {
-  if (!CODE_KINDS[kind]) return null
+  if (!Object.hasOwn(CODE_KINDS, kind)) return null
   const lead = LOCAL_MODELS.filter((m) => m.lead?.includes(kind)).map((m) => m.id)
   const backup = LOCAL_MODELS.filter((m) => m.backup?.includes(kind) && !lead.includes(m.id)).map((m) => m.id)
   return [...new Set([...lead, ...CODE_KINDS[kind], ...backup])]
 }
 const DAILY_CODE = { codex: Number(process.env.HUB_DAILY_CODE_CODEX || 40), antigravity: Number(process.env.HUB_DAILY_CODE_AGY || 60), ...Object.fromEntries(LOCAL_MODELS.map((m) => [m.id, m.dailyCap ?? 300])) }
+const configuredReserve = Number(process.env.HUB_CODE_RESERVE || 8)
+const CODE_RESERVE = Number.isSafeInteger(configuredReserve) && configuredReserve >= 0 ? configuredReserve : 8
+const TEMPORARY_SKIPS = new Set([SKIP.hold, SKIP.limit, SKIP.unavailable, SKIP.reserve])
 const CODE_ACTIVE_MAX = 8
 const CODE_TASK_MAX = 100_000
 /** Where finished pictures may be taken. Only one place exists: the photo queue of Yug-Transfer's Instagram. */
@@ -130,7 +134,7 @@ const dot = process.env.JARVIS_DOT_TOKEN ? createDot({
   prepareClaim(job) {
     try {
       const delivery = beginRules(job, 'dot', 'claim')
-      return { task: (delivery.prefix ?? delivery.input)(job.task), context: delivery.input(job.memoryPack ?? '') }
+      return { task: (delivery.prefix ?? delivery.input)(job.task), context: delivery.input(memoryFor(job, 'dot')) }
     } catch (error) {
       if (!(error instanceof RulesBlocked)) throw error
       return { reason: error.message }
@@ -499,6 +503,7 @@ function publicJob(j, hideTask = false) {
     // a text task (GPT): what was asked, the answer, its spoken summary and the tools it called
     ...(j.type === 'text' ? { ...(!hideTask ? { task: j.task } : {}), answer: j.items[0]?.text ?? null, summary: j.items[0]?.summary ?? null, tools: j.items[0]?.tools ?? [], doneBy: j.status === 'done' ? j.doneBy ?? j.agent : null } : {}),
     // a development task of Claude: who tried it in turn, who did it, the helper's report and the notes of one that stopped
+    ...(j.route ? { route: { chosen: j.route.chosen, promoted: j.route.promoted, skipped: j.route.skipped, handoffs: j.route.handoffs ?? [] } } : {}),
     ...(j.type === 'code' ? { kind: j.kind, readOnly: Boolean(j.readOnly), order: j.order, tried: j.tried, doneBy: j.doneBy ?? null, answer: j.items[0]?.text ?? null, partial: j.partial ?? null, work: `jobs/${j.id}/work` } : {}),
     items: j.items.map((i) => ({ n: i.n, status: i.status, seconds: i.seconds ?? null, error: i.error ?? null, file: i.jpg ? `jobs/${j.id}/${i.n}.jpg` : null, width: i.width ?? null, height: i.height ?? null, bytes: i.bytes ?? null, queue: i.queue ?? null })),
   }
@@ -669,20 +674,25 @@ async function agentView(a) {
   return { id: a.id, title: localLabel ?? a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, verdict, verdictText, lastRun, hold, busy: status === 'busy', runningJob: r?.jobId ?? null, queued, detail: localLabel && st && Object.hasOwn(st, 'model') ? { ...st, model: localLabel } : st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}), ...(a.id in DAILY_CODE ? { codeToday: codeToday(a.id), codeCap: DAILY_CODE[a.id] } : {}), ...(a.id === 'codex' ? { codeTimezone: codeTimezone(a.id) } : {}) }
 }
 
+function registryCounters(agent, codeCap = DAILY_CODE[agent.id]) {
+  const counters = []
+  const addCounter = (unit, perDay, used, timezone = DAY_TIMEZONE) => {
+    if (Number.isSafeInteger(perDay) && perDay >= 0)
+      counters.push({ unit, perDay, used, timezone })
+  }
+  if (codeCap !== undefined) addCounter(DAILY_UNIT.code, codeCap, codeToday(agent.id), codeTimezone(agent.id))
+  if (agent.id === 'codex') addCounter(DAILY_UNIT.images, DAILY_IMAGES, state.daily[today()] ?? 0)
+  if (agent.id === 'gpt') addCounter(DAILY_UNIT.text, DAILY_TEXT, state.dailyText?.[today()] ?? 0)
+  return counters
+}
+
 async function registryView(agent) {
   const descriptor = descriptorOf(agent)
   const reported = await Promise.resolve().then(() => agent.status()).catch(() => ({ available: false }))
   const at = Date.now()
   const jobs = state.jobs.filter(job => job.agent === agent.id)
   const slot = descriptor.slot
-  const counters = []
-  const addCounter = (unit, perDay, used, timezone = DAY_TIMEZONE) => {
-    if (Number.isSafeInteger(perDay) && perDay >= 0)
-      counters.push({ unit, perDay, used, timezone })
-  }
-  if (Object.hasOwn(DAILY_CODE, agent.id)) addCounter(DAILY_UNIT.code, DAILY_CODE[agent.id], codeToday(agent.id), codeTimezone(agent.id))
-  if (agent.id === 'codex') addCounter(DAILY_UNIT.images, DAILY_IMAGES, state.daily[today()] ?? 0)
-  if (agent.id === 'gpt') addCounter(DAILY_UNIT.text, DAILY_TEXT, state.dailyText?.[today()] ?? 0)
+  const counters = registryCounters(agent)
   const primaryCounter = counters.find(counter => counter.unit === descriptor.limits.unit)
   if (primaryCounter) descriptor.limits.perDay = primaryCounter.perDay
   return projectHelper({
@@ -950,9 +960,14 @@ function writeAnswer(dir, answer) {
   syncDirectory(dir)
 }
 
+function memoryFor(job, executor) {
+  if (!job.memoryPack || (job.memoryAudience && job.memoryAudience !== executor)) return ''
+  return rules.canReadProject(job, executor) ? job.memoryPack : ''
+}
+
 async function availableTextBackup(job) {
   const backup = byId(textBackup(job))
-  if (!backup) return null
+  if (!backup || !rules.canReadProject(job, backup.id)) return null
   const view = await agentView(backup)
   return view.underCap && ['ready', 'busy'].includes(view.status) ? backup : null
 }
@@ -1003,7 +1018,7 @@ async function runText(job) {
     tryTextAgent(job, now())
     if (!agent.callbackJobs) it.status = 'running'
     save()
-    return agent.run(agent.callbackJobs ? { job } : rulePrompt(delivery, taskPrompt(job.task + (job.memoryPack ?? '')), agent),
+    return agent.run(agent.callbackJobs ? { job } : rulePrompt(delivery, taskPrompt(job.task + memoryFor(job, agent.id)), agent),
       agent.callbackJobs ? { onChild(child) {
         slot.child = child
       } } : localRunContext(job, slot))
@@ -1281,7 +1296,10 @@ async function pump() {
       }
       job.attempts = attempt
       running.set(a.id, { jobId: job.id, child: null, cancelled: false })
-      if (job.type === 'code') job.agent = a.id
+      if (job.type === 'code') {
+        job.agent = a.id
+        if (job.handoffAt) job.acceptedAt = null
+      }
       if (job.resumeDot) delete job.resumeDot
       if (!a.callbackJobs) job.startedAt = now()
       save()
@@ -1475,9 +1493,49 @@ function countCodeAttempt(id, now = new Date()) {
 }
 const codeAgents = () => AGENTS.filter((a) => a.delegation?.includes('code') && typeof a.code === 'function')
 const slotOf = (a) => a?.slot ?? a?.id
-/** Could this helper take a task now, as far as the hub knows without asking it: signed in, not resting, under its day cap. */
-const codeCanTake = (a) => Boolean(a) && a.canRun?.() !== false && !holdOf(a.id) && codeToday(a.id) < (DAILY_CODE[a.id] ?? 40)
-const codeFreeNow = (a) => codeCanTake(a) && !running.has(a.id) && !toolRunning.has(slotOf(a)) && ![...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))
+/** Queue eligibility from hub state. A missing hold permits a try; it does not verify provider availability. */
+function routingHold(id) {
+  const hold = state.agents[id]?.hold
+  return hold && !holdOver(hold) ? hold : null
+}
+
+function routingView(agent) {
+  const descriptor = descriptorOf(agent)
+  const counters = registryCounters(agent, DAILY_CODE[agent.id] ?? (typeof agent.code === 'function' ? 40 : undefined))
+  const slot = slotOf(agent)
+  const slotBusy = toolRunning.has(slot) || [...running.keys()].some(id => slotOf(byId(id)) === slot)
+  return {
+    descriptor, hold: routingHold(agent.id),
+    status: descriptor.security.includes('region-blocked') ? 'unavailable' : slotBusy ? 'busy' : 'ready',
+    limits: projectLimits(descriptor, counters),
+    stats: outcomeStats?.helperStats(agent.id),
+  }
+}
+
+function codeRouting(kind, baseOrder, priority, unavailable = [], job = { project: 'tech', rulesProject: 'tech' }) {
+  const views = AGENTS.map(routingView).map(view => unavailable.includes(view.descriptor.id) ? { ...view, status: 'unavailable' } : view)
+  return { kind, baseOrder, views, priority, critical: priority === 2, reserve: CODE_RESERVE, canReadProject: id => rules.canReadProject(job, id), now: Date.now() }
+}
+
+function codeTakeReason(a, job) {
+  if (!a || a.canRun?.() === false) return SKIP.unavailable
+  if (job && !rules.canReadProject(job, a.id)) return SKIP.noRights
+  if (holdOf(a.id)) return SKIP.hold
+  const remaining = (DAILY_CODE[a.id] ?? 40) - codeToday(a.id)
+  if (remaining <= 0) return SKIP.limit
+  if (job?.priority === 0 && remaining <= CODE_RESERVE) return SKIP.reserve
+  return job?.route ? skipReason(routingView(a), { kind: job.kind ?? 'code', priority: job.priority, reserve: CODE_RESERVE }) : null
+}
+const codeCanTake = (a, job) => !codeTakeReason(a, job)
+const codeFreeNow = (a, job) => codeCanTake(a, job) && !running.has(a.id) && !toolRunning.has(slotOf(a)) && ![...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))
+
+function codeBackup(job, failed) {
+  const tried = job.tried.map(t => t.agent)
+  const baseOrder = job.order
+  const unavailable = baseOrder.filter(id => byId(id)?.canRun?.() === false)
+  const { chosen } = backupFor({ ...codeRouting(job.kind ?? 'code', baseOrder, job.priority ?? 1, unavailable, job), failed, tried })
+  return chosen ? byId(chosen) : null
+}
 
 /**
  * The development task this helper takes now, if any: the oldest that has it in its order and that it has not tried. A task
@@ -1487,9 +1545,9 @@ function codeJobFor(a) {
   if (!a.delegation?.includes('code') || !codeCanTake(a)) return null
   return nextQueued(state.jobs, (j) => {
     if (j.type !== 'code' || j.status !== 'queued' || j.agent) return false
-    if (!j.order.includes(a.id) || j.tried.some((t) => t.agent === a.id)) return false
+    if (!j.order.includes(a.id) || j.tried.some((t) => t.agent === a.id) || !codeCanTake(a, j)) return false
     const better = j.order.slice(0, j.order.indexOf(a.id)).filter((id) => !j.tried.some((t) => t.agent === id)).map(byId)
-    return !better.some((b) => b && rules.canReadProject(j, b.id) && codeFreeNow(b))
+    return !better.some((b) => b && codeFreeNow(b, j))
   }) ?? null
 }
 
@@ -1579,10 +1637,16 @@ async function runCode(job) {
   if (res.text) job.partial = `${job.partial ? `${job.partial}\n\n` : ''}[${agent.id}] ${res.text}`.slice(-8000)
   // a limit rests it; a refused sign-in or Google refusing the account waits for the owner — asking again would change nothing
   if (['limit', 'unauthorized', 'ineligible', 'down'].includes(res.kind)) state.agents[agent.id] = { hold: holdFor(agent.id, res) }
-  const next = job.order.map(byId).find((b) => b && !job.tried.some((t) => t.agent === b.id) && codeCanTake(b))
+  const next = codeBackup(job, agent.id)
   if (next) {
-    if (!setState(job, 'queued', { state: 'RETRY', reason: 'handoff', intermediate: res.text })) return
+    const at = now()
+    if (!setState(job, 'queued', { state: 'RETRY', at, reason: 'handoff', intermediate: res.text })) return
+    job.handoffAt = at
     job.agent = null
+    job.order = [next.id, ...job.order.filter(id => id !== next.id)]
+    job.route ??= { chosen: null, promoted: null, skipped: [], at: now() }
+    const reason = safeErrorCode(res.kind ?? 'failed')
+    job.route.handoffs = [...(job.route.handoffs ?? []), { from: agent.id, to: next.id, reason, at }].slice(-8)
     it.status = 'queued'
     job.note = `${res.error} Задача передана: ${next.title}.`
     log(`job ${job.id}: ${agent.id} stopped (${res.kind}); handed to ${next.id}`)
@@ -1592,6 +1656,33 @@ async function runCode(job) {
   it.status = 'failed'
   it.error = res.error
   job.note = `${res.error} Других доступных помощников нет: задачу выполняет Claude.`
+}
+
+function planCodeRoute(kind, { prefer, only, readOnly, priority = 1, project = 'tech' } = {}) {
+  const known = codeAgents().map((a) => a.id)
+  const asked = Array.isArray(only) ? only.filter((id) => known.includes(id)) : null
+  if (asked && !asked.length) return { error: 'Нет таких помощников.', code: 400 }
+  let order = kindOrder(kind).filter((id) => known.includes(id) && (!asked || asked.includes(id)))
+  if (typeof prefer === 'string' && order.includes(prefer)) order = [prefer, ...order.filter((id) => id !== prefer)]
+  // Qwen (local 3B) only for simple work Claude chose it for (owner TZ 06.12.2026): explicitly named, a simple kind,
+  // no code changes — and never as a fallback for anything else, sensitive work included.
+  const qwenChosen = prefer === 'qwen' || (asked?.includes('qwen') ?? false)
+  const qwenSimple = ['analyze', 'docs', 'text', 'research'].includes(kind) && (readOnly === true || ['docs', 'text'].includes(kind))
+  if (!qwenChosen || !qwenSimple) order = order.filter((id) => id !== 'qwen')
+  if (!order.length) return { error: 'Нет помощника, которому можно поручить эту задачу.', code: 400 }
+  const unavailable = order.filter(id => byId(id).canRun?.() === false)
+  const routing = codeRouting(kind, order, priority, unavailable, { project, rulesProject: project })
+  // An explicit choice of the caller (prefer / only) is never reordered by statistics.
+  const routed = routeTask({ ...routing, ...(typeof prefer === 'string' || asked ? { minSample: Infinity } : {}) })
+  const views = order.map(id => ({
+    id, canTake: routed.order.includes(id), hold: routingHold(id),
+    today: codeToday(id), cap: DAILY_CODE[id] ?? 40, signedIn: !unavailable.includes(id),
+  }))
+  order = [...routed.order, ...routed.skipped.filter(({ reason }) => TEMPORARY_SKIPS.has(reason)).map(({ id }) => id)]
+  if (!order.length) return { error: 'Нет помощника, подходящего для этого вида задачи.', code: 400, routed }
+  // Reserve-only deferrals are admitted so the task can wait for the next daily window.
+  if (!routed.chosen && (routing.priority !== 0 || !routeTask({ ...routing, priority: 1 }).chosen)) return { error: 'Нет доступного помощника: все на лимите, без входа или исчерпали дневной предел. Задачу выполняет Claude.', code: 503, helpers: views, routed }
+  return { order, routed, helpers: views }
 }
 
 /** A code task with its files staged in team-in/<inbox>/ (work/, manifest.json, task.md). */
@@ -1612,19 +1703,9 @@ function createCodeJob(body, by = 'claude', queue = {}) {
   if (hasRuleFields(manifest)) return { error: 'Поля обязательных правил запрещены.', code: 400 }
   if (task.length < 10) return { error: 'Нужен текст задачи.', code: 400 }
   if (task.length > CODE_TASK_MAX) return { error: `Задача длиннее ${CODE_TASK_MAX} знаков.`, code: 422 }
-  const known = codeAgents().map((a) => a.id)
-  const asked = Array.isArray(body.only) ? body.only.filter((id) => known.includes(id)) : null
-  if (asked && !asked.length) return { error: 'Нет таких помощников.', code: 400 }
-  let order = kindOrder(kind).filter((id) => known.includes(id) && (!asked || asked.includes(id)))
-  if (typeof body.prefer === 'string' && order.includes(body.prefer)) order = [body.prefer, ...order.filter((id) => id !== body.prefer)]
-  // Qwen (local 3B) only for simple work Claude chose it for (owner TZ 06.12.2026): explicitly named, a simple kind,
-  // no code changes — and never as a fallback for anything else, sensitive work included.
-  const qwenChosen = body.prefer === 'qwen' || (asked?.includes('qwen') ?? false)
-  const qwenSimple = ['analyze', 'docs', 'text', 'research'].includes(kind) && (body.readOnly === true || ['docs', 'text'].includes(kind))
-  if (!qwenChosen || !qwenSimple) order = order.filter((id) => id !== 'qwen')
-  if (!order.length) return { error: 'Нет помощника, которому можно поручить эту задачу.', code: 400 }
-  const views = order.map((id) => ({ id, canTake: codeCanTake(byId(id)), hold: holdOf(id), today: codeToday(id), cap: DAILY_CODE[id] ?? 40, signedIn: byId(id).canRun?.() !== false }))
-  if (!views.some((v) => v.canTake)) return { error: 'Нет доступного помощника: все на лимите, без входа или исчерпали дневной предел. Задачу выполняет Claude.', code: 503, helpers: views }
+  const plan = planCodeRoute(kind, { ...body, priority: queue.priority, project: queue.project ?? body.project })
+  if (plan.error) return plan
+  const { order, routed, helpers } = plan
   if (state.jobs.filter((j) => j.type === 'code' && (j.status === 'queued' || j.status === 'running')).length >= CODE_ACTIVE_MAX)
     return { error: `Уже ${CODE_ACTIVE_MAX} задач разработки в работе.`, code: 429 }
   const id = `j-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex')}`
@@ -1638,11 +1719,13 @@ function createCodeJob(body, by = 'claude', queue = {}) {
     type: 'code',
     kind,
     readOnly: body.readOnly === true,
+    project: queue.project ?? body.project,
     ...(verify ? { verify } : {}),
     ...(outFile ? { outFile } : {}),
     theme: task.slice(0, 300),
     task,
     order,
+    route: { chosen: routed.chosen, promoted: routed.promoted, skipped: routed.skipped.slice(0, 64), at: now() },
     tried: [],
     count: 1,
     status: 'queued',
@@ -1666,7 +1749,7 @@ function createCodeJob(body, by = 'claude', queue = {}) {
   save()
   setImmediate(pump)
   rmSync(inbox, { recursive: true, force: true })
-  return { job, helpers: views }
+  return { job, helpers }
 }
 
 const send = (res, code, body, type = 'application/json') => {
@@ -1905,6 +1988,25 @@ const server = createServer(async (req, res) => {
       if (!id) return send(res, 200, { helpers: await Promise.all(AGENTS.map(registryView)) })
       const agent = byId(id)
       return agent ? send(res, 200, await registryView(agent)) : send(res, 404, { error: 'Нет такого помощника.' })
+    }
+    if (req.method === 'GET' && path === '/api/route') {
+      if (!can('view')) return deny()
+      const kind = url.searchParams.get('kind') ?? 'code'
+      if (!kindOrder(kind)) return send(res, 404, { error: 'Нет такого вида задачи.' })
+      const priority = url.searchParams.get('priority') ?? '1'
+      if (!/^[012]$/.test(priority)) return send(res, 400, { error: 'Приоритет: 0, 1 или 2.' })
+      const project = url.searchParams.get('project') ?? 'tech'
+      if (!PROJECTS.includes(project)) return send(res, 400, { error: 'Некорректный проект.' })
+      const plan = planCodeRoute(kind, {
+        prefer: url.searchParams.get('prefer'),
+        only: url.searchParams.get('only')?.split(','),
+        readOnly: url.searchParams.get('readOnly') === '1',
+        priority: Number(priority),
+        project,
+      })
+      return plan.error
+        ? send(res, plan.code, { ...plan.routed, error: plan.error })
+        : send(res, 200, { ...plan.routed, order: plan.order })
     }
     if (req.method === 'GET' && path === '/api/auth/failures') {
       if (!can('view') || (client !== 'claude' && client !== 'bridge')) return deny()
@@ -2206,6 +2308,15 @@ const server = createServer(async (req, res) => {
           ...(body.requestKey !== undefined ? { requestKey: body.requestKey, requestClient: client } : {}),
         }
       }
+      const needsProject = () => {
+        if (client !== 'bridge' || !['code', 'text'].includes(body.type) || body.project !== undefined) return false
+        if (!body.memoryRefs?.length && !body.memoryPack?.length &&
+            !body.backupMemoryRefs?.length && !body.backupMemoryPack?.length) return false
+        // References such as knowledge#12 and free-text packs carry no resolvable project metadata here.
+        // The authenticated bridge must scope both the primary and backup memory to body.project.
+        send(res, 422, { error: 'Уточните проект', ...resolveProject({ askWhenUnknown: true }) })
+        return true
+      }
       const invalidFields = () => send(res, 400, { error: 'Некорректные поля задачи: project, priority, deadlineAt или requestKey.' })
       if (gateway) {
         if (body.type !== 'text' || !['standard', 'deep'].includes(body.research) || !publicForDot(body.task)
@@ -2237,6 +2348,7 @@ const server = createServer(async (req, res) => {
         delete queue.deadlineAt
         const existing = findRequestJob(state.jobs, client, body.requestKey)
         if (existing) return send(res, 200, jobForCaller(existing))
+        if (needsProject()) return
         const r = createTextJob(byId('chatgpt'), { task: body.task, by: client === 'bridge' ? 'jarvis' : client, notify: body.notify, queue })
         return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
       }
@@ -2256,10 +2368,10 @@ const server = createServer(async (req, res) => {
         if (!directCode || !recheck('jobs:code')) return deny()
         const queue = requestFields()
         if (!queue) return invalidFields()
-        if (repeat()) return
+        if (repeat() || needsProject()) return
         let r
         if (client === 'bridge') {
-          const { project, priority, deadlineAt, requestKey, ...reviewBody } = body
+          const { project, priority, deadlineAt, requestKey, memoryRefs, memoryPack, ...reviewBody } = body
           const review = validateBridgeCodeBody(reviewBody)
           if (!review.ok) return send(res, review.code, { error: review.error })
           let inbox
@@ -2278,12 +2390,14 @@ const server = createServer(async (req, res) => {
         } else {
           r = createCodeJob(body, 'claude', queue)
         }
-        return r.error ? send(res, r.code, { error: r.error, ...(r.helpers ? { helpers: r.helpers } : {}) }) : send(res, 201, { ...jobForCaller(r.job), helpers: r.helpers })
+        return r.error
+          ? send(res, r.code, { ...r.routed, error: r.error, ...(r.helpers ? { helpers: r.helpers } : {}) })
+          : send(res, 201, { ...jobForCaller(r.job), helpers: r.helpers })
       }
       if (!can('jobs:create') || !recheck('jobs:create')) return deny()
       const queue = requestFields()
       if (!queue) return invalidFields()
-      if (repeat()) return
+      if (repeat() || needsProject()) return
       const fromJarvis = client === 'bridge'
       const memory = fromJarvis ? {
         memoryRefs: body.memoryRefs, memoryPack: body.memoryPack,
@@ -2309,7 +2423,8 @@ const server = createServer(async (req, res) => {
       if ((fromJarvis && target?.delegation?.length) || (body.type === 'text' && target?.id === 'gpt')) {
         const view = await agentView(target)
         const unavailable = !view.routable && ['down', 'unknown', 'unauthorized'].includes(view.status) && !view.hold
-        const candidate = { type: 'text', agent: target.id, task: body.task }
+        const project = queue.project ?? 'tech'
+        const candidate = { type: 'text', agent: target.id, task: body.task, project, rulesProject: project }
         if (body.type === 'text' && (unavailable || view.hold || !view.underCap)) {
           initialFailure = view.hold?.kind ?? (!view.underCap ? 'limit' : view.status)
           initialBackup = await availableTextBackup(candidate)

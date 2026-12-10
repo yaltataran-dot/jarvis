@@ -1,12 +1,16 @@
-import { test, before, after } from 'node:test'
+import { test as baseTest, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { DEFAULT_EXECUTABLE, authState, pageSignals, pathSignals } from '../browser/vzBrowser.mjs'
-import { describePage, safeError, safeLabel } from '../browser/inspect.mjs'
-import { skeletonOf } from '../browser/structure.mjs'
 
 // playwright-core lives in browser/node_modules, as for the modules under test.
-const { chromium } = createRequire(new URL('../browser/package.json', import.meta.url))('playwright-core')
+import { createRequire as __cr } from 'node:module'
+// The browser tests need playwright-core (browser/package.json: `npm ci` in browser/). Without it they are skipped, not failed.
+const havePlaywright = (() => { try { __cr(new URL('../browser/package.json', import.meta.url))('playwright-core'); return true } catch { return false } })()
+const test = havePlaywright ? baseTest : (name, ...rest) => baseTest(name, { skip: 'needs playwright-core (run npm ci in browser/)' }, () => {})
+const { DEFAULT_EXECUTABLE, authState, pageSignals, pathSignals } = havePlaywright ? await import('../browser/vzBrowser.mjs') : {}
+const { describePage, safeError, safeLabel } = havePlaywright ? await import('../browser/inspect.mjs') : {}
+const { skeletonOf } = havePlaywright ? await import('../browser/structure.mjs') : {}
+const { chromium } = havePlaywright ? createRequire(new URL('../browser/package.json', import.meta.url))('playwright-core') : {}
 
 /**
  * The session detector and the masking of inspect.mjs / structure.mjs on made-up pages. Everything personal below is
@@ -30,6 +34,7 @@ const PAGES = {
 
 let browser, page
 before(async () => {
+  if (!havePlaywright) return
   browser = await chromium.launch({ executablePath: DEFAULT_EXECUTABLE, headless: true, chromiumSandbox: false })
   const ctx = await browser.newContext({ javaScriptEnabled: true })
   await ctx.route('**/*', (r) => r.abort('blockedbyclient'))

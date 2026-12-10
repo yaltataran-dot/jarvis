@@ -7,6 +7,7 @@ import { isLocalModelId, isRegistryCategory, isRegistryCode, looksSecret } from 
 const outcomes = ['success', 'failure', 'limit', 'auth', 'unavailable', 'cancelled', 'timeout']
 const errorCodes = ['failed', 'limit', 'unauthorized', 'ineligible', 'down', 'transport', 'timeout',
   'busy', 'cancelled', 'local-cap', 'postprocess', 'unavailable', 'refused', 'other']
+export const safeErrorCode = code => errorCodes.includes(code) ? code : 'other'
 const archives = 5
 
 const maxSeen = 2000
@@ -270,7 +271,7 @@ export function createRegistryStats(data, { rotateBytes = 8 * 1024 * 1024, log =
     const event = {
       epoch, seq: stats.cursor + 1, eventId: fingerprint, agent, category, outcome, at: new Date().toISOString(),
       durationMs: Number.isSafeInteger(durationMs) && durationMs >= 0 ? durationMs : null,
-      errorCode: errorCode === null || errorCodes.includes(errorCode) ? errorCode : 'other',
+      errorCode: errorCode === null ? null : safeErrorCode(errorCode),
     }
     const line = JSON.stringify(event) + '\n'
     if (sync && active.size && active.size + Buffer.byteLength(line) > rotateBytes) rotate()
