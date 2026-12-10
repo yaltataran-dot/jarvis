@@ -9,6 +9,7 @@ import { constants } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
 import { neutralizeRuleMarkers } from '../hubRules.mjs'
+import { SIMPLE_CATEGORIES } from '../registry.mjs'
 
 const SYSTEM = 'You are a helper on a team led by Claude. You have no tools: only the material below. Use everything the material holds and nothing else; copy names and numbers exactly. If something asked is not in the material, say so in one sentence. Answer in the language of the task. Be concise and structured.'
 /** Small models follow instructions in the task's own language better (checked with qwen2.5:3b on a Russian document). */
@@ -132,7 +133,7 @@ function ollamaRequest(url, limitMs, payload, onChild, onOutput) {
 }
 
 export function ollamaAgent({
-  id, title, model, numCtx = 8192, numPredict = 3072, numThread = 3, timeoutMin = 20,
+  id, title, model, lead, backup, dailyCap = 300, numCtx = 8192, numPredict = 3072, numThread = 3, timeoutMin = 20,
   think = true, inputMaxChars = 18000, url = process.env.OLLAMA_URL || 'http://127.0.0.1:11434',
 }) {
   const base = url.replace(/\/+$/, '')
@@ -143,6 +144,11 @@ export function ollamaAgent({
     slot: 'ollama',
     capabilities: ['text'],
     delegation: ['code'],
+    registryMetadata: {
+      type: 'local-http', categories: SIMPLE_CATEGORIES.filter(kind => lead?.includes?.(kind) || backup?.includes?.(kind)),
+      security: ['simple-read', 'document-output', ...(id === 'qwen' ? ['explicit-selection'] : [])],
+      unit: 'code-attempts', perDay: Number.isSafeInteger(dailyCap) && dailyCap >= 0 ? dailyCap : null,
+    },
     local: true,
     model,
     canRun: () => true,

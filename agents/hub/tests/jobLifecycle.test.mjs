@@ -771,7 +771,7 @@ test('shutdown leaves killed local jobs RUNNING for startup to retry or review',
   }
   const sources = {
     'node:http': 'export const { createServer } = g',
-    './agents/index.mjs': 'export const AGENTS = g.agents, LOCAL_MODELS = [], byId = id => AGENTS.find(a => a.id === id), registerAgent = () => {}',
+    './agents/index.mjs': 'export const AGENTS = g.agents, LOCAL_MODELS = [], descriptorOf = a => a.descriptor, byId = id => AGENTS.find(a => a.id === id), registerAgent = () => {}',
     './agentState.mjs': 'export const statusOf = () => "ready"',
     './jobMemory.mjs': 'export const memoryPackOf = String, memoryRefsOf = () => []',
     './hubRules.mjs': 'export const createHubRules = () => ({status: () => ({}), prepare: g.prepare, check() {}, reconcile() {}, outcome(entry, result) { g.outcomes.push([entry, result]) }}), hasRuleFields = () => false; export class RulesBlocked extends Error {}',
