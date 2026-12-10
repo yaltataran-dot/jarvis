@@ -62,6 +62,12 @@ export function validateGraph(input, limits = LIMITS) {
     if (!Number.isInteger(priority) || priority < 0 || priority > 2) throw new GraphError(`Узел ${raw.id}: приоритет 0–2.`)
     const criteria = raw.criteria ?? ''
     if (typeof criteria !== 'string' || criteria.length > limits.maxCriteria) throw new GraphError(`Узел ${raw.id}: критерии приёмки слишком длинные.`)
+    for (const field of ['verify', 'candidate']) {
+      if (Object.hasOwn(raw, field) && typeof raw[field] !== 'boolean')
+        throw new GraphError(`Узел ${raw.id}: ${field} должен быть булевым.`)
+    }
+    if (raw.verify && !criteria.trim()) throw new GraphError(`Узел ${raw.id}: для проверки нужны критерии приёмки.`)
+    if (raw.candidate && !raw.verify) throw new GraphError(`Узел ${raw.id}: candidate требует verify.`)
     const rawWrites = raw.writes ?? []
     if (!Array.isArray(rawWrites) || rawWrites.length > limits.maxWritePaths) throw new GraphError(`Узел ${raw.id}: не более ${limits.maxWritePaths} путей записи.`)
     const writes = rawWrites.map((p) => canonicalPath(p))
@@ -69,6 +75,7 @@ export function validateGraph(input, limits = LIMITS) {
     nodes.set(raw.id, {
       id: raw.id, goal: raw.goal.trim(), executor, kind, deps: [...deps], priority, criteria,
       writes: [...new Set(writes)].sort(), join: raw.join === 'partial' ? 'partial' : 'all',
+      verify: raw.verify ?? false, candidate: raw.candidate ?? false,
       state: 'pending', jobId: null, result: null, reason: null,
     })
   }
@@ -201,8 +208,9 @@ export function recover(graph, jobs) {
   let changed = false
   for (const n of graph.nodes) {
     if (n.state !== 'running') continue
+    if (n.verify && n.phase === 'verifying') continue // The runner owns verifier recovery.
     const job = jobs.get(n.jobId)
-    if (!job) { changed = settle(graph, n.id, { ok: false, reason: 'unknown-outcome' }) || changed } else if (job.final) changed = settle(graph, n.id, job.ok ? { ok: true, result: job.result } : { ok: false, reason: job.reason }) || changed
+    if (!job) { changed = settle(graph, n.id, { ok: false, reason: 'unknown-outcome' }) || changed } else if (job.final && !(n.verify && job.ok)) changed = settle(graph, n.id, job.ok ? { ok: true, result: job.result } : { ok: false, reason: job.reason }) || changed
   }
   if (graph.status === 'cancelling' && !graph.nodes.some((n) => n.state === 'running')) { graph.status = 'cancelled'; changed = true }
   return changed
@@ -213,6 +221,9 @@ export function viewOf(graph) {
   return {
     id: graph.id, project: graph.project, status: graph.status, createdAt: graph.createdAt,
     nodes: graph.nodes.map((n) => ({ id: n.id, goal: n.goal.slice(0, 200), executor: n.executor, kind: n.kind, deps: n.deps, priority: n.priority,
+      ...(n.phase ? { phase: n.phase } : {}),
+      ...(n.verdict ? { verdict: { verdict: n.verdict.verdict, reason: n.verdict.reason, verifier: n.verdict.verifier } } : {}),
+      ...(typeof n.candidate === 'object' && n.candidate ? { candidate: n.candidate } : {}),
       writes: n.writes, join: n.join, state: n.state, jobId: n.jobId, reason: n.reason, criteria: n.criteria, resultPreview: n.result ? n.result.slice(0, 200) : null })),
     parallelNow: graph.nodes.filter((n) => n.state === 'running').map((n) => n.id),
   }

@@ -77,3 +77,15 @@ test('parallel plans are counted together: attempts promised to other waiting pl
   assert.equal(checkPlan(plan, ctx({ executors: ex, committed: { codex: 2 } })).ok, true)
   assert.ok(codes(checkPlan(plan, ctx({ executors: ex, committed: { codex: 3 } }))).includes('over-budget'))
 })
+
+test('5.7: verify/candidate flags in plans: candidate needs verify, flags are boolean, verification costs a second helper and needs one available', () => {
+  const ok = checkPlan({ nodes: [node('a', { verify: true, candidate: true })] }, ctx())
+  assert.equal(ok.ok, true)
+  assert.deepEqual(ok.cost, { gpt: 2, qwen: 2 }) // producer gpt, verifier = first other ready helper (qwen)
+  assert.ok(codes(checkPlan({ nodes: [node('a', { candidate: true })] }, ctx())).includes('candidate-needs-verify'))
+  assert.ok(codes(checkPlan({ nodes: [node('a', { verify: 'yes' })] }, ctx())).includes('bad-flag'))
+  const alone = ctx({ executors: { gpt: { ready: true, canRead: true, remaining: 30 } } })
+  assert.ok(codes(checkPlan({ nodes: [node('a', { verify: true })] }, alone)).includes('verify-unavailable'))
+  const without = checkPlan({ nodes: [node('a')] }, ctx()), withFlag = checkPlan({ nodes: [node('a', { verify: true })] }, ctx())
+  assert.notEqual(without.fingerprint, withFlag.fingerprint) // the approval fingerprint covers the verification flags
+})

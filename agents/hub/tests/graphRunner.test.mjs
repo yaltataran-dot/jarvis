@@ -218,7 +218,7 @@ test('[SIMULATED HTTP] job creation rejects forged graph fields', async () => {
   const post = runInNewContext('(async (req, client) => {' +
     section("    if (req.method === 'POST' && path === '/api/jobs')", '    m = /^\\/api\\/jobs\\/(j-\\d{8}-[0-9a-f]{6})\\/cancel') + '})',
   { Buffer, send, deny, can: () => true, path: '/api/jobs', res: null, hasRuleFields: () => false })
-  for (const fields of [{ graph: null }, { parentGraph: null }, { nested: [{ graph: {} }] }]) {
+  for (const fields of [{ graph: null }, { parentGraph: null }, { graphVerify: null }, { nested: [{ graph: {} }] }]) {
     const req = request('POST', { type: 'text', ...fields })
     assert.equal((await post(req, 'claude')).status, 400)
     assert.equal((await post(req, 'chatgpt-gateway')).status, 403)
@@ -391,9 +391,11 @@ test('[SIMULATED HTTP] job list, detail, wait and notices enforce graph project 
   const plan = { ...graph, id: 'j-20261210-000002', graph: undefined, plan: { id: 'p-1' } }
   const notice = { ...graph, id: 'j-20261210-000003', agent: 'chatgpt', notify: true }
   const ordinary = { id: 'j-20261210-000004', project: 'tech', status: 'done' }
-  const state = { jobs: [ordinary, graph, plan, notice] }
+  const verifier = { ...graph, id: 'j-20261210-000006', graph: undefined, graphVerify: { graphId: 'g-1', nodeId: 'a' } }
+  const state = { jobs: [ordinary, graph, plan, notice, verifier] }
   const rules = { canReadProject: (job, client) => job.project === 'tech' && client === 'claude' }
   const get = runInNewContext(section('const RESPONDED_MS', 'function registryCounters(') +
+    section('function canReadJobProject', 'const registry = loadClients') +
     '(async (client, path, url) => {' +
     section('    const canReadJobs =', '    const recheck =') +
     section("    if (req.method === 'GET' && path === '/api/agents')", '    const registryRoute =') +
@@ -408,12 +410,14 @@ test('[SIMULATED HTTP] job list, detail, wait and notices enforce graph project 
     return get(client, url.pathname, url)
   }
   assert.equal(JSON.stringify((await call('ui', '/api/jobs')).data.jobs), JSON.stringify([{ id: ordinary.id }]))
-  for (const job of [graph, plan]) {
+  for (const job of [graph, plan, verifier]) {
     assert.equal((await call('ui', `/api/jobs/${job.id}`)).status, 404)
     assert.equal((await call('ui', `/api/jobs/${job.id}/wait`)).status, 404)
   }
   assert.equal((await call('bridge', '/api/jobs?pending=announce')).data.jobs.length, 0)
   assert.equal((await call('claude', `/api/jobs/${graph.id}`)).data.id, graph.id)
+
+  assert.equal((await call('claude', `/api/jobs/${verifier.id}`)).data.id, verifier.id)
 
   rules.canReadProject = () => true
   rules.status = () => ({})
@@ -475,4 +479,16 @@ test('[SIMULATED] pump cancels graph code jobs after the owner loses access and 
       ['failed', 'access'], ['skipped', 'dependency-failed'],
     ])
   }
+})
+
+test('[SIMULATED] verification flags are boolean and candidate opt-in requires verification', () => {
+  const f = fixture()
+  for (const fields of [{ verify: null }, { verify: 'true' }, { candidate: 1 }, { candidate: true }])
+    assert.equal(f.create(body([node('a', fields)]), 'claude').code, 400)
+  const request = body([node('a')])
+  const { graph } = f.create(request, 'claude')
+  assert.equal(f.state.graphs[0].nodes[0].verify, false)
+  assert.equal(f.create({ ...request, nodes: [node('a', { verify: false, candidate: false })] }, 'claude').graph.id, graph.id)
+  assert.equal(f.create({ ...request, nodes: [node('a', { verify: true, criteria: 'Stated' })] }, 'claude').code, 409)
+  assert.equal(f.create(body([node('b')]), { id: 'claude', job: { graphVerify: { graphId: graph.id, nodeId: 'a' } } }).code, 403)
 })

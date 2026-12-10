@@ -1,6 +1,6 @@
 // Shared by bridge and hub. The host supplies its Dot visibility and redaction policies.
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto'
-import { closeSync, lstatSync, fchmodSync, fstatSync, fsyncSync, mkdirSync, constants, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, lstatSync, fchmodSync, fstatSync, fsyncSync, mkdirSync, statSync, constants, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 export function canonicalJSON(value) {
@@ -140,7 +140,7 @@ export function checkHistory(verified, state) {
 
 export function acceptManifest(verified, file, { floorFile, required = false } = {}) {
   const lock = file + '.lock'
-  mkdirSync(lock, { mode: 0o700 })
+  takeLock(lock)
   try {
     const floor = readFloor(floorFile)
     if (required && floorFile && !floor) throw new Error('floor missing')
@@ -170,8 +170,62 @@ export function acceptManifest(verified, file, { floorFile, required = false } =
     }
     return verified
   } finally {
-    rmdirSync(lock)
+    releaseLock(lock)
   }
+}
+
+// The lock is a directory holding the owner's pid. A hub killed while holding it (kill -9, power loss) used to leave the rules
+// unavailable for good (every later start: EEXIST). A lock is taken over ONLY when its owner process is gone (or never wrote its pid
+// and the directory is a few seconds old). A live owner always blocks: two hubs never accept a manifest at once. The takeover is a
+// rename of the exact directory that was judged stale, followed by an identity check, so a contender can never remove a lock that
+// another contender created after the judgement.
+const alive = pid => { try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' } }
+function staleIdentity(lock) {
+  let stat
+  try { stat = lstatSync(lock) } catch { return null }
+  if (!stat.isDirectory()) return null // a symlink or a file in the lock's place is never "cleaned up": the start fails and the owner looks
+  let pid
+  try { pid = Number(readFileSync(join(lock, 'pid'), 'utf8')) } catch (error) {
+    // an empty directory (left by an older version between mkdir and the pid write) is stale after a few seconds; any other read error blocks
+    return error.code === 'ENOENT' && Date.now() - stat.mtimeMs > 5000 ? stat.ino : null
+  }
+  return !Number.isSafeInteger(pid) || pid <= 0 || (pid !== process.pid && !alive(pid)) ? stat.ino : null
+}
+function takeLock(lock) {
+  for (let attempt = 0; ; attempt++) {
+    // The lock appears already holding its pid: a directory with the pid file is built aside and renamed into place in one step
+    // (rename onto an existing non-empty directory fails), so there is no moment where a live owner's lock has no pid.
+    const prepared = `${lock}.new.${randomUUID()}`
+    mkdirSync(prepared, { mode: 0o700 })
+    try {
+      writeFileSync(join(prepared, 'pid'), String(process.pid), { mode: 0o600 })
+      let occupied = true
+      try { lstatSync(lock) } catch (error) { if (error.code === 'ENOENT') occupied = false; else throw error }
+      if (occupied) throw Object.assign(new Error('EEXIST: rules lock exists'), { code: 'EEXIST' }) // rename would replace an EMPTY directory: look first
+      renameSync(prepared, lock)
+      return
+    } catch (error) {
+      try { unlinkSync(join(prepared, 'pid')) } catch {}
+      try { rmdirSync(prepared) } catch {}
+      if (!['EEXIST', 'ENOTEMPTY'].includes(error.code) || attempt > 0) throw error
+      const ino = staleIdentity(lock)
+      if (ino === null) throw Object.assign(new Error('EEXIST: rules lock is held'), { code: 'EEXIST' })
+      const moved = `${lock}.stale.${randomUUID()}`
+      try { renameSync(lock, moved) } catch { throw Object.assign(new Error('EEXIST: rules lock is held'), { code: 'EEXIST' }) }
+      let same = false
+      try { same = lstatSync(moved).ino === ino } catch {}
+      if (!same) { // we moved somebody else's fresh lock: put it back and stay blocked
+        try { renameSync(moved, lock) } catch {}
+        throw Object.assign(new Error('EEXIST: rules lock is held'), { code: 'EEXIST' })
+      }
+      try { unlinkSync(join(moved, 'pid')) } catch {}
+      try { rmdirSync(moved) } catch {}
+    }
+  }
+}
+function releaseLock(lock) {
+  try { unlinkSync(join(lock, 'pid')) } catch (error) { if (error.code !== 'ENOENT') throw error }
+  rmdirSync(lock)
 }
 
 const internal = Object.freeze(['jarvis', 'tech', 'helpers', 'yug-transfer'])
