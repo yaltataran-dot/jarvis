@@ -98,18 +98,36 @@ async function writeAnswer(work, outFile, answer) {
 }
 
 /** A deadline for the whole HTTP request, including reading the response. */
-function ollamaRequest(url, limitMs, payload, onChild, onOutput) {
+const MAX_BODY = 4 * 1024 * 1024
+function ollamaRequest(url, limitMs, payload, onChild, onOutput, stallMs = 0) {
   return new Promise((resolve, reject) => {
+    // With a stream, silence is a sign of a stuck runner: no data for stallMs aborts the request long before the whole limit.
+    let stall = null
+    const touch = () => {
+      if (!stallMs) return
+      clearTimeout(stall)
+      stall = setTimeout(() => {
+        const error = Object.assign(new Error('stalled'), { code: 'ESTALLED' })
+        req.destroy(error)
+        fail(error)
+      }, stallMs)
+    }
     const req = request(url, payload ? {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
     } : {}, (res) => {
       let body = ''
       res.setEncoding('utf8')
-      res.on('data', (chunk) => { body += chunk; onOutput?.() })
+      res.on('data', (chunk) => {
+        body += chunk
+        if (body.length > MAX_BODY) { const error = Object.assign(new Error('answer too large'), { code: 'EBIG' }); req.destroy(error); fail(error); return }
+        if (res.statusCode === 200) touch() // silence is judged on the stream only, not on an error body
+        onOutput?.()
+      })
       res.on('error', fail)
       res.on('end', () => {
         clearTimeout(timer)
+        clearTimeout(stall)
         resolve({ status: res.statusCode, body })
       })
     })
@@ -120,9 +138,11 @@ function ollamaRequest(url, limitMs, payload, onChild, onOutput) {
     }, limitMs)
     function fail(error) {
       clearTimeout(timer)
+      clearTimeout(stall)
       reject(error)
     }
     req.on('error', fail)
+    touch()
     try {
       onChild?.({ kill: () => req.destroy(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })) })
       req.end(payload)
@@ -132,8 +152,33 @@ function ollamaRequest(url, limitMs, payload, onChild, onOutput) {
   })
 }
 
+/** Joins a streamed chat answer (one JSON object per line) into the shape of a non-streamed one. */
+export function joinChatStream(body) {
+  let content = ''
+  let last = {}
+  let lines = 0
+  for (const line of String(body).split('\n')) {
+    if (!line.trim()) continue
+    let part
+    try { part = JSON.parse(line) } catch { return null }
+    if (!part || typeof part !== 'object') return null
+    lines++
+    if (part.error) return { error: String(part.error) }
+    if (typeof part.message?.content === 'string') content += part.message.content
+    last = part
+  }
+  // Ollama marks every streamed chunk done:false and the last one done:true; a single plain object is a non-streamed reply.
+  if (last.done === false || (lines > 1 && last.done !== true)) return { error: 'ответ оборван: поток закончился без завершения' }
+  return { ...last, message: { role: 'assistant', content } }
+}
+
+/** Drops the loaded model so the next request starts a fresh runner (a runner left half-cancelled by a killed client can hang). */
+export async function unloadModel(base, model, limitMs = 5000) {
+  try { await ollamaRequest(`${base}/api/generate`, Math.max(1, limitMs), JSON.stringify({ model, keep_alive: 0 })) } catch {}
+}
+
 export function ollamaAgent({
-  id, title, model, lead, backup, dailyCap = 300, numCtx = 8192, numPredict = 3072, numThread = 3, timeoutMin = 20,
+  id, title, model, lead, backup, dailyCap = 300, numCtx = 8192, numPredict = 3072, numThread = 3, timeoutMin = 20, stallSeconds = 120,
   think = true, inputMaxChars = 18000, url = process.env.OLLAMA_URL || 'http://127.0.0.1:11434',
 }) {
   const base = url.replace(/\/+$/, '')
@@ -179,16 +224,40 @@ export function ollamaAgent({
         const payload = JSON.stringify({
           model,
           messages: [{ role: 'system', content: system }, { role: 'user', content }],
-          stream: false,
+          stream: true,
           think,
           keep_alive: '10m',
-          options: { num_ctx: numCtx, num_predict: numPredict, num_thread: numThread, temperature: 0.3 },
+          options: { num_ctx: numCtx, num_predict: Number.isInteger(task.maxTokens) && task.maxTokens > 0 ? Math.min(numPredict, task.maxTokens) : numPredict, num_thread: numThread, temperature: 0.3,
+            ...(Number.isInteger(task.maxTokens) ? { repeat_penalty: 1.15 } : {}) },
         })
-        const { status, body } = await ollamaRequest(`${base}/api/chat`, limitMs, payload, ctx.onChild?.bind(ctx), ctx.onOutput?.bind(ctx))
+        // A stalled stream (a runner left half-cancelled, for example by a killed client) is retried once on a freshly loaded model.
+        let reply
+        let cancelled = false
+        const onChild = (child) => ctx.onChild?.({ kill: () => { cancelled = true; child.kill() } })
+        for (let attempt = 1; ; attempt++) {
+          const left = limitMs - (Date.now() - started)
+          if (left <= 0) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })
+          try {
+            reply = await ollamaRequest(`${base}/api/chat`, left, payload, onChild, ctx.onOutput?.bind(ctx), stallSeconds * 1000)
+            break
+          } catch (e) {
+            if (e.code !== 'ESTALLED') throw e
+            await unloadModel(base, model, Math.min(5000, Math.max(1, limitMs - (Date.now() - started))))
+            // an owner's cancel that came while the model was being reloaded ends the task, it is not retried
+            if (cancelled) throw Object.assign(new Error('cancelled'), { code: 'CANCELLED' })
+            if (attempt >= 2 || Date.now() - started >= limitMs) {
+              return { ok: false, kind: 'timeout', error: `Ollama молчал ${stallSeconds} с дважды подряд; модель перезагружена, задача остановлена.` }
+            }
+          }
+        }
+        const { status, body } = reply
         let result
         try {
           result = JSON.parse(body)
         } catch {}
+        if (result?.done === false) result = { error: 'ответ оборван: поток закончился без завершения' }
+        if (!result) result = joinChatStream(body) ?? undefined
+        if (result?.error && status === 200 && !result.message) result = { error: result.error }
         if (status < 200 || status >= 300 || !result || result.error) {
           if (status === 404 || /not found/i.test(body)) {
             return { ok: false, kind: 'failed', error: `Модель ${model} не установлена в Ollama.` }
@@ -196,6 +265,7 @@ export function ollamaAgent({
           if (/requires more system memory|out of memory/i.test(body)) {
             return { ok: false, kind: 'failed', error: 'Ollama: модели не хватает памяти сервера.' }
           }
+          if (status === 200 && typeof result?.error === 'string') return { ok: false, kind: 'failed', error: `Ollama: ${result.error.slice(0, 300)}` }
           return { ok: false, kind: 'failed', error: `Ollama: HTTP ${status}. ${body.trim().slice(0, 300)}` }
         }
         let text = typeof result?.message?.content === 'string'

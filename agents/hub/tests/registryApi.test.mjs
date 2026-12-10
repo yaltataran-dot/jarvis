@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
-import { runInNewContext } from 'node:vm'
+import { createContext, runInContext, runInNewContext } from 'node:vm'
 import { codeTimezone, DAILY_UNIT, DAY_TIMEZONE, projectHelper } from '../registry.mjs'
 import { backupFor } from '../router.mjs'
 import { classifyAttempt, createRegistryStats } from '../registryStats.mjs'
@@ -227,14 +227,17 @@ test('inbox expiry and owner cancel record one outcome per claim attempt', async
     mutating: true, client: 'ui', res: null, can: () => true, checkEmptyAction: () => true,
     findVisibleJob: () => job, send: (_res, status) => status, jobForCaller: job => job,
   }
-  const refresh = runInNewContext(section('function claimedInbox(', 'const server = createServer') + 'refreshChatGPT', context)
+  const sandbox = createContext(context)
+  const refresh = runInContext(section('function claimedInbox(', 'const server = createServer') + 'refreshChatGPT', sandbox)
+  // the owner-cancel handler calls the shared helper, which lives earlier in the file
+  context.cancelQueuedJob = runInContext(section('function cancelQueuedJob(', 'try {\n  lifecycle.reconcile') + 'cancelQueuedJob', sandbox)
   claim(1)
   assert.equal(refresh(job, now()), true)
   assert.equal(refresh(job, now()), false)
   assert.equal(view().stats.categories.text.timeout.count, 1)
   claim(2)
-  const cancel = runInNewContext('(async () => {' + section("    if (m && mutating) {\n      if (!can('jobs:cancel'))",
-    '    m = /^\\/api\\/agents') + '})', context)
+  const cancel = runInContext('(async () => {' + section("    if (m && mutating) {\n      if (!can('jobs:cancel'))",
+    '    m = /^\\/api\\/agents') + '})', sandbox)
   assert.equal(await cancel(), 200)
   assert.equal(await cancel(), 409)
   recordResult(job, 'chatgpt', 'inbox', { ok: true }, { attempt: 2 })
