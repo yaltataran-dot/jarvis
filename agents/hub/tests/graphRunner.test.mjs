@@ -193,6 +193,8 @@ test('[SIMULATED HTTP] graph routes enforce scope, project access, visibility, b
   graphs.denied.add('tech:claude')
   assert.equal((await call('POST', 'claude', plan)).status, 403)
   graphs.denied.clear()
+  assert.equal((await call('POST', 'claude', { ...plan, requestKey: 'plan-p-123' })).status, 400)
+  assert.equal(graphs.state.graphs.length, 0)
   const created = await call('POST', 'claude', plan)
   assert.equal(created.status, 201)
   const path = `/api/graphs/${created.data.id}`
@@ -381,4 +383,63 @@ test('[SIMULATED] a node job that waits in the queue makes the runner nudge the 
   runner.create({ project: 'tech', requestKey: 'n', nodes: [{ id: 'a', goal: 'g' }] }, 'claude')
   runner.tick(); runner.tick(); runner.tick()
   assert.equal(nudges, 2)
+})
+
+
+test('[SIMULATED HTTP] job list, detail, wait and notices enforce graph project access', async () => {
+  const graph = { id: 'j-20261210-000001', graph: { id: 'g-1' }, project: 'tech', by: 'claude', status: 'done' }
+  const plan = { ...graph, id: 'j-20261210-000002', graph: undefined, plan: { id: 'p-1' } }
+  const notice = { ...graph, id: 'j-20261210-000003', agent: 'chatgpt', notify: true }
+  const ordinary = { id: 'j-20261210-000004', project: 'tech', status: 'done' }
+  const state = { jobs: [ordinary, graph, plan, notice] }
+  const rules = { canReadProject: (job, client) => job.project === 'tech' && client === 'claude' }
+  const get = runInNewContext('(async (client, path, url) => {' +
+    section('    const canReadJobs =', '    const recheck =') +
+    section("    if (req.method === 'GET' && path === '/api/jobs')", '    // -- the brand style reference:') +
+    '})', { state, rules, can: () => true, send, deny, publicJob: job => ({ id: job.id }),
+      busyJob: () => false, req: { method: 'GET' }, res: null, mutating: false })
+  const call = (client, path) => {
+    const url = new URL(path, 'http://hub')
+    return get(client, url.pathname, url)
+  }
+  assert.equal(JSON.stringify((await call('ui', '/api/jobs')).data.jobs), JSON.stringify([{ id: ordinary.id }]))
+  for (const job of [graph, plan]) {
+    assert.equal((await call('ui', `/api/jobs/${job.id}`)).status, 404)
+    assert.equal((await call('ui', `/api/jobs/${job.id}/wait`)).status, 404)
+  }
+  assert.equal((await call('bridge', '/api/jobs?pending=announce')).data.jobs.length, 0)
+  assert.equal((await call('claude', `/api/jobs/${graph.id}`)).data.id, graph.id)
+})
+
+test('[SIMULATED] pump cancels graph code jobs after the owner loses access and dependencies cascade', async () => {
+  for (const id of ['codex', 'qwen']) {
+    const agent = { id, code() {} }
+    const job = { id: 'j1', type: 'code', status: 'queued', by: 'claude', project: 'tech', items: [{ status: 'queued' }] }
+    const f = fixture({ jobs: [job] }, {
+      launchText() { return { jobId: job.id } },
+      jobView: () => ({ final: job.status === 'cancelled', ok: false, reason: job.reason }),
+    })
+    const { graph } = f.create(body([node('a', { executor: id }), node('b', { deps: ['a'] })]), 'claude')
+    job.graph = { id: graph.id, node: 'a' }
+    f.tick()
+    assert.equal(f.get(graph.id, 'claude').nodes[0].state, 'running')
+    f.denied.add('tech:claude')
+    const pump = runInNewContext(section('function cancelQueuedJob(', '\ntry {\n  lifecycle.reconcile') +
+      section('async function pump()', 'function createTextJob(') + '\npump', {
+      state: f.state, now, AGENTS: [agent], running: new Map(), toolRunning: new Map(),
+      shuttingDown: false, pumping: false, watchdog() {}, rulesBlocked() {}, expireJob: () => false,
+      rules: { status: () => ({}), canReadProject: ({ project }, owner) => !f.denied.has(`${project}:${owner}`) },
+      holdOf: () => null, codeJobFor: () => job,
+      nextQueued: (jobs, predicate) => jobs.find(predicate), claimedInbox: () => null,
+      endRules() {}, save() {}, stopCancelledJob() {},
+      setState(target, status, { reason }) { Object.assign(target, { status, reason }); return true },
+    })
+    await pump()
+    assert.equal(job.status, 'cancelled')
+    assert.equal(job.reason, 'access')
+    f.tick()
+    assert.deepEqual(f.state.graphs[0].nodes.map(n => [n.state, n.reason]), [
+      ['failed', 'access'], ['skipped', 'dependency-failed'],
+    ])
+  }
 })

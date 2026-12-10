@@ -33,6 +33,8 @@ import { createHubRules, hasRuleFields, RulesBlocked } from './hubRules.mjs'
 import { createLifecycle, fromLegacy, LifecycleRefused, MAX_ATTEMPTS, STATES, TERMINAL, setState as transitionState } from './jobLifecycle.mjs'
 import { composeTool, createWorkflows, selectTool } from './workflows.mjs'
 import { createGraphRunner } from './graphRunner.mjs'
+import { createPlanRunner } from './planRunner.mjs'
+import { buildProposalTask, PLAN_LIMITS } from './planCheck.mjs'
 import { markRunning, buildNodeTask } from './graph.mjs'
 import { hasScope, loadClients } from './clients.mjs'
 import { createDot, validProposals } from './agents/dot.mjs'
@@ -108,7 +110,7 @@ const log = (...a) => console.log('[hub]', ...a)
 let shuttingDown = false
 
 /** @type {{jobs: any[], agents: Record<string, {hold: null | {kind: string, reason: string, at: string}}>, daily: Record<string, number>}} */
-let state = { jobs: [], agents: {}, daily: {}, graphs: [] }
+let state = { jobs: [], agents: {}, daily: {}, graphs: [], plans: [] }
 try {
   const snapshot = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
   const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -117,7 +119,15 @@ try {
         !snapshot.jobs.every(job => isRecord(job) && typeof job.id === 'string'))) ||
       ('graphs' in snapshot && (!Array.isArray(snapshot.graphs) ||
         !snapshot.graphs.every(graph => isRecord(graph) && Array.isArray(graph.nodes) && graph.nodes.every(isRecord)))) ||
-      ['agents', 'daily', 'dailyCodeUtc', 'workflowWrites'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
+      ('plans' in snapshot && (!Array.isArray(snapshot.plans) ||
+        !snapshot.plans.every(plan => isRecord(plan) && typeof plan.id === 'string' &&
+          typeof plan.owner === 'string' && typeof plan.goal === 'string' && PROJECTS.includes(plan.project) &&
+          ['proposing', 'checked', 'rejected', 'approved', 'cancelled', 'expired'].includes(plan.status) &&
+          (plan.nodes === undefined || (Array.isArray(plan.nodes) && plan.nodes.every(isRecord))) &&
+          (!['checked', 'approved'].includes(plan.status) || (Array.isArray(plan.nodes) && isRecord(plan.cost) &&
+            typeof plan.proposalText === 'string' && typeof plan.fingerprint === 'string' &&
+            Number.isFinite(Date.parse(plan.checkedAt))))))) ||
+      ['agents', 'daily', 'dailyCodeUtc', 'workflowWrites', 'planKeys'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
     throw new Error('Invalid state snapshot')
   }
   state = { ...state, ...snapshot }
@@ -646,16 +656,16 @@ function coordinatorOverview(seen, canReviewOrphans) {
  * and the last REAL job it finished and how. Nothing here calls the helper.
  */
 const RESPONDED_MS = 24 * 3600_000
-function lastRunOf(id) {
+function lastRunOf(id, visibleJob) {
   let last = null
   for (const j of state.jobs) {
-    if ((j.doneBy ?? j.agent) !== id || !j.finishedAt || !['done', 'failed', 'error'].includes(j.status)) continue
+    if (j.plan || !visibleJob(j) || (j.doneBy ?? j.agent) !== id || !j.finishedAt || !['done', 'failed', 'error'].includes(j.status)) continue
     if (!last || j.finishedAt > last.finishedAt) last = j
   }
   return last ? { jobId: last.id, at: last.finishedAt, ok: last.status === 'done', error: last.status === 'done' ? null : String(last.error ?? last.note ?? '').slice(0, 160) } : null
 }
-function verdictOf(a, { status, st, underCap, hold }) {
-  const lastRun = lastRunOf(a.id)
+function verdictOf(a, { status, st, underCap, hold }, visibleJob) {
+  const lastRun = lastRunOf(a.id, visibleJob)
   const when = (iso) => iso ? new Date(iso).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''
   const said = (verdict, verdictText) => ({ verdict, verdictText, lastRun })
   if (st?.error) return said('unverified', `статус не проверен: ${String(st.error).slice(0, 80)}`)
@@ -673,15 +683,15 @@ function verdictOf(a, { status, st, underCap, hold }) {
   return said('registered', 'зарегистрирован, подключение не подтверждено')
 }
 
-async function agentView(a) {
+async function agentView(a, visibleJob = () => true) {
   const hold = holdOf(a.id)
   const st = await a.status().catch((e) => ({ error: e.message }))
   const r = running.get(a.id)
-  const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued').length
+  const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued' && visibleJob(j)).length
   if (a.id === 'chatgpt') return {
     id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation: [],
     routable: false, underCap: true, status: st.state, verdict: 'registered', verdictText: st.note,
-    lastRun: lastRunOf(a.id), hold, busy: false, runningJob: null, queued, detail: st,
+    lastRun: lastRunOf(a.id, visibleJob), hold, busy: false, runningJob: null, queued, detail: st,
   }
   const status = statusOf(a, st, { hold, busy: Boolean(r || toolRunning.has(a.slot ?? a.id)) })
   const delegation = a.role === 'executor' && (typeof a.run === 'function' || typeof a.code === 'function') ? a.delegation ?? [] : []
@@ -689,9 +699,9 @@ async function agentView(a) {
     && (a.id !== 'codex' || (state.daily[today()] ?? 0) < DAILY_IMAGES)
     && (a.id !== 'antigravity' || codeToday(a.id) < DAILY_CODE.antigravity)
   const routable = delegation.length > 0 && underCap && ['ready', 'busy'].includes(status)
-  const { verdict, verdictText, lastRun } = verdictOf(a, { status, st, underCap, hold })
+  const { verdict, verdictText, lastRun } = verdictOf(a, { status, st, underCap, hold }, visibleJob)
   const localLabel = a.local ? descriptorOf(a).label : null
-  return { id: a.id, title: localLabel ?? a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, verdict, verdictText, lastRun, hold, busy: status === 'busy', runningJob: r?.jobId ?? null, queued, detail: localLabel && st && Object.hasOwn(st, 'model') ? { ...st, model: localLabel } : st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}), ...(a.id in DAILY_CODE ? { codeToday: codeToday(a.id), codeCap: DAILY_CODE[a.id] } : {}), ...(a.id === 'codex' ? { codeTimezone: codeTimezone(a.id) } : {}) }
+  return { id: a.id, title: localLabel ?? a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, verdict, verdictText, lastRun, hold, busy: status === 'busy', runningJob: r && state.jobs.some(job => job.id === r.jobId && visibleJob(job)) ? r.jobId : null, queued, detail: localLabel && st && Object.hasOwn(st, 'model') ? { ...st, model: localLabel } : st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}), ...(a.id in DAILY_CODE ? { codeToday: codeToday(a.id), codeCap: DAILY_CODE[a.id] } : {}), ...(a.id === 'codex' ? { codeTimezone: codeTimezone(a.id) } : {}) }
 }
 
 function registryCounters(agent, codeCap = DAILY_CODE[agent.id]) {
@@ -951,7 +961,7 @@ function localRunContext(job, slot) {
       log('intermediate journal write failed', job.id, error.code ?? error.name)
     }
   }
-  return { onOutput, onChild(child, spawned = child) {
+  return { ...(job.plan ? { toolsDisabled: true } : {}), onOutput, onChild(child, spawned = child) {
     if (shuttingDown) {
       child.kill('SIGTERM')
       return
@@ -1274,7 +1284,11 @@ async function pump() {
       const view = job.parent || job.type !== 'code' ? await agentView(a) : null
       if (shuttingDown) return
       if (job.status !== 'queued' || rulesBlocked(job)) continue
-      if (job.graph && job.type !== 'code') {
+      if (job.graph && job.type === 'code' && !rules.canReadProject(job, job.by)) {
+        cancelQueuedJob(job, 'hub', 'access')
+        continue
+      }
+      if ((job.graph || job.plan) && job.type !== 'code') {
         const { skipped } = routeTask(graphTextRouting(job.kind, [a.id], job.priority, job, job.task))
         const reason = rules.canReadProject(job, job.by) ? skipped[0]?.reason : SKIP.noRights
         if (reason) {
@@ -1362,6 +1376,7 @@ async function pump() {
           for (const graph of state.graphs) {
             for (const node of graph.nodes) if (node.state === 'running') children.add(node.jobId)
           }
+          for (const plan of state.plans) if (plan.status === 'proposing') children.add(plan.jobId)
           state.jobs = state.jobs.filter((j) => recent.has(j) || children.has(j.id) || (j.requestKey && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000) || busyJob(j)
             || (j.by === 'chatgpt-gateway' && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000)
             || j.status === 'waiting-confirmation' || (j.notify && !j.announcedAt))
@@ -1378,10 +1393,10 @@ async function pump() {
 
 /** A text task for GPT: the owner's words, plain text, at most TASK_MAX characters. */
 
-function createTextJob(a, { task, by, notify, research = false, parent, graphNode, graphKind, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
+function createTextJob(a, { task, by, notify, research = false, parent, graphNode, graphKind, proposalPlan, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
   if (t.length < 3) return { error: 'Нужен текст задачи.', code: 400 }
-  const maxTask = graphNode ? 40_000 : TASK_MAX
+  const maxTask = graphNode ? 40_000 : proposalPlan ? 6000 : TASK_MAX
   if (t.length > maxTask) return { error: `Задача длиннее ${maxTask} знаков.`, code: 422 }
   const hold = holdOf(a.id)
   const accessDenied = initialFailure && dotBackupDenied({ type: 'text', agent: a.id, task: t })
@@ -1396,6 +1411,7 @@ function createTextJob(a, { task, by, notify, research = false, parent, graphNod
     type: 'text',
     memoryAudience,
     ...(graphNode ? { graph: { id: graphNode.graph.id, node: graphNode.id }, kind: graphKind, readOnly: true } : {}),
+    ...(proposalPlan ? { plan: { id: proposalPlan.id }, kind: 'text', readOnly: true } : {}),
     ...(research ? { research: true } : {}),
     theme: t.slice(0, 300),
     task: t,
@@ -1426,11 +1442,14 @@ function createTextJob(a, { task, by, notify, research = false, parent, graphNod
   }
   if (accessDenied) failDotBackup(job, now())
   else if (initialBackup) handOffText(job, initialBackup, now(), initialFailure ?? hold?.kind ?? 'down', hold?.reason ?? 'Выбранный исполнитель сейчас недоступен.', setState)
-  // Persist the node link and queued job together, before the pump can dispatch it.
+  // Persist the parent link and queued job together, before the pump can dispatch it.
   if (graphNode && !markRunning(graphNode.graph, graphNode.id, job.id, now()))
     return { code: 409, error: 'Узел уже запущен.' }
+  if (proposalPlan?.jobId) return { code: 409, error: 'Предложение уже запрошено.' }
+  if (proposalPlan) proposalPlan.jobId = job.id
   state.jobs.push(job)
   try { save() } catch (error) {
+    if (proposalPlan) proposalPlan.jobId = null
     // not persisted: nothing is launched, the node returns to pending
     state.jobs.pop()
     if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
@@ -1906,10 +1925,83 @@ const graphs = createGraphRunner({
 })
 graphs.recoverOnStart()
 
+function planContext(project, planId) {
+  const job = { project, rulesProject: project }
+  const reserved = {}
+  for (const plan of state.plans) {
+    if (plan.id === planId || plan.status !== 'checked' || Date.now() - Date.parse(plan.checkedAt) >= PLAN_LIMITS.ttlMs) continue
+    for (const [id, cost] of Object.entries(plan.cost)) reserved[id] = (reserved[id] ?? 0) + cost
+  }
+  for (const graph of state.graphs) {
+    if (!/^plan-p-[a-f0-9-]+$/.test(graph.key) || !['running', 'cancelling'].includes(graph.status)) continue
+    if (graph.key === `plan-${planId}`) continue
+    for (const node of graph.nodes) {
+      if (['pending', 'running'].includes(node.state))
+        reserved[node.executor] = (reserved[node.executor] ?? 0) + PLAN_LIMITS.retryFactor
+    }
+  }
+
+  const executors = {}
+  for (const id of graphExecutors) {
+    const agent = byId(id)
+    if (!agent) continue
+    const { descriptor, status, hold, limits } = routingView(agent)
+    const code = id === 'codex' || id === 'qwen'
+    const daily = limits.daily?.find(limit => limit.unit === (id === 'gpt' ? DAILY_UNIT.text : DAILY_UNIT.code))
+    const kinds = ['text', 'docs', 'review', 'analysis', 'research'].filter(kind => {
+      const category = kind === 'analysis' ? 'analyze' : code && kind === 'text' ? 'docs' : kind
+      return descriptor.categories.includes(category) &&
+        (!code || (kindOrder(category)?.includes(id) && (id !== 'qwen' || kind !== 'review')))
+    })
+    executors[id] = {
+      // 'busy' is occupancy, not unavailability: a queued node waits its turn. Every other status (limit, error, held, off) still refuses.
+      ready: (status === 'ready' || status === 'busy') && !hold && descriptor.execution.mode === 'auto' &&
+        agent.canRun?.() !== false && Boolean(code ? agent.code : agent.run) && kinds.length > 0,
+      canRead: rules.canReadProject(job, id),
+      remaining: daily ? daily.remaining - (reserved[id] ?? 0) : null,
+      kinds,
+    }
+  }
+  return { project, executors, reserve: CODE_RESERVE }
+}
+
+function launchPlanProposal(plan, refine) {
+  const queue = { project: plan.project, rulesProject: plan.project }
+  const agent = byId('gpt')
+  if (!agent?.capabilities.includes('text') || !rules.canReadProject(queue, plan.owner) ||
+      !rules.canReadProject(queue, agent.id) || rules.status().reason) return { error: 'proposal-failed' }
+  try { rules.check(queue, agent.id) } catch (error) {
+    if (!(error instanceof RulesBlocked)) throw error
+    return { error: 'proposal-failed' }
+  }
+  const labels = { text: 'текст', docs: 'документы', review: 'ревью', analysis: 'анализ', research: 'исследования' }
+  const { executors, reserve } = planContext(plan.project, plan.id)
+  if ((executors.gpt?.remaining ?? 0) <= reserve) return { error: 'proposal-failed' }
+  const catalog = Object.entries(executors).filter(([, facts]) => facts.ready && facts.canRead)
+    .map(([id, facts]) => `${id} — ${byId(id).role}, ${facts.kinds.map(kind => labels[kind]).join(', ')}`).join('; ')
+  const task = buildProposalTask({ goal: plan.goal, catalog, refine })
+  const result = createTextJob(agent, { task, by: plan.owner, queue, proposalPlan: plan })
+  return result.job ? { jobId: result.job.id } : { error: result.error }
+}
+
+const plans = createPlanRunner({
+  state, save, now, graphs, launchProposal: launchPlanProposal, jobView: graphJobView,
+  context: planContext, nudge: () => setImmediate(pump),
+  canReadProject: (job, id) => rules.canReadProject(job, id),
+  cancelJob(id) {
+    const job = state.jobs.find(j => j.id === id && j.plan)
+    if (job) cancelQueuedJob(job, 'owner', 'proposal-timeout')
+  },
+})
+plans.recoverOnStart()
+
 function tickGraphs() {
   if (shuttingDown) return
   try { graphs.tick() } catch (error) {
     log('graph tick failed', error.code ?? error.name)
+  }
+  try { plans.tick() } catch (error) {
+    log('plan tick failed', error.code ?? error.name)
   }
 }
 
@@ -1919,7 +2011,7 @@ function hasGraphFields(body) {
     const value = pending.pop()
     if (!value || typeof value !== 'object') continue
     for (const [key, child] of Object.entries(value)) {
-      if (key === 'graph' || key === 'parentGraph') return true
+      if (key === 'graph' || key === 'parentGraph' || key === 'plan' || key === 'parentPlan') return true
       pending.push(child)
     }
   }
@@ -1950,6 +2042,8 @@ async function handleGraphRequest(req, res, path, client, can, recheck, checkEmp
     }
     if (hasRuleFields(body)) return send(res, 400, { error: 'Поля обязательных правил запрещены.' })
     if (hasGraphFields(body)) return send(res, 400, { error: 'Поля связи с графом запрещены.' })
+    if (typeof body?.requestKey === 'string' && body.requestKey.startsWith('plan-'))
+      return send(res, 400, { error: 'Ключи с префиксом plan- зарезервированы.' })
     const { code, graph, error } = graphs.create(body, client)
     return send(res, code, error ? { error } : graph)
   }
@@ -1963,10 +2057,50 @@ async function handleGraphRequest(req, res, path, client, can, recheck, checkEmp
   return send(res, 404, { error: 'Нет такого графа.' })
 }
 
+async function handlePlanRequest(req, res, path, client, can, recheck, deny) {
+  const scope = 'plans:create'
+  if (!['claude', 'bridge'].includes(client) || !can(scope)) return deny()
+  const route = /^\/api\/plans\/(p-[a-f0-9-]+)(\/approve|\/cancel)?$/.exec(path)
+  if (req.method === 'GET') {
+    if (path === '/api/plans') return send(res, 200, { plans: plans.list(client) })
+    const plan = route && !route[2] && plans.get(route[1], client)
+    if (plan) return send(res, 200, plan)
+  }
+  const create = path === '/api/plans'
+  if (req.method === 'POST' && (create || route?.[2])) {
+    const parts = []
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size > 16 * 1024) return send(res, 413, { error: 'Слишком длинный запрос.' })
+      parts.push(chunk)
+    }
+    if (!recheck(scope)) return deny()
+    let body
+    try { body = !size && !create ? {} : JSON.parse(Buffer.concat(parts).toString('utf8')) } catch {
+      return send(res, 400, { error: 'Нужен JSON.' })
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      return send(res, 400, { error: 'Нужен JSON-объект.' })
+    if (hasRuleFields(body)) return send(res, 400, { error: 'Поля обязательных правил запрещены.' })
+    if (hasGraphFields(body)) return send(res, 400, { error: 'Поля связи с графом или планом запрещены.' })
+    if (create || route[2] === '/approve') {
+      const { code, plan, graph, error } = create ? plans.create(body, client) : plans.approve(route[1], client)
+      if (error) return send(res, code, { error, ...(plan ? { violations: plan.violations } : {}) })
+      return send(res, code, graph ? { plan, graph } : plan)
+    }
+    if (plans.get(route[1], client)) {
+      const plan = plans.cancel(route[1])
+      return plan ? send(res, 200, plan) : send(res, 409, { error: 'План недоступен для отмены.' })
+    }
+  }
+  return send(res, 404, { error: 'Нет такого плана.' })
+}
+
 const registry = loadClients(process.env.HUB_CLIENTS || './config-agents/clients.json')
 const legacyScopes = new Map([
-  ['bridge', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'agents:resume', 'workflows', 'graphs:create', 'notices', 'view']],
-  ['claude', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'graphs:create', 'view']],
+  ['bridge', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'agents:resume', 'workflows', 'graphs:create', 'plans:create', 'notices', 'view']],
+  ['claude', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'graphs:create', 'plans:create', 'view']],
   ['courier', ['deliveries', 'reference:write']],
 ])
 const legacyEnabled = process.env.HUB_LEGACY_TOKEN !== '0'
@@ -2035,7 +2169,7 @@ const server = createServer(async (req, res) => {
       const actsForDot = client === 'dot-gateway' && hasScope(caller, 'mcp:dot') && caller.actFor?.includes('dot')
       if (!actsForDot && (caller !== undefined || !legacyEnabled)) return send(res, 403, { error: 'Нет доступа.' })
       return await dot.handle(req, res, send,
-        (id) => state.jobs.find((job) => job.id === id),
+        (id) => state.jobs.find(job => job.id === id && !job.plan && (!job.graph || rules.canReadProject(job, 'dot'))),
         () => shuttingDown || running.get('dot')?.cancelled || running.get('dot')?.expired, actsForDot,
         () => {
           if (shuttingDown) return false
@@ -2051,9 +2185,10 @@ const server = createServer(async (req, res) => {
     const can = (scope) => hasScope(caller, scope)
     const canReadJobs = can('view') || can('jobs:read')
     const jobForCaller = job => publicJob(job, client === 'chatgpt-gateway' || (!can('view') && job.agent === 'chatgpt'))
-    const visible = (job) => client === 'chatgpt-gateway' ? job.by === client
-      : client !== 'bridge' || job.by !== 'claude'
-    const visibleNotice = job => visible(job) || (client === 'bridge' && job.agent === 'chatgpt' && job.notify)
+    const canReadJobProject = job => !(job.graph || job.plan) || rules.canReadProject(job, client)
+    const visible = (job) => !job.plan && canReadJobProject(job) && (client === 'chatgpt-gateway' ? job.by === client
+      : client !== 'bridge' || job.by !== 'claude')
+    const visibleNotice = job => visible(job) || (!job.plan && canReadJobProject(job) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
     const findVisibleJob = (id) => state.jobs.find((job) => job.id === id && visible(job))
     const recheck = (scope) => !shuttingDown && hasScope(clientOf(req, true), scope)
     const checkEmptyAction = async (scope) => {
@@ -2110,7 +2245,7 @@ const server = createServer(async (req, res) => {
       if (shuttingDown) return send(res, 503, { error: 'Служба останавливается.' })
       if (!recheck('inbox')) return deny()
       const unavailable = () => send(res, 404, { error: 'Нет такой задачи.' })
-      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt')
+      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt' && canReadJobProject(j))
       if (!job) return unavailable()
       const at = now()
       let body
@@ -2184,7 +2319,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/' || path === '/index.html'))
       return can('view') ? send(res, 200, readFileSync(join(HERE, 'ui.html')), 'text/html; charset=utf-8') : deny()
     if (req.method === 'GET' && path === '/api/agents')
-      return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(agentView)), rules: rules.status() }) : deny()
+      return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(a => agentView(a, job => !job.plan && canReadJobProject(job)))), rules: rules.status() }) : deny()
     const registryRoute = /^\/api\/registry(?:\/([^/]+))?$/.exec(path)
     if (req.method === 'GET' && registryRoute) {
       if (!can('view')) return deny()
@@ -2482,7 +2617,12 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': statSync(f).size, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       return createReadStream(f).pipe(res)
     }
+    if (path === '/api/plans' || path.startsWith('/api/plans/')) {
+      if (caller.job?.graph || caller.job?.plan) return deny()
+      return await handlePlanRequest(req, res, path, client, can, recheck, deny)
+    }
     if (path === '/api/graphs' || path.startsWith('/api/graphs/')) {
+      if (caller.job?.graph || caller.job?.plan) return deny()
       return await handleGraphRequest(req, res, path, client, can, recheck, checkEmptyAction, deny)
     }
     if (req.method === 'POST' && path === '/api/jobs') {
@@ -2497,9 +2637,11 @@ const server = createServer(async (req, res) => {
       }
       let body
       let graphFields = false
+      let planFields = false
       try {
         body = JSON.parse(Buffer.concat(parts).toString('utf8'), (key, value) => {
           if (key === 'graph' || key === 'parentGraph') graphFields = true
+          if (key === 'plan' || key === 'parentPlan') planFields = true
           return value
         })
       } catch {
@@ -2508,6 +2650,7 @@ const server = createServer(async (req, res) => {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Нужен JSON.' })
       if (hasRuleFields(body)) return gateway ? deny() : send(res, 400, { error: 'Поля обязательных правил запрещены.' })
       if (graphFields) return gateway ? deny() : send(res, 400, { error: 'Поля связи с графом запрещены.' })
+      if (planFields) return gateway ? deny() : send(res, 400, { error: 'Поля связи с планом запрещены.' })
       const requestFields = () => {
         if (body.requestKey !== undefined && (typeof body.requestKey !== 'string' || !/^[A-Za-z0-9._-]{1,100}$/.test(body.requestKey))) return null
         if (body.project !== undefined && !['tech', 'helpers', 'jarvis', 'yug-transfer'].includes(body.project)) return null
@@ -2570,6 +2713,10 @@ const server = createServer(async (req, res) => {
       const repeat = () => {
         const job = findRequestJob(state.jobs, client, body.requestKey)
         if (!job) return false
+        if (!canReadJobProject(job)) {
+          send(res, 404, { error: 'Нет такой задачи.' })
+          return true
+        }
         if (job.type === 'code' ? directCode && recheck('jobs:code') : can('jobs:create') && recheck('jobs:create'))
           send(res, 200, jobForCaller(job))
         else deny()

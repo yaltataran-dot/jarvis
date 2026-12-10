@@ -22,7 +22,11 @@ import { profileAllows, readInstalledApps, waitForConnectorTools } from './conne
 import { classifyTool, readGrants, writeReceipt } from './connectorGrants.mjs'
 import { connectorReceipt, connectorPayload, listConnectorTools, withConnectorRpc } from './connectorRpc.mjs'
 
-const HOME = resolve(process.env.CODEX_AGENT_DIR || './data/codex')
+const CODEX_DIR = resolve(process.env.CODEX_AGENT_DIR || './data/codex')
+// A separate ChatGPT sign-in for GPT (a future second subscription): GPT_AGENT_DIR names its own profile directory, with its own lock
+// file and its own queue slot. Unset (today) or equal to Codex's directory: one sign-in, GPT and Codex never run at the same time.
+const HOME = resolve(process.env.GPT_AGENT_DIR || CODEX_DIR)
+export const SHARES_SIGN_IN_WITH_CODEX = HOME === CODEX_DIR
 const CODEX_HOME = join(HOME, 'home')
 const WORK = join(HOME, 'work-gpt')
 /** The empty folder GPT's own commands start in: outside the hidden trees, read-only to them. */
@@ -272,7 +276,7 @@ export const gpt = {
   id: 'gpt',
   title: 'GPT (ChatGPT Plus)',
   role: 'executor',
-  slot: 'codex', // one ChatGPT Plus sign-in: never at the same time as Codex
+  slot: SHARES_SIGN_IN_WITH_CODEX ? 'codex' : 'gpt', // one ChatGPT Plus sign-in: never at the same time as Codex
   capabilities: ['text', 'web-search', 'gmail (чтение)', 'calendar (чтение)', 'drive (чтение)', 'метрика (чтение)'],
   delegation: ['private-read'],
   registryMetadata: {
@@ -303,11 +307,14 @@ export const gpt = {
       const started = Date.now()
       const last = join(WORK, `last-${started}.txt`)
       mkdirSync(CWD, { recursive: true, mode: 0o700 })
-      const pol = policy()
+      const toolArgs = ctx.toolsDisabled
+        ? ['-c', 'web_search="disabled"', '-c', 'features.apps=false', '-c', 'features.plugins=false',
+            '-c', 'features.shell_tool=false', '-c', 'mcp_servers={}']
+        : ['-c', 'web_search="live"', ...policy().args]
       return await new Promise((resolve) => {
         const child = spawn(
           BIN,
-          ['exec', ...codexInstructionArgs(task.instructions), '--json', '--ephemeral', ...taskIsolation(CWD, true), '--skip-git-repo-check', '-C', CWD, '-c', 'web_search="live"', ...pol.args, '-o', last, '-'],
+          ['exec', ...codexInstructionArgs(task.instructions), '--json', '--ephemeral', ...taskIsolation(CWD, true), '--skip-git-repo-check', '-C', CWD, ...toolArgs, '-o', last, '-'],
           { env: env(), stdio: ['pipe', 'pipe', 'pipe', lock.fd], detached: true },
         )
         const killTree = (sig) => {
