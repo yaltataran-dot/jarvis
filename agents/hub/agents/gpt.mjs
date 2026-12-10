@@ -275,6 +275,10 @@ export const gpt = {
   slot: 'codex', // one ChatGPT Plus sign-in: never at the same time as Codex
   capabilities: ['text', 'web-search', 'gmail (чтение)', 'calendar (чтение)', 'drive (чтение)', 'метрика (чтение)'],
   delegation: ['private-read'],
+  registryMetadata: {
+    type: 'cli', categories: ['text', 'private-read', 'workflow-tool'], tools: ['web-search', 'connectors'],
+    security: ['connector-policy'], unit: 'text-tasks', perDay: 30,
+  },
   async tools(wanted) {
     return [{ id: 'research.public', effect: 'read', permission: 'allowed', priority: 10,
       description: 'Public web research, monitoring and reports.' }, ...(wanted === 'research.public' ? [] : await discoverTools())]

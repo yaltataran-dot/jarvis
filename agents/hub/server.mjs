@@ -21,8 +21,10 @@ import { spawn } from 'node:child_process'
 import { chmodSync, chownSync, closeSync, copyFileSync, fsyncSync, openSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { resolve, join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AGENTS, LOCAL_MODELS, byId, registerAgent } from './agents/index.mjs'
+import { AGENTS, LOCAL_MODELS, byId, descriptorOf, registerAgent } from './agents/index.mjs'
 import { statusOf } from './agentState.mjs'
+import { codeTimezone, DAILY_UNIT, DAY_TIMEZONE, projectHelper } from './registry.mjs'
+import { classifyAttempt, createRegistryStats } from './registryStats.mjs'
 import { queueFields, phaseOf, nextQueued, expireJob, refreshInboxJob, findRequestJob, canRetryTextFailure, publicForDot, dotAccessNote, dotBackupDenied, textBackup, tryTextAgent, recordTextFailure, useDotBackupMemory, handOffText, recoverJob, recoverLease, queueRetry } from './jobQueue.mjs'
 import { memoryPackOf, memoryRefsOf } from './jobMemory.mjs'
 import { createMailFiles } from './mailFiles.mjs'
@@ -107,7 +109,7 @@ try {
   if (!isRecord(snapshot) ||
       ('jobs' in snapshot && (!Array.isArray(snapshot.jobs) ||
         !snapshot.jobs.every(job => isRecord(job) && typeof job.id === 'string'))) ||
-      ['agents', 'daily', 'workflowWrites'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
+      ['agents', 'daily', 'dailyCodeUtc', 'workflowWrites'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
     throw new Error('Invalid state snapshot')
   }
   state = { ...state, ...snapshot }
@@ -152,6 +154,12 @@ const dot = process.env.JARVIS_DOT_TOKEN ? createDot({
 }) : null
 if (dot) registerAgent(dot.agent)
 mkdirSync(join(DATA, 'jobs'), { recursive: true, mode: 0o700 })
+let outcomeStats
+try {
+  outcomeStats = createRegistryStats(DATA, { log })
+} catch {
+  log('registry statistics could not be loaded')
+}
 const save = () => {
   if (shuttingDown) return
   const tmp = `${STATE_FILE}.${process.pid}.tmp`
@@ -163,6 +171,7 @@ function syncDirectory(dir) {
   const directory = openSync(dir, 'r')
   try { fsyncSync(directory) } finally { closeSync(directory) }
 }
+if (migrateCodexCode(state)) save()
 const rules = createHubRules(DATA, { log })
 const recoveryWarnings = new Set()
 function recoveryWarning(message, error) {
@@ -272,7 +281,37 @@ function rulePrompt(delivery, prompt, agent) {
 }
 
 const now = () => new Date().toISOString()
-const today = () => new Date().toLocaleDateString('sv', { timeZone: 'Europe/Moscow' })
+const today = () => new Date().toLocaleDateString('sv', { timeZone: DAY_TIMEZONE })
+
+// Record only controlled metadata, before a result can cause a handoff to another helper.
+function recordResult(job, agent, channel, result, { key = '', started = null, slot = null, attempt, phase = 'run' } = {}) {
+  if (!outcomeStats || result?.rulesBlocked) return
+  try {
+    const classified = classifyAttempt(slot?.cancelled ? { kind: 'cancelled' }
+      : slot?.expired ? { kind: 'timeout' } : result)
+    const category = channel === 'code' ? (Object.hasOwn(CODE_KINDS, job.kind) ? job.kind : 'code')
+      : channel === 'text' && agent === 'dot' ? 'research' : channel === 'inbox' ? 'text' : channel
+    const durationMs = started === null ? null : Math.max(0, Date.now() - started)
+    outcomeStats.recordAttemptOutcome({
+      agent, category, ...classified, durationMs,
+      eventId: channel === 'workflow-tool' ? JSON.stringify([job.id, key, attempt ?? attemptOf(job), agent, phase])
+        : [job.id, agent, channel, attempt ?? attemptOf(job), key].join(':'),
+    }, { sync: !shuttingDown })
+  } catch {
+    log('registry outcome could not be saved')
+  }
+}
+
+async function observeResult(job, agent, channel, options, call) {
+  let result
+  try {
+    result = await call()
+  } catch (error) {
+    if (!(error instanceof RulesBlocked)) recordResult(job, agent, channel, { kind: 'failed' }, options)
+    throw error
+  }
+  return result
+}
 
 /** The agent's hold, if any; a limit whose rest is over is lifted here (kept as lastLimit: a limit again soon rests longer). */
 function holdOf(id) {
@@ -353,6 +392,7 @@ function stopCancelledJob(job) {
   const slot = running.get(job.agent)
   if (slot?.jobId === job.id) {
     slot.cancelled = true
+    slot.finishImage?.({ kind: 'cancelled' })
     slot.child?.kill('SIGTERM')
   }
 }
@@ -383,7 +423,11 @@ for (const j of state.jobs) {
       ? { at: j.acceptedAt, holder: j.agent } : {}),
   }))) continue
   if (j.lifecycle.state === 'RETRY') queueRetry(j, now(), setState)
-  recoverJob(j, now(), () => readAnswer(j), summaryOf, byId, setState)
+  const at = now()
+  const expiredClaim = expiredInbox(j, at)
+  recoverJob(j, at, () => readAnswer(j), summaryOf, byId, setState)
+  if (expiredClaim && !claimedInbox(j) && j.status !== 'done')
+    recordResult(j, 'chatgpt', 'inbox', { kind: 'timeout' }, expiredClaim)
   // A queued handoff persisted by an older hub must pass the same Dot checks before dispatch.
   if (j.status === 'queued' && j.type === 'text' && j.agent === 'dot' && j.tried?.[0]?.agent === 'gpt') {
     if (publicForDot(j.task)) useDotBackupMemory(j)
@@ -621,7 +665,35 @@ async function agentView(a) {
     && (a.id !== 'antigravity' || codeToday(a.id) < DAILY_CODE.antigravity)
   const routable = delegation.length > 0 && underCap && ['ready', 'busy'].includes(status)
   const { verdict, verdictText, lastRun } = verdictOf(a, { status, st, underCap, hold })
-  return { id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, verdict, verdictText, lastRun, hold, busy: status === 'busy', runningJob: r?.jobId ?? null, queued, detail: st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}), ...(a.id in DAILY_CODE ? { codeToday: codeToday(a.id), codeCap: DAILY_CODE[a.id] } : {}) }
+  const localLabel = a.local ? descriptorOf(a).label : null
+  return { id: a.id, title: localLabel ?? a.title, role: a.role, capabilities: a.capabilities, delegation, routable, underCap, status, verdict, verdictText, lastRun, hold, busy: status === 'busy', runningJob: r?.jobId ?? null, queued, detail: localLabel && st && Object.hasOwn(st, 'model') ? { ...st, model: localLabel } : st, imagesToday: a.id === 'codex' ? (state.daily[today()] ?? 0) : undefined, dailyCap: a.id === 'codex' ? DAILY_IMAGES : undefined, ...(a.id === 'gpt' ? { tasksToday: state.dailyText?.[today()] ?? 0, tasksCap: DAILY_TEXT } : {}), ...(a.id in DAILY_CODE ? { codeToday: codeToday(a.id), codeCap: DAILY_CODE[a.id] } : {}), ...(a.id === 'codex' ? { codeTimezone: codeTimezone(a.id) } : {}) }
+}
+
+async function registryView(agent) {
+  const descriptor = descriptorOf(agent)
+  const reported = await Promise.resolve().then(() => agent.status()).catch(() => ({ available: false }))
+  const at = Date.now()
+  const jobs = state.jobs.filter(job => job.agent === agent.id)
+  const slot = descriptor.slot
+  const counters = []
+  const addCounter = (unit, perDay, used, timezone = DAY_TIMEZONE) => {
+    if (Number.isSafeInteger(perDay) && perDay >= 0)
+      counters.push({ unit, perDay, used, timezone })
+  }
+  if (Object.hasOwn(DAILY_CODE, agent.id)) addCounter(DAILY_UNIT.code, DAILY_CODE[agent.id], codeToday(agent.id), codeTimezone(agent.id))
+  if (agent.id === 'codex') addCounter(DAILY_UNIT.images, DAILY_IMAGES, state.daily[today()] ?? 0)
+  if (agent.id === 'gpt') addCounter(DAILY_UNIT.text, DAILY_TEXT, state.dailyText?.[today()] ?? 0)
+  const primaryCounter = counters.find(counter => counter.unit === descriptor.limits.unit)
+  if (primaryCounter) descriptor.limits.perDay = primaryCounter.perDay
+  return projectHelper({
+    descriptor, role: agent.role, reported, now: at, storedHold: state.agents[agent.id]?.hold, holdExpired: holdOver,
+    load: {
+      activeJobs: jobs.filter(job => ['CLAIMED', 'RUNNING'].includes((job.lifecycle ?? fromLegacy(job)).state)).length,
+      leases: jobs.filter(job => Date.parse(job.lease?.expiresAt) > at).length,
+      slotBusy: slot !== null && (toolRunning.has(slot) || [...running.keys()].some(id => slotOf(byId(id)) === slot)),
+    },
+    counters, stats: outcomeStats?.helperStats(agent.id), statsAvailable: Boolean(outcomeStats),
+  })
 }
 
 /**
@@ -724,6 +796,7 @@ async function runImages(job) {
       continue
     }
     if ((state.daily[today()] ?? 0) >= DAILY_IMAGES) {
+      recordResult(job, agent.id, 'images', { kind: 'local-cap' }, { key: it.n })
       if (!setState(job, 'limit')) return
       job.note = `Дневной предел JARVIS: ${DAILY_IMAGES} картинок. Остальное не запущено.`
       for (const r of job.items) if (r.status === 'queued') r.status = 'skipped'
@@ -736,79 +809,94 @@ async function runImages(job) {
     const withRef = Boolean(ref && existsSync(ref))
     // a job for the Instagram queue is a banner: Codex makes the background, the server lays the brand layer over it
     const prompt = job.target ? bannerPrompt(job.theme, it.n, job.count, job.scenes?.[it.n - 1] ?? '', withRef, recentCopy()) : imagePrompt(job.theme, it.n, job.count, job.scenes?.[it.n - 1] ?? '', withRef)
-    const res = await launchWithRules(job, agent.id, 'image', delivery =>
-      agent.run({ ...rulePrompt(delivery, prompt, agent), outPng: png, images: withRef ? [ref] : [] }, localRunContext(job, slot)))
-    if (executionExpired(job, slot)) return
-    if (running.get(job.agent)?.cancelled) {
-      it.status = 'cancelled'
-      continue
-    }
-    if (!res.ok) {
-      it.status = 'failed'
-      it.error = res.error
-      if (res.kind === 'limit' || res.kind === 'unauthorized') {
-        state.agents[job.agent] = { hold: holdFor(job.agent, res) }
-        if (!setState(job, res.kind)) return
-        job.note = `${res.error} Остальные картинки не запущены, повторов не будет.`
-        for (const r of job.items) if (r.status === 'queued') r.status = 'skipped'
-        return
+    const observation = { key: it.n, started: Date.now(), slot, attempt: attemptOf(job) }
+    let outcome = { kind: 'failed' }
+    try {
+      const res = await launchWithRules(job, agent.id, 'image', delivery => {
+        slot.finishImage = result => recordResult(job, agent.id, 'images', result, observation)
+        return agent.run({ ...rulePrompt(delivery, prompt, agent), outPng: png, images: withRef ? [ref] : [] }, localRunContext(job, slot))
+      })
+      const expired = executionExpired(job, slot)
+      outcome = res.ok ? { kind: 'postprocess' } : res
+      if (expired) return
+      if (running.get(job.agent)?.cancelled) {
+        it.status = 'cancelled'
+        continue
       }
-      if (++fails >= FAILS_IN_ROW) {
-        if (!setState(job, 'failed')) return
-        job.note = `${FAILS_IN_ROW} сбоя подряд: ${res.error} Остальное не запущено.`
-        for (const r of job.items) if (r.status === 'queued') r.status = 'skipped'
-        return
+      if (!res.ok) {
+        it.status = 'failed'
+        it.error = res.error
+        if (res.kind === 'limit' || res.kind === 'unauthorized') {
+          state.agents[job.agent] = { hold: holdFor(job.agent, res) }
+          if (!setState(job, res.kind)) return
+          job.note = `${res.error} Остальные картинки не запущены, повторов не будет.`
+          for (const r of job.items) if (r.status === 'queued') r.status = 'skipped'
+          return
+        }
+        if (++fails >= FAILS_IN_ROW) {
+          if (!setState(job, 'failed')) return
+          job.note = `${FAILS_IN_ROW} сбоя подряд: ${res.error} Остальное не запущено.`
+          for (const r of job.items) if (r.status === 'queued') r.status = 'skipped'
+          return
+        }
+        continue
       }
-      continue
-    }
-    fails = 0
-    state.daily[today()] = (state.daily[today()] ?? 0) + 1
-    const jpg = join(dir, `${it.n}.jpg`)
-    // a queue job: the finished banner is <n>.jpg (the only file the courier takes); a failed layer leaves no <n>.jpg at all
-    let bytes = null
-    if (job.target) {
-      // the banner's own copy, written by Codex with the picture; checked; the approved text of the reference if it fails
-      let copy = null
-      let note = null
-      const proposed = parseCopy(res.text)
-      const checked = checkCopy(proposed)
-      if (checked.ok) {
-        const bad = await misspelled(copyWords(checked.copy))
+      fails = 0
+      state.daily[today()] = (state.daily[today()] ?? 0) + 1
+      const jpg = join(dir, `${it.n}.jpg`)
+      // a queue job: the finished banner is <n>.jpg (the only file the courier takes); a failed layer leaves no <n>.jpg at all
+      let bytes = null
+      if (job.target) {
+        // the banner's own copy, written by Codex with the picture; checked; the approved text of the reference if it fails
+        let copy = null
+        let note = null
+        const proposed = parseCopy(res.text)
+        const checked = checkCopy(proposed)
+        if (checked.ok) {
+          const bad = await misspelled(copyWords(checked.copy))
+          if (shuttingDown) return
+          if (bad && bad.length) note = `орфография: ${bad.slice(0, 5).join(', ')}`
+          else copy = checked.copy
+        } else note = checked.error
+        // what Codex proposed and was not used, kept for a look afterwards
+        if (!copy && proposed) it.copyRejected = proposed
+        let made = copy ? await composeBanner(png, jpg, copy, dir, it.n) : { bytes: null }
         if (shuttingDown) return
-        if (bad && bad.length) note = `орфография: ${bad.slice(0, 5).join(', ')}`
-        else copy = checked.copy
-      } else note = checked.error
-      // what Codex proposed and was not used, kept for a look afterwards
-      if (!copy && proposed) it.copyRejected = proposed
-      let made = copy ? await composeBanner(png, jpg, copy, dir, it.n) : { bytes: null }
+        if (copy && !made.bytes) note = `не уложился в макет: ${made.why}`
+        if (!made.bytes) {
+          copy = { ...DEFAULT_COPY, benefits: [...DEFAULT_COPY.benefits] }
+          it.copySource = 'approved'
+          made = await composeBanner(png, jpg, copy, dir, it.n)
+          if (shuttingDown) return
+        } else it.copySource = 'codex'
+        it.copy = copy
+        if (note) {
+          it.copyNote = note
+          log(`job ${job.id} picture ${it.n}: Codex's copy not used (${note}); the approved text`)
+        }
+        bytes = made.bytes
+      } else bytes = await convertToJpeg(png, jpg)
       if (shuttingDown) return
-      if (copy && !made.bytes) note = `не уложился в макет: ${made.why}`
-      if (!made.bytes) {
-        copy = { ...DEFAULT_COPY, benefits: [...DEFAULT_COPY.benefits] }
-        it.copySource = 'approved'
-        made = await composeBanner(png, jpg, copy, dir, it.n)
-        if (shuttingDown) return
-      } else it.copySource = 'codex'
-      it.copy = copy
-      if (note) {
-        it.copyNote = note
-        log(`job ${job.id} picture ${it.n}: Codex's copy not used (${note}); the approved text`)
+      const info = bytes ? await probe(jpg) : null
+      if (executionExpired(job, slot)) return
+      const right = info && info.codec === 'mjpeg' && (!job.target || (info.width === 1080 && info.height === 1350))
+      if (!bytes || !right) {
+        rmSync(jpg, { force: true })
+        it.status = 'failed'
+        it.error = job.target ? 'Фирменное оформление не наложено: баннер не собран, в очередь не отправлен.' : 'Картинка создана, но не преобразована в JPEG.'
+        log(`job ${job.id} picture ${it.n}: ${it.error}`)
+        continue
       }
-      bytes = made.bytes
-    } else bytes = await convertToJpeg(png, jpg)
-    if (shuttingDown) return
-    const info = bytes ? await probe(jpg) : null
-    if (executionExpired(job, slot)) return
-    const right = info && info.codec === 'mjpeg' && (!job.target || (info.width === 1080 && info.height === 1350))
-    if (!bytes || !right) {
-      rmSync(jpg, { force: true })
-      it.status = 'failed'
-      it.error = job.target ? 'Фирменное оформление не наложено: баннер не собран, в очередь не отправлен.' : 'Картинка создана, но не преобразована в JPEG.'
-      log(`job ${job.id} picture ${it.n}: ${it.error}`)
-      continue
+      outcome = res
+      Object.assign(it, { status: 'done', seconds: res.seconds, jpg: true, png: true, width: info.width, height: info.height, bytes, usage: res.usage, ...(job.target ? { banner: true } : {}) })
+      save()
+    } catch (error) {
+      if (error instanceof RulesBlocked) outcome = { rulesBlocked: true }
+      throw error
+    } finally {
+      slot.finishImage?.(shuttingDown ? { kind: 'cancelled' } : outcome)
+      delete slot.finishImage
     }
-    Object.assign(it, { status: 'done', seconds: res.seconds, jpg: true, png: true, width: info.width, height: info.height, bytes, usage: res.usage, ...(job.target ? { banner: true } : {}) })
-    save()
   }
   setState(job, job.items.every((i) => i.status === 'done') ? 'done' : running.get(job.agent)?.cancelled ? 'cancelled' : job.items.some((i) => i.status === 'done') ? 'partial' : 'failed',
     { partial: job.items.some(i => i.status === 'done') && job.items.some(i => i.status !== 'done') })
@@ -898,6 +986,7 @@ async function runText(job) {
   const it = job.items[0]
   const slot = running.get(job.agent)
   if (agent.id === 'gpt' && (state.dailyText?.[today()] ?? 0) >= DAILY_TEXT) {
+    recordResult(job, agent.id, 'text', { kind: 'local-cap' }, { key: 'admission' })
     const reason = `Дневной предел JARVIS: ${DAILY_TEXT} заданий GPT.`
     if (await reassignText(job, 'limit', reason, 'running') || shuttingDown || job.status !== 'running') return
     if (slot.cancelled) {
@@ -920,13 +1009,17 @@ async function runText(job) {
       } } : localRunContext(job, slot))
   }
   let res
+  const observation = { started: Date.now(), slot }
   try {
-    res = agent.callbackJobs ? await launch() : await launchWithRules(job, agent.id, 'text', launch)
+    res = await observeResult(job, agent.id, 'text', observation, () =>
+      agent.callbackJobs ? launch() : launchWithRules(job, agent.id, 'text', launch))
   } finally {
     endRules(job, 'claim', slot.expired ? 'lease-expired' : slot.cancelled ? 'cancelled'
       : res?.rulesBlocked ? 'blocked' : res?.ok ? 'done' : res?.kind ?? 'error')
   }
-  if (executionExpired(job, slot)) return
+  const expired = executionExpired(job, slot)
+  recordResult(job, agent.id, 'text', res, observation)
+  if (expired) return
   if (res.rulesBlocked) {
     job.resumeDot = true
     throw new RulesBlocked(res.rulesBlocked)
@@ -990,33 +1083,51 @@ const workflows = createWorkflows({
   async invoke(agentId, payload, job) {
     const agent = byId(agentId)
     const slot = agent?.slot ?? agentId
-    if (!agent?.invokeTool || toolRunning.has(slot) || [...running.keys()].some(id => (byId(id)?.slot ?? id) === slot))
-      return { unavailable: true }
+    const observation = { started: Date.now(), key: job.workflow?.next ?? 0, phase: 'pre-start',
+      attempt: Number.isSafeInteger(payload.attempt) && payload.attempt >= 0 ? payload.attempt : attemptOf(job) }
+    if (!agent?.invokeTool || toolRunning.has(slot) || [...running.keys()].some(id => (byId(id)?.slot ?? id) === slot)) {
+      const result = { unavailable: true }
+      if (!rules.status().reason) recordResult(job, agentId, 'workflow-tool', result, observation)
+      return result
+    }
     toolRunning.add(slot)
+    let blocked
+    let cancelled = false
     try {
       const current = rules.status()
       if (current.reason) throw new RulesBlocked(current.reason)
       if (current.mode !== 'off' && agent.invokeRulesError) {
         rules.check(job, agentId)
-        return { refused: true, error: agent.invokeRulesError }
+        const result = { refused: true, error: agent.invokeRulesError }
+        recordResult(job, agentId, 'workflow-tool', result, observation)
+        return result
       }
-      return await launchWithRules(job, agentId, 'invoke', async delivery => {
-        let blocked
-        const result = await agent.invokeTool({
+      const result = await launchWithRules(job, agentId, 'invoke', delivery =>
+        agent.invokeTool({
           ...payload, instructions: delivery.block,
           beforeCall() {
-            if (shuttingDown) return false
+            if (shuttingDown) {
+              cancelled = true
+              return false
+            }
             const current = rules.status()
             blocked = current.reason ?? (current.fingerprint !== delivery.entry?.fingerprint
               ? 'Набор обязательных правил изменился. Ожидается новая попытка.' : null)
-            if (!blocked) return payload.beforeCall()
+            if (!blocked) {
+              cancelled = !payload.beforeCall()
+              if (!cancelled) observation.phase = 'run'
+              return !cancelled
+            }
             rulesBlocked(job, blocked)
             return false
           },
-        })
-        return blocked ? { unavailable: true, rulesBlocked: blocked } : result
-      })
+        }))
+      if (blocked) return { unavailable: true, rulesBlocked: blocked }
+      recordResult(job, agentId, 'workflow-tool', cancelled ? { kind: 'cancelled' } : result, observation)
+      return result
     } catch (error) {
+      if (!(error instanceof RulesBlocked) && !blocked)
+        recordResult(job, agentId, 'workflow-tool', { kind: cancelled ? 'cancelled' : 'failed' }, observation)
       if (shuttingDown) return
       if (!(error instanceof RulesBlocked)) throw error
       rulesBlocked(job, error.message)
@@ -1068,6 +1179,7 @@ function watchdog(at) {
     changed = true
     if (slot?.jobId === job.id) {
       slot.expired = true
+      slot.finishImage?.({ kind: 'timeout' })
       slot.child?.kill('SIGKILL')
     }
   }
@@ -1141,6 +1253,9 @@ async function pump() {
       if (unavailable) {
         if (job.resumeDot && a.id === 'dot') continue
         const reason = view.status === 'unknown' ? 'Исполнитель не сообщил о подключении: статус не проверен, задача не запущена.' : 'Подключение исполнителя недоступно.'
+        recordResult(job, a.id, job.type === 'images' ? 'images' : 'text',
+          { kind: view.status === 'limited' ? 'limit' : view.status === 'unknown' ? 'unavailable' : view.status },
+          { key: 'admission' })
         const reassigned = await reassignText(job, view.status, reason, 'queued')
         if (shuttingDown) return
         if (reassigned || job.status !== 'queued') {
@@ -1249,6 +1364,11 @@ function createTextJob(a, { task, by, notify, research = false, parent, memoryRe
   job.rulesProject ??= job.project ?? 'tech'
   if (!initializeJob(job)) return { code: 503, error: lifecycleBlocked }
   if (parent) parent.workflow.child = job.id
+  if (initialFailure && (accessDenied || initialBackup)) {
+    const kind = !hold && initialFailure === 'limit' ? 'local-cap'
+      : initialFailure === 'unknown' ? 'unavailable' : initialFailure
+    recordResult(job, a.id, 'text', { kind }, { key: 'admission' })
+  }
   if (accessDenied) failDotBackup(job, now())
   else if (initialBackup) handOffText(job, initialBackup, now(), initialFailure ?? hold?.kind ?? 'down', hold?.reason ?? 'Выбранный исполнитель сейчас недоступен.', setState)
   state.jobs.push(job)
@@ -1329,7 +1449,30 @@ function createJob({ agent, type, theme, count, by, target = null, scenes = null
 
 // -- development tasks of the lead developer (Claude): type «code»
 
-const codeToday = (id) => state.dailyCode?.[today()]?.[id] ?? 0
+function migrateCodexCode(state, now = new Date()) {
+  if (state.dailyCodeUtc) return false
+  const utc = now.toISOString().slice(0, 10)
+  const moscow = now.toLocaleDateString('sv', { timeZone: DAY_TIMEZONE })
+  // The old counter kept only one (Moscow) day and another helper may have replaced it after 21:00 UTC,
+  // so the UTC day is also rebuilt from the attempts recorded on the jobs: the larger figure wins (never a free attempt).
+  const recorded = (state.jobs ?? []).reduce((n, job) => n + (job?.type === 'code' && Array.isArray(job.tried)
+    ? job.tried.filter((t) => t?.agent === 'codex' && typeof t.at === 'string' && t.at.startsWith(utc)
+      && t.result && !['cancelled', 'expired'].includes(t.result)).length : 0), 0)
+  state.dailyCodeUtc = { [utc]: Math.max(state.dailyCode?.[moscow]?.codex ?? 0, state.dailyCode?.[utc]?.codex ?? 0, recorded) }
+  return true
+}
+function codeToday(id, now = new Date()) {
+  return id === 'codex' ? state.dailyCodeUtc?.[now.toISOString().slice(0, 10)] ?? 0
+    : state.dailyCode?.[now.toLocaleDateString('sv', { timeZone: DAY_TIMEZONE })]?.[id] ?? 0
+}
+function countCodeAttempt(id, now = new Date()) {
+  const count = codeToday(id, now) + 1
+  if (id === 'codex') state.dailyCodeUtc = { [now.toISOString().slice(0, 10)]: count }
+  else {
+    const day = now.toLocaleDateString('sv', { timeZone: DAY_TIMEZONE })
+    state.dailyCode = { [day]: { ...state.dailyCode?.[day], [id]: count } }
+  }
+}
 const codeAgents = () => AGENTS.filter((a) => a.delegation?.includes('code') && typeof a.code === 'function')
 const slotOf = (a) => a?.slot ?? a?.id
 /** Could this helper take a task now, as far as the hub knows without asking it: signed in, not resting, under its day cap. */
@@ -1401,16 +1544,20 @@ async function runCode(job) {
   try {
     files = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).files.map((f) => f.path)
   } catch {}
-  const res = await launchWithRules(job, agent.id, 'code', delivery => {
-    job.tried.push({ agent: agent.id, at: now() })
-    it.status = 'running'
-    save()
-    return agent.code({
-      ...rulePrompt(delivery, codePrompt(job, files, agent), agent),
-      work, last: join(dir, `last-${agent.id}.txt`), readOnly: job.readOnly, outFile: job.outFile,
-    }, localRunContext(job, slot))
-  })
-  if (executionExpired(job, slot)) return
+  const observation = { started: Date.now(), slot }
+  const res = await observeResult(job, agent.id, 'code', observation, () =>
+    launchWithRules(job, agent.id, 'code', delivery => {
+      job.tried.push({ agent: agent.id, at: now() })
+      it.status = 'running'
+      save()
+      return agent.code({
+        ...rulePrompt(delivery, codePrompt(job, files, agent), agent),
+        work, last: join(dir, `last-${agent.id}.txt`), readOnly: job.readOnly, outFile: job.outFile,
+      }, localRunContext(job, slot))
+    }))
+  const expired = executionExpired(job, slot)
+  recordResult(job, agent.id, 'code', res, observation)
+  if (expired) return
   const attempt = job.tried.at(-1)
   Object.assign(attempt, { seconds: res.seconds ?? null, result: res.ok ? 'done' : res.kind, ...(res.ok ? {} : { error: res.error }) })
   if (running.get(job.agent)?.cancelled) {
@@ -1418,7 +1565,7 @@ async function runCode(job) {
     return
   }
   // what a helper did counts against its day, done or not
-  state.dailyCode = { [today()]: { ...(state.dailyCode?.[today()] ?? {}), [agent.id]: codeToday(agent.id) + 1 } }
+  countCodeAttempt(agent.id)
   if (res.ok) {
     if (state.agents[agent.id]?.lastLimit) state.agents[agent.id] = { hold: null }
     writeAnswer(dir, res.text ?? '')
@@ -1564,9 +1711,22 @@ function clientOf(req, recheck = false) {
   return result.ok ? result.client : null
 }
 
-function refreshChatGPT(job, at) {
-  if (job.status === 'queued' && rules.status().reason) return false
+function claimedInbox(job) {
+  if (job.agent !== 'chatgpt' || !job.lease || !['CLAIMED', 'RUNNING'].includes(job.lifecycle?.state ?? fromLegacy(job).state))
+    return null
+  const started = Date.parse(job.startedAt)
+  return { attempt: attemptOf(job), started: Number.isFinite(started) ? started : null }
+}
+
+function expiredInbox(job, at) {
+  return Date.parse(job.lease?.expiresAt) <= Date.parse(at) ? claimedInbox(job) : null
+}
+
+function refreshChatGPT(job, at, checkRules = true) {
+  if (checkRules && job.status === 'queued' && rules.status().reason) return false
+  const observation = expiredInbox(job, at)
   if (!refreshInboxJob(job, at, setState)) return false
+  if (observation && !claimedInbox(job)) recordResult(job, 'chatgpt', 'inbox', { kind: 'timeout' }, observation)
   if (job.ruleDeliveries?.inbox && job.status !== 'running') endRules(job, 'inbox', 'expired')
   return true
 }
@@ -1707,7 +1867,9 @@ const server = createServer(async (req, res) => {
           || [...report].length > 40000 || (proposals !== undefined && !validProposals(proposals))) return invalid()
       const receipt = createHash('sha256').update(JSON.stringify([outcome, report, proposals?.map(p =>
         Object.fromEntries(Object.entries(p).sort(([a], [b]) => a.localeCompare(b))))])).digest('hex')
-      if (job.inboxReceipt === receipt) {
+      const observation = { started: Number.isFinite(Date.parse(job.startedAt)) ? Date.parse(job.startedAt) : null }
+      const result = { ok: outcome === 'done' }
+      if (job.inboxReceipt === receipt && ['done', 'failed'].includes(job.status)) {
         save()
         endRules(job, 'inbox', outcome)
         return send(res, 200, { accepted: true })
@@ -1726,6 +1888,7 @@ const server = createServer(async (req, res) => {
         note: outcome === 'failed' ? 'ChatGPT сообщил об ошибке.' : null })
       if (proposals !== undefined) job.proposals = proposals
       Object.assign(job.items[0], { status: outcome, text: report, summary: summaryOf(report), error: job.note })
+      recordResult(job, 'chatgpt', 'inbox', result, observation)
       save()
       endRules(job, 'inbox', outcome)
       return send(res, 200, { accepted: true })
@@ -1735,6 +1898,14 @@ const server = createServer(async (req, res) => {
       return can('view') ? send(res, 200, readFileSync(join(HERE, 'ui.html')), 'text/html; charset=utf-8') : deny()
     if (req.method === 'GET' && path === '/api/agents')
       return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(agentView)), rules: rules.status() }) : deny()
+    const registryRoute = /^\/api\/registry(?:\/([^/]+))?$/.exec(path)
+    if (req.method === 'GET' && registryRoute) {
+      if (!can('view')) return deny()
+      const id = registryRoute[1]
+      if (!id) return send(res, 200, { helpers: await Promise.all(AGENTS.map(registryView)) })
+      const agent = byId(id)
+      return agent ? send(res, 200, await registryView(agent)) : send(res, 404, { error: 'Нет такого помощника.' })
+    }
     if (req.method === 'GET' && path === '/api/auth/failures') {
       if (!can('view') || (client !== 'claude' && client !== 'bridge')) return deny()
       return send(res, 200, { failures: registry.failures() })
@@ -2157,12 +2328,15 @@ const server = createServer(async (req, res) => {
       if (!await checkEmptyAction('jobs:cancel')) return
       const j = findVisibleJob(m[1])
       if (!j || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
-      if (refreshInboxJob(j, now(), setState)) save()
+      const refreshed = j.agent === 'chatgpt' ? refreshChatGPT(j, now(), false) : refreshInboxJob(j, now(), setState)
+      if (refreshed) save()
       if (j.workflow) return workflows.cancel(j.id) ? send(res, 200, jobForCaller(j))
         : send(res, 409, { error: 'Поручение завершено или отправка уже началась.' })
       if (j.status === 'queued' || j.status === 'running') {
+        const observation = claimedInbox(j)
         if (!setState(j, 'cancelled', { actor: client === 'ui' || client === 'bridge' ? 'owner' : client, reason: 'cancelled' }))
           return send(res, j.lifecycleBlocked ? 503 : 409, { error: j.lifecycleBlocked ?? 'Переход отклонён.' })
+        if (observation) recordResult(j, 'chatgpt', 'inbox', { kind: 'cancelled' }, observation)
         endRules(j, 'inbox', 'cancelled')
         delete j.inboxClaim
         j.finishedAt = now()
@@ -2210,6 +2384,7 @@ server.listen(SOCKET, () => {
 const stop = () => {
   if (shuttingDown) return
   shuttingDown = true
+  setTimeout(() => process.exit(0), 3000)
   for (const job of state.jobs) {
     const current = job.lifecycle ?? fromLegacy(job)
     if (job.status !== 'running' && !['CLAIMED', 'RUNNING'].includes(current.state)) continue
@@ -2218,12 +2393,20 @@ const stop = () => {
     }
   }
   for (const r of running.values()) {
+    r.finishImage?.({ kind: 'cancelled' })
+    delete r.finishImage
     try { r.child?.kill('SIGTERM') } catch (error) {
       log('Shutdown child kill failed', r.jobId, error.code ?? error.message)
     }
   }
-  server.close(() => process.exit(0))
-  setTimeout(() => process.exit(0), 3000)
+  const boundedFlush = outcomeStats && Promise.race([
+    new Promise(resolve => setTimeout(resolve, 250)),
+    outcomeStats.flush().catch(() => log('registry statistics snapshot could not be saved')),
+  ])
+  server.close(async () => {
+    await boundedFlush
+    process.exit(0)
+  })
 }
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)

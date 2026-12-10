@@ -155,6 +155,7 @@ export function createDot({ data, socket, receiver, token, origin, probe = false
     id: 'dot', title: 'Dot', role: 'executor',
     capabilities: ['text', 'long-research', 'monitoring', 'documentation', 'technical-analysis', 'reports'],
     delegation: ['research'],
+    registryMetadata: { type: 'webhook', categories: ['research'], tools: ['research.public'], security: ['public-only'] },
     callbackJobs: true,
     tools: async () => [{ id: 'research.public', effect: 'read', permission: 'allowed', priority: 0,
       description: 'Public web research, monitoring and reports.' }],

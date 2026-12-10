@@ -101,6 +101,10 @@ export const codex = {
   role: 'executor',
   capabilities: ['images', 'code'],
   delegation: ['images', 'code'],
+  registryMetadata: {
+    type: 'cli', categories: ['images', 'code', 'fix', 'test', 'review', 'research', 'diagnose', 'analyze', 'docs', 'text'],
+    tools: ['image-generation'], security: ['sandboxed'], unit: 'code-attempts', perDay: 40,
+  },
   /** Without asking Codex: is there a sign-in at all (a refused one puts it on hold in the hub). */
   canRun: () => existsSync(join(CODEX_HOME, 'auth.json')),
   async status() {
