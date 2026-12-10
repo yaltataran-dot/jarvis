@@ -32,6 +32,8 @@ import { createMailFiles } from './mailFiles.mjs'
 import { createHubRules, hasRuleFields, RulesBlocked } from './hubRules.mjs'
 import { createLifecycle, fromLegacy, LifecycleRefused, MAX_ATTEMPTS, STATES, TERMINAL, setState as transitionState } from './jobLifecycle.mjs'
 import { composeTool, createWorkflows, selectTool } from './workflows.mjs'
+import { createGraphRunner } from './graphRunner.mjs'
+import { markRunning, buildNodeTask } from './graph.mjs'
 import { hasScope, loadClients } from './clients.mjs'
 import { createDot, validProposals } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
@@ -106,13 +108,15 @@ const log = (...a) => console.log('[hub]', ...a)
 let shuttingDown = false
 
 /** @type {{jobs: any[], agents: Record<string, {hold: null | {kind: string, reason: string, at: string}}>, daily: Record<string, number>}} */
-let state = { jobs: [], agents: {}, daily: {} }
+let state = { jobs: [], agents: {}, daily: {}, graphs: [] }
 try {
   const snapshot = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
   const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
   if (!isRecord(snapshot) ||
       ('jobs' in snapshot && (!Array.isArray(snapshot.jobs) ||
         !snapshot.jobs.every(job => isRecord(job) && typeof job.id === 'string'))) ||
+      ('graphs' in snapshot && (!Array.isArray(snapshot.graphs) ||
+        !snapshot.graphs.every(graph => isRecord(graph) && Array.isArray(graph.nodes) && graph.nodes.every(isRecord)))) ||
       ['agents', 'daily', 'dailyCodeUtc', 'workflowWrites'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
     throw new Error('Invalid state snapshot')
   }
@@ -399,6 +403,22 @@ function stopCancelledJob(job) {
     slot.finishImage?.({ kind: 'cancelled' })
     slot.child?.kill('SIGTERM')
   }
+}
+
+function cancelQueuedJob(job, actor, reason) {
+  if (!['queued', 'running'].includes(job.status)) return { code: 409, error: 'Задача уже закончена.' }
+  const observation = claimedInbox(job)
+  if (!setState(job, 'cancelled', { actor, reason }))
+    return { code: job.lifecycleBlocked ? 503 : 409, error: job.lifecycleBlocked ?? 'Переход отклонён.' }
+  if (observation) recordResult(job, 'chatgpt', 'inbox', { kind: 'cancelled' }, observation)
+  endRules(job, 'inbox', 'cancelled')
+  delete job.inboxClaim
+  job.finishedAt = now()
+  delete job.dotClaim
+  for (const item of job.items) {
+    if (['queued', 'running'].includes(item.status)) item.status = 'cancelled'
+  }
+  try { save() } finally { stopCancelledJob(job) }
 }
 
 try {
@@ -1254,6 +1274,18 @@ async function pump() {
       const view = job.parent || job.type !== 'code' ? await agentView(a) : null
       if (shuttingDown) return
       if (job.status !== 'queued' || rulesBlocked(job)) continue
+      if (job.graph && job.type !== 'code') {
+        const { skipped } = routeTask(graphTextRouting(job.kind, [a.id], job.priority, job, job.task))
+        const reason = rules.canReadProject(job, job.by) ? skipped[0]?.reason : SKIP.noRights
+        if (reason) {
+          if (setState(job, 'failed', { reason })) {
+            job.items[0].status = 'failed'
+            job.finishedAt = now()
+            save()
+          }
+          continue
+        }
+      }
       try { rules.check(job, a.id) } catch (error) {
         if (!(error instanceof RulesBlocked)) throw error
         rulesBlocked(job, error.message)
@@ -1327,6 +1359,9 @@ async function pump() {
           log(`job ${job.id} ${job.status}`)
           const recent = new Set(state.jobs.slice(-KEEP_JOBS))
           const children = new Set(state.jobs.map(j => j.workflow?.child).filter(Boolean))
+          for (const graph of state.graphs) {
+            for (const node of graph.nodes) if (node.state === 'running') children.add(node.jobId)
+          }
           state.jobs = state.jobs.filter((j) => recent.has(j) || children.has(j.id) || (j.requestKey && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000) || busyJob(j)
             || (j.by === 'chatgpt-gateway' && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000)
             || j.status === 'waiting-confirmation' || (j.notify && !j.announcedAt))
@@ -1343,10 +1378,11 @@ async function pump() {
 
 /** A text task for GPT: the owner's words, plain text, at most TASK_MAX characters. */
 
-function createTextJob(a, { task, by, notify, research = false, parent, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
+function createTextJob(a, { task, by, notify, research = false, parent, graphNode, graphKind, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
   if (t.length < 3) return { error: 'Нужен текст задачи.', code: 400 }
-  if (t.length > TASK_MAX) return { error: `Задача длиннее ${TASK_MAX} знаков.`, code: 422 }
+  const maxTask = graphNode ? 40_000 : TASK_MAX
+  if (t.length > maxTask) return { error: `Задача длиннее ${maxTask} знаков.`, code: 422 }
   const hold = holdOf(a.id)
   const accessDenied = initialFailure && dotBackupDenied({ type: 'text', agent: a.id, task: t })
   if (hold && !initialBackup && !accessDenied) return { error: `${a.title} на паузе: ${hold.reason} ${hold.until ? `Снова доступен с ${hold.until}.` : 'Нужно снять паузу владельцу.'}`, code: 409 }
@@ -1359,6 +1395,7 @@ function createTextJob(a, { task, by, notify, research = false, parent, memoryRe
     agent: a.id,
     type: 'text',
     memoryAudience,
+    ...(graphNode ? { graph: { id: graphNode.graph.id, node: graphNode.id }, kind: graphKind, readOnly: true } : {}),
     ...(research ? { research: true } : {}),
     theme: t.slice(0, 300),
     task: t,
@@ -1389,8 +1426,16 @@ function createTextJob(a, { task, by, notify, research = false, parent, memoryRe
   }
   if (accessDenied) failDotBackup(job, now())
   else if (initialBackup) handOffText(job, initialBackup, now(), initialFailure ?? hold?.kind ?? 'down', hold?.reason ?? 'Выбранный исполнитель сейчас недоступен.', setState)
+  // Persist the node link and queued job together, before the pump can dispatch it.
+  if (graphNode && !markRunning(graphNode.graph, graphNode.id, job.id, now()))
+    return { code: 409, error: 'Узел уже запущен.' }
   state.jobs.push(job)
-  save()
+  try { save() } catch (error) {
+    // not persisted: nothing is launched, the node returns to pending
+    state.jobs.pop()
+    if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
+    throw error
+  }
   setImmediate(pump)
   return { job }
 }
@@ -1611,6 +1656,8 @@ async function runCode(job) {
       return agent.code({
         ...rulePrompt(delivery, codePrompt(job, files, agent), agent),
         work, last: join(dir, `last-${agent.id}.txt`), readOnly: job.readOnly, outFile: job.outFile,
+        // a graph node is a short read-only answer: a local model must not ramble for minutes
+        ...(job.graph ? { maxTokens: 700 } : {}),
       }, localRunContext(job, slot))
     }))
   const expired = executionExpired(job, slot)
@@ -1686,7 +1733,7 @@ function planCodeRoute(kind, { prefer, only, readOnly, priority = 1, project = '
 }
 
 /** A code task with its files staged in team-in/<inbox>/ (work/, manifest.json, task.md). */
-function createCodeJob(body, by = 'claude', queue = {}) {
+function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
   const kind = typeof body.kind === 'string' ? body.kind : 'code'
   if (!kindOrder(kind)) return { error: `Вид задачи: ${Object.keys(CODE_KINDS).join(', ')}.`, code: 400 }
   if (typeof body.inbox !== 'string' || !/^[0-9a-f]{24}$/.test(body.inbox)) return { error: 'Нужна папка задачи (inbox).', code: 400 }
@@ -1726,6 +1773,7 @@ function createCodeJob(body, by = 'claude', queue = {}) {
     task,
     order,
     route: { chosen: routed.chosen, promoted: routed.promoted, skipped: routed.skipped.slice(0, 64), at: now() },
+    ...(graphNode ? { graph: { id: graphNode.graph.id, node: graphNode.id } } : {}),
     tried: [],
     count: 1,
     status: 'queued',
@@ -1745,8 +1793,22 @@ function createCodeJob(body, by = 'claude', queue = {}) {
     rmSync(dir, { recursive: true, force: true })
     return { code: 503, error: lifecycleBlocked }
   }
+  // A graph node and its job are persisted together, before the pump can dispatch the job.
+  const undoStaging = () => {
+    try { renameSync(join(dir, 'work'), join(inbox, 'work')) } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+  if (graphNode && !markRunning(graphNode.graph, graphNode.id, job.id, now())) {
+    undoStaging()
+    return { code: 409, error: 'Узел уже запущен.' }
+  }
   state.jobs.push(job)
-  save()
+  try { save() } catch (error) {
+    state.jobs.pop()
+    if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
+    undoStaging()
+    throw error
+  }
   setImmediate(pump)
   rmSync(inbox, { recursive: true, force: true })
   return { job, helpers }
@@ -1759,10 +1821,152 @@ const send = (res, code, body, type = 'application/json') => {
 }
 
 // The socket is shared with the helpers. A caller name must be backed by a credential.
+const graphExecutors = ['gpt', 'qwen', 'dot', 'codex']
+
+function graphTextRouting(kind, order, priority, job, task) {
+  const unavailable = order.filter(id => byId(id)?.canRun?.() === false)
+  const routing = codeRouting(kind, order, priority, unavailable, job)
+  const views = routing.views.map(view => {
+    const id = view.descriptor.id
+    if (id === 'gpt' && (state.dailyText?.[today()] ?? 0) >= DAILY_TEXT)
+      return { ...view, limits: { ...view.limits, limitedCategories: [kind] } }
+    return view
+  })
+  return {
+    ...routing, views,
+    canReadProject: id => routing.canReadProject(id) && (id !== 'dot' || publicForDot(task)),
+  }
+}
+
+function launchGraphText(node, inputs, graph) {
+  const kind = node.kind === 'analysis' ? 'analyze' : node.kind
+  const queue = { project: graph.project, rulesProject: graph.project, priority: node.priority }
+  const task = buildNodeTask(node, inputs, randomBytes(6).toString('hex'))
+  if (!rules.canReadProject(queue, graph.owner)) return { error: SKIP.noRights }
+  // 'auto', gpt and dot answer as text jobs; an explicit qwen or codex takes read-only work as a code job (docs/analyze/review/research) with an empty snapshot.
+  if (['qwen', 'codex'].includes(node.executor)) {
+    const ckind = { text: 'docs', docs: 'docs', review: 'review', analyze: 'analyze', research: 'research' }[kind]
+    const inbox = randomBytes(12).toString('hex')
+    const idir = join(TEAM_IN, inbox)
+    try {
+      mkdirSync(join(idir, 'work'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(idir, 'task.md'), task.length >= 10 ? task : `${task}          `, { mode: 0o600 })
+      writeFileSync(join(idir, 'manifest.json'), JSON.stringify({ files: [] }), { mode: 0o600 })
+    } catch { return { error: 'inbox-error' } }
+    const explicit = { prefer: node.executor, only: [node.executor] }
+    let result
+    try {
+      result = createCodeJob({ kind: ckind, inbox, readOnly: true, project: graph.project, ...explicit }, graph.owner,
+        { project: graph.project, rulesProject: graph.project, priority: node.priority }, { graph, id: node.id })
+    } finally {
+      if (!result?.job) rmSync(idir, { recursive: true, force: true })
+    }
+    return result.job ? { jobId: result.job.id } : { error: String(result.error ?? result.code).slice(0, 150) }
+  }
+  const eligible = graphExecutors.filter(id => {
+    const agent = byId(id)
+    return agent?.run && agent.capabilities?.includes('text')
+  })
+  const order = node.executor === 'auto' ? [...new Set([...kindOrder(kind), ...eligible])].filter(id => eligible.includes(id))
+    : eligible.filter(id => id === node.executor)
+  const { chosen, skipped } = routeTask(graphTextRouting(kind, order, node.priority, queue, task))
+  if (!chosen) return { error: skipped.length ? skipped.map(s => `${s.id}:${s.reason}`).join(',').slice(0, 150) : `no-executor:${node.executor}` }
+  const agent = byId(chosen)
+  try {
+    if (rules.status().reason) return { error: 'rules-blocked' }
+    rules.check(queue, chosen)
+  } catch (error) {
+    if (!(error instanceof RulesBlocked)) throw error
+    return { error: 'rules-blocked' }
+  }
+  const result = createTextJob(agent, {
+    task, by: graph.owner, research: agent.callbackJobs === true, queue,
+    graphNode: { graph, id: node.id }, graphKind: kind,
+  })
+  return result.job ? { jobId: result.job.id } : { error: String(result.code) }
+}
+
+function graphJobView(id) {
+  const job = state.jobs.find(j => j.id === id)
+  if (!job) return null
+  const lifecycle = job.lifecycle ?? fromLegacy(job)
+  return {
+    final: TERMINAL.includes(lifecycle.state), ok: lifecycle.state === 'COMPLETED', queued: ['QUEUED', 'RETRY', 'PAUSED'].includes(lifecycle.state),
+    result: job.items[0]?.text, reason: lifecycle.reason ?? job.status,
+  }
+}
+
+const graphs = createGraphRunner({
+  state, save, now, launchText: launchGraphText, jobView: graphJobView, nudge: () => setImmediate(pump),
+  canReadProject: (job, id) => rules.canReadProject(job, id),
+  cancelJob(id) {
+    const job = state.jobs.find(j => j.id === id && j.graph)
+    if (job) cancelQueuedJob(job, 'owner', 'graph-cancelled')
+  },
+})
+graphs.recoverOnStart()
+
+function tickGraphs() {
+  if (shuttingDown) return
+  try { graphs.tick() } catch (error) {
+    log('graph tick failed', error.code ?? error.name)
+  }
+}
+
+function hasGraphFields(body) {
+  const pending = [body]
+  while (pending.length) {
+    const value = pending.pop()
+    if (!value || typeof value !== 'object') continue
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'graph' || key === 'parentGraph') return true
+      pending.push(child)
+    }
+  }
+  return false
+}
+
+async function handleGraphRequest(req, res, path, client, can, recheck, checkEmptyAction, deny) {
+  const scope = 'graphs:create'
+  if (!['claude', 'bridge'].includes(client) || !can(scope)) return deny()
+  const route = /^\/api\/graphs\/(g-[a-f0-9-]+)(\/cancel)?$/.exec(path)
+  if (req.method === 'GET') {
+    if (path === '/api/graphs') return send(res, 200, { graphs: graphs.list(client) })
+    const graph = route && !route[2] && graphs.get(route[1], client)
+    if (graph) return send(res, 200, graph)
+  }
+  if (req.method === 'POST' && path === '/api/graphs') {
+    const parts = []
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size > 32768) return send(res, 413, { error: 'Слишком длинный запрос.' })
+      parts.push(chunk)
+    }
+    if (!recheck(scope)) return deny()
+    let body
+    try { body = JSON.parse(Buffer.concat(parts).toString('utf8')) } catch {
+      return send(res, 400, { error: 'Нужен JSON.' })
+    }
+    if (hasRuleFields(body)) return send(res, 400, { error: 'Поля обязательных правил запрещены.' })
+    if (hasGraphFields(body)) return send(res, 400, { error: 'Поля связи с графом запрещены.' })
+    const { code, graph, error } = graphs.create(body, client)
+    return send(res, code, error ? { error } : graph)
+  }
+  if (req.method === 'POST' && route?.[2]) {
+    if (!await checkEmptyAction(scope)) return
+    if (graphs.get(route[1], client)) {
+      const graph = graphs.cancel(route[1])
+      return graph ? send(res, 200, graph) : send(res, 409, { error: 'Граф уже завершён.' })
+    }
+  }
+  return send(res, 404, { error: 'Нет такого графа.' })
+}
+
 const registry = loadClients(process.env.HUB_CLIENTS || './config-agents/clients.json')
 const legacyScopes = new Map([
-  ['bridge', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'agents:resume', 'workflows', 'notices', 'view']],
-  ['claude', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'view']],
+  ['bridge', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'agents:resume', 'workflows', 'graphs:create', 'notices', 'view']],
+  ['claude', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'graphs:create', 'view']],
   ['courier', ['deliveries', 'reference:write']],
 ])
 const legacyEnabled = process.env.HUB_LEGACY_TOKEN !== '0'
@@ -2278,6 +2482,9 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': statSync(f).size, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       return createReadStream(f).pipe(res)
     }
+    if (path === '/api/graphs' || path.startsWith('/api/graphs/')) {
+      return await handleGraphRequest(req, res, path, client, can, recheck, checkEmptyAction, deny)
+    }
     if (req.method === 'POST' && path === '/api/jobs') {
       const gateway = client === 'chatgpt-gateway'
       if (gateway ? !can('jobs:research') : !can('jobs:create') && !can('jobs:code')) return deny()
@@ -2289,13 +2496,18 @@ const server = createServer(async (req, res) => {
         parts.push(c)
       }
       let body
+      let graphFields = false
       try {
-        body = JSON.parse(Buffer.concat(parts).toString('utf8'))
+        body = JSON.parse(Buffer.concat(parts).toString('utf8'), (key, value) => {
+          if (key === 'graph' || key === 'parentGraph') graphFields = true
+          return value
+        })
       } catch {
         return send(res, 400, { error: 'Нужен JSON.' })
       }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'Нужен JSON.' })
       if (hasRuleFields(body)) return gateway ? deny() : send(res, 400, { error: 'Поля обязательных правил запрещены.' })
+      if (graphFields) return gateway ? deny() : send(res, 400, { error: 'Поля связи с графом запрещены.' })
       const requestFields = () => {
         if (body.requestKey !== undefined && (typeof body.requestKey !== 'string' || !/^[A-Za-z0-9._-]{1,100}$/.test(body.requestKey))) return null
         if (body.project !== undefined && !['tech', 'helpers', 'jarvis', 'yug-transfer'].includes(body.project)) return null
@@ -2447,20 +2659,8 @@ const server = createServer(async (req, res) => {
       if (refreshed) save()
       if (j.workflow) return workflows.cancel(j.id) ? send(res, 200, jobForCaller(j))
         : send(res, 409, { error: 'Поручение завершено или отправка уже началась.' })
-      if (j.status === 'queued' || j.status === 'running') {
-        const observation = claimedInbox(j)
-        if (!setState(j, 'cancelled', { actor: client === 'ui' || client === 'bridge' ? 'owner' : client, reason: 'cancelled' }))
-          return send(res, j.lifecycleBlocked ? 503 : 409, { error: j.lifecycleBlocked ?? 'Переход отклонён.' })
-        if (observation) recordResult(j, 'chatgpt', 'inbox', { kind: 'cancelled' }, observation)
-        endRules(j, 'inbox', 'cancelled')
-        delete j.inboxClaim
-        j.finishedAt = now()
-        delete j.dotClaim
-        for (const i of j.items) {
-          if (['queued', 'running'].includes(i.status)) i.status = 'cancelled'
-        }
-        try { save() } finally { stopCancelledJob(j) }
-      } else return send(res, 409, { error: 'Задача уже закончена.' })
+      const result = cancelQueuedJob(j, client === 'ui' || client === 'bridge' ? 'owner' : client, 'cancelled')
+      if (result) return send(res, result.code, { error: result.error })
       return send(res, 200, jobForCaller(j))
     }
     m = /^\/api\/agents\/([a-z0-9-]+)\/clear$/.exec(path)
@@ -2495,6 +2695,8 @@ server.listen(SOCKET, () => {
   setInterval(pump, 60_000).unref()
   setInterval(workflows.tick, 2000).unref()
   setImmediate(workflows.tick)
+  setInterval(tickGraphs, 2000).unref()
+  setImmediate(tickGraphs)
 })
 const stop = () => {
   if (shuttingDown) return

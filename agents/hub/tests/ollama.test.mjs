@@ -66,7 +66,7 @@ test('inlines text files, skips binaries and excluded directories, and truncates
   assert.equal(url, '/api/chat')
   const { messages, ...options } = body
   assert.deepEqual(options, {
-    model, stream: false, think: true, keep_alive: '10m',
+    model, stream: true, think: true, keep_alive: '10m',
     options: { num_ctx: 8192, num_predict: 3072, num_thread: 3, temperature: 0.3 },
   })
   assert.equal(messages[0].role, 'system')
@@ -145,4 +145,74 @@ test('times out when the server never answers', async (t) => {
   assert.equal(request()?.url, '/api/chat')
   assert.equal(result.ok, false)
   assert.equal(result.kind, 'timeout')
+})
+
+const line = (o) => JSON.stringify(o) + '\n'
+
+test('a streamed answer is joined into the text with its usage', async (t) => {
+  const { agent, work } = await fixture(t, (res) => {
+    res.write(line({ message: { role: 'assistant', content: 'При' } }))
+    res.write(line({ message: { role: 'assistant', content: 'вет' } }))
+    res.end(line({ done: true, message: { role: 'assistant', content: '' }, prompt_eval_count: 5, eval_count: 4, eval_duration: 2e9, load_duration: 1e9 }))
+  })
+  const result = await agent.code({ work, prompt: 'Task' })
+  assert.equal(result.ok, true)
+  assert.equal(result.text, 'Привет')
+  assert.equal(result.usage.outputTokens, 4)
+})
+
+test('a stalled stream reloads the model and the task is retried once', async (t) => {
+  let chats = 0
+  const urls = []
+  const { agent, work } = await fixture(t, (res) => {
+    urls.push(res.req.url)
+    if (res.req.url === '/api/generate') return res.end('{}')
+    if (++chats === 1) { res.write(line({ message: { role: 'assistant', content: 'за' } })); return } // then silence
+    res.end(line({ done: true, message: { role: 'assistant', content: 'готово' } }))
+  }, { stallSeconds: 0.3 })
+  const result = await agent.code({ work, prompt: 'Task', timeoutMs: 20000 })
+  assert.equal(result.ok, true)
+  assert.equal(result.text, 'готово')
+  assert.deepEqual(urls, ['/api/chat', '/api/generate', '/api/chat'])
+})
+
+test('two stalls in a row end as a timeout, not a wait for the whole limit', async (t) => {
+  const started = Date.now()
+  const { agent, work } = await fixture(t, (res) => {
+    if (res.req.url === '/api/generate') return res.end('{}')
+    res.write(line({ message: { role: 'assistant', content: 'x' } }))
+  }, { stallSeconds: 0.3 })
+  const result = await agent.code({ work, prompt: 'Task', timeoutMs: 60000 })
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'timeout')
+  assert.ok(Date.now() - started < 8000)
+})
+
+test('a stream that ends without done is an error, not a short answer', async (t) => {
+  const { agent, work } = await fixture(t, (res) => res.end(line({ done: false, message: { role: 'assistant', content: 'обрыв' } })))
+  const result = await agent.code({ work, prompt: 'Task' })
+  assert.equal(result.ok, false)
+  assert.match(result.error, /оборван/)
+})
+
+test('a cancel that arrives while the model is reloaded is not retried', async (t) => {
+  let chats = 0
+  let killer
+  const { agent, work } = await fixture(t, (res) => {
+    if (res.req.url === '/api/generate') { setTimeout(() => { killer?.(); res.end('{}') }, 100); return }
+    chats++
+    res.write(line({ message: { role: 'assistant', content: 'x' } }))
+  }, { stallSeconds: 0.3 })
+  const result = await agent.code({ work, prompt: 'Task', timeoutMs: 20000 }, { onChild: (c) => { killer = c.kill } })
+  assert.equal(result.ok, false)
+  assert.equal(chats, 1)
+})
+
+test('a short-answer task caps the generation and discourages repeats', async (t) => {
+  const { agent, work, request } = await fixture(t, (res) => res.end(line({ done: true, message: { role: 'assistant', content: 'ok' } })))
+  await agent.code({ work, prompt: 'Task', maxTokens: 700 })
+  assert.equal(request().body.options.num_predict, 700)
+  assert.equal(request().body.options.repeat_penalty, 1.15)
+  await agent.code({ work, prompt: 'Task' })
+  assert.equal(request().body.options.repeat_penalty, undefined)
 })
