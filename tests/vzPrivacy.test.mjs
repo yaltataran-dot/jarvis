@@ -1,5 +1,8 @@
 import { createToolBadge } from '../bridge/toolBadge.mjs'
 import { test } from 'node:test'
+import { createRequire as __cr } from 'node:module'
+// Two tests below load the browser adapter, which needs playwright-core (npm ci in browser/); without it they are skipped, not failed.
+const skipNoBrowser = (() => { try { __cr(new URL('../browser/package.json', import.meta.url))('playwright-core'); return false } catch { return 'needs playwright-core (run npm ci in browser/)' } })()
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -103,7 +106,7 @@ ${col('Другое', [el('Номер заказа', `№${no}`), el('Комме
 const browser = (pages) => ({ read: async (p) => pages[p] ?? { state: 'login_required', html: '' } })
 const ON = { JARVIS_VZ_BROWSER: '1' }
 
-test('the browser adapter: names for the question at hand, no phone (not even its tail), no token; an error carries nothing', async () => {
+test('the browser adapter: names for the question at hand, no phone (not even its tail), no token; an error carries nothing', { skip: skipNoBrowser }, async () => {
   const { createBrowserOrch } = await import('../browser/orchAdapter.mjs')
   const { vzDetail } = await import('../bridge/vseZakazyOrch.mjs')
   const orch = createBrowserOrch({ browser: browser({ '/?p=5': { state: 'ok', html: card('5') } }), env: ON, now: () => Date.parse('2026-10-28T15:00:00Z') })
@@ -123,7 +126,7 @@ test('the browser adapter: names for the question at hand, no phone (not even it
   assert.deepEqual(found(JSON.stringify(boom)), [])
 })
 
-test('vz_sources says what the page really gives: driver, client, payment — no phone, no created/taken dates', async () => {
+test('vz_sources says what the page really gives: driver, client, payment — no phone, no created/taken dates', { skip: skipNoBrowser }, async () => {
   const { composeOrch, createBrowserOrch } = await import('../browser/orchAdapter.mjs')
   const { vzSources } = await import('../bridge/vseZakazyOrch.mjs')
   const panel = { call: async (m, p) => (p.startsWith('/vz/orders') ? { ok: true, status: 200, body: { orders: [{ id: '1' }], total: 1 } } : { ok: true, status: 200, body: { updatedAt: 'x' } }) }

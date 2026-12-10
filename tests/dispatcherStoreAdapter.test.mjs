@@ -1,4 +1,5 @@
-import { test } from 'node:test'
+import { test as baseTest } from 'node:test'
+import { existsSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -15,7 +16,10 @@ import { isVzPersonalTurn, vzTurnKeep } from '../bridge/vzPrivacy.mjs'
  * the Yug-Transfer repository's own store module and read by its query module. No model, no network, no panel.
  */
 const REPO = process.env.JARVIS_DISPATCHER_REPO || './data/dispatcher-fixture'
-const { openStore } = await import(pathToFileURL(join(REPO, 'server/dispatcher/store.mjs')).href)
+// The store module belongs to the Yug-Transfer repository (JARVIS_DISPATCHER_REPO); without it these tests are skipped, not failed.
+const haveRepo = existsSync(join(REPO, 'server/dispatcher/store.mjs'))
+const test = haveRepo ? baseTest : (name, ...rest) => baseTest(name, { skip: 'needs the dispatcher repository (JARVIS_DISPATCHER_REPO)' }, () => {})
+const { openStore } = haveRepo ? await import(pathToFileURL(join(REPO, 'server/dispatcher/store.mjs')).href) : {}
 const QUERY = join(REPO, 'server/dispatcher/query.mjs')
 
 const SECRET = 'zQ9xSecretValue7783'
