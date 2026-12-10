@@ -393,11 +393,16 @@ test('[SIMULATED HTTP] job list, detail, wait and notices enforce graph project 
   const ordinary = { id: 'j-20261210-000004', project: 'tech', status: 'done' }
   const state = { jobs: [ordinary, graph, plan, notice] }
   const rules = { canReadProject: (job, client) => job.project === 'tech' && client === 'claude' }
-  const get = runInNewContext('(async (client, path, url) => {' +
+  const get = runInNewContext(section('const RESPONDED_MS', 'function registryCounters(') +
+    '(async (client, path, url) => {' +
     section('    const canReadJobs =', '    const recheck =') +
-    section("    if (req.method === 'GET' && path === '/api/jobs')", '    // -- the brand style reference:') +
+    section("    if (req.method === 'GET' && path === '/api/agents')", '    const registryRoute =') +
+    section('    const historyPath =', '    // -- the brand style reference:') +
     '})', { state, rules, can: () => true, send, deny, publicJob: job => ({ id: job.id }),
-      busyJob: () => false, req: { method: 'GET' }, res: null, mutating: false })
+      busyJob: () => false, req: { method: 'GET' }, res: null, mutating: false,
+      lifecycle: { history: () => [] }, COORDINATOR_LIMIT: 10,
+      AGENTS: [{ id: 'dot', status: async () => ({}) }], running: new Map([['dot', { jobId: graph.id }]]),
+      DAILY_CODE: {}, toolRunning: new Set(), holdOf: () => null, statusOf: (_a, _st, { busy }) => busy ? 'busy' : 'ready' })
   const call = (client, path) => {
     const url = new URL(path, 'http://hub')
     return get(client, url.pathname, url)
@@ -409,6 +414,34 @@ test('[SIMULATED HTTP] job list, detail, wait and notices enforce graph project 
   }
   assert.equal((await call('bridge', '/api/jobs?pending=announce')).data.jobs.length, 0)
   assert.equal((await call('claude', `/api/jobs/${graph.id}`)).data.id, graph.id)
+
+  rules.canReadProject = () => true
+  rules.status = () => ({})
+  graph.by = plan.by = 'bridge'
+  graph.agent = plan.agent = 'dot'
+  graph.finishedAt = now()
+  plan.status = 'queued'
+  const own = { ...graph, id: 'j-20261210-000005', by: 'claude', finishedAt: undefined }
+  state.jobs.push(own)
+  for (const [client, job] of [['claude', graph], ['claude', plan], ['bridge', notice]]) {
+    for (const suffix of ['', '/wait', '/history']) {
+      assert.deepEqual(await call(client, `/api/jobs/${job.id}${suffix}`),
+        await call(client, `/api/jobs/j-20261210-ffffff${suffix}`))
+    }
+    assert.ok(!(await call(client, '/api/jobs')).data.jobs.some(row => row.id === job.id))
+  }
+  assert.equal((await call('bridge', '/api/jobs?pending=announce')).data.jobs.length, 0)
+  assert.equal((await call('claude', `/api/jobs/${own.id}/wait`)).data.id, own.id)
+  assert.equal((await call('bridge', `/api/jobs/${plan.id}`)).data.id, plan.id)
+  const [foreignView] = (await call('claude', '/api/agents')).data.agents
+  const [ownerView] = (await call('bridge', '/api/agents')).data.agents
+  assert.equal(foreignView.runningJob, null)
+  assert.equal(foreignView.queued, 0)
+  assert.equal(foreignView.busy, false)
+  assert.equal(foreignView.lastRun, null)
+  assert.equal(ownerView.runningJob, graph.id)
+  assert.equal(ownerView.queued, 1)
+  assert.equal(ownerView.lastRun.jobId, graph.id)
 })
 
 test('[SIMULATED] pump cancels graph code jobs after the owner loses access and dependencies cascade', async () => {

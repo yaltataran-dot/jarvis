@@ -18,6 +18,7 @@ function fixture(state = {}, overrides = {}) {
   const cancelled = []
   const denied = new Set()
   const facts = { ready: true, canRead: true, remaining: 30 }
+  const rules = { mode: 'required', seq: 1 }
   let clock = Date.parse('2026-12-10T12:00:00Z')
   let nudges = 0
   let failSave = false
@@ -32,7 +33,7 @@ function fixture(state = {}, overrides = {}) {
   const runner = createPlanRunner({
     state, now, save, graphs, canReadProject,
     // like the hub's planContext: attempts promised to OTHER checked plans are already subtracted from `remaining`
-    context: (project, planId) => ({ project, reserve: 8, executors: { gpt: { ...facts, remaining: facts.remaining === null ? null : facts.remaining - state.plans.filter(p => p.id !== planId && p.status === 'checked').reduce((n, p) => n + (p.cost?.gpt ?? 0), 0) } } }),
+    context: (project, planId) => ({ project, reserve: 8, rules, executors: { gpt: { ...facts, remaining: facts.remaining === null ? null : facts.remaining - state.plans.filter(p => p.id !== planId && p.status === 'checked').reduce((n, p) => n + (p.cost?.gpt ?? 0), 0) } } }),
     launchProposal(plan, refine) {
       launches.push({ id: plan.id, refine })
       const jobId = `j-${launches.length}`
@@ -49,7 +50,7 @@ function fixture(state = {}, overrides = {}) {
     runner.tick()
   }
   return {
-    ...runner, state, jobs, launches, snapshots, graphs, cancelled, denied, facts, finish,
+    ...runner, state, jobs, launches, snapshots, graphs, cancelled, denied, facts, rules, finish,
     advance: ms => { clock += ms }, nudges: () => nudges,
     failSave: value => { failSave = value },
   }
@@ -80,14 +81,20 @@ test('[SIMULATED] a checked proposal requires approval and the graph and approva
   f.finish()
   const checked = f.get(plan.id, 'claude')
   assert.equal(checked.status, 'checked')
+  assert.deepEqual(checked.rules, { mode: 'required', seq: 1 })
   assert.equal(checked.nodes[0].state, 'pending')
   assert.deepEqual(checked.cost, { gpt: 2 })
   assert.match(checked.fingerprint, /^[a-f0-9]{64}$/)
   assert.equal(f.state.graphs.length, 0)
-  assert.equal(f.approve(plan.id, 'bridge').code, 404)
+  assert.equal(f.approve(plan.id, 'bridge').code, 410)
+  assert.deepEqual(f.approve(plan.id, 'bridge'), f.approve('p-0', 'bridge'))
   const snapshots = f.snapshots.length
+  f.rules.seq = 2
   const { code, graph } = f.approve(plan.id, 'claude')
   assert.equal(code, 201)
+  assert.deepEqual(f.get(plan.id, 'claude').rules, { mode: 'required', seq: 2 })
+  assert.equal(f.get(plan.id, 'claude').fingerprint, checked.fingerprint)
+  assert.deepEqual(f.snapshots.at(-1).plans[0].rules, { mode: 'required', seq: 2 })
   assert.equal(f.snapshots.length, snapshots + 1)
   assert.equal(f.snapshots.at(-1).plans[0].graphId, graph.id)
   assert.equal(f.snapshots.at(-1).graphs[0].id, graph.id)
@@ -201,13 +208,17 @@ test('[SIMULATED] approval rejects a changed fingerprint or revoked creator righ
   const { plan } = f.create(body(), 'claude')
   f.finish()
   f.state.plans[0].proposalText = proposal({ goal: 'Другая цель.' })
+  f.rules.seq = 2
   assert.deepEqual(f.approve(plan.id, 'claude').plan.violations, ['fingerprint-changed'])
+  assert.deepEqual(f.get(plan.id, 'claude').rules, { mode: 'required', seq: 2 })
   const second = f.create(body('second'), 'claude').plan
   f.finish()
   f.denied.add('claude')
+  f.rules.seq = 3
   assert.equal(f.approve(second.id, 'claude').code, 403)
   assert.equal(f.get(second.id, 'claude'), null)
   assert.deepEqual(f.state.plans[1].violations, ['no-project-rights'])
+  assert.deepEqual(f.state.plans[1].rules, { mode: 'required', seq: 3 })
   assert.equal(f.state.graphs.length, 0)
 })
 
@@ -220,6 +231,7 @@ test('[SIMULATED] violations trigger at most one refinement and the preview and 
   f.tick()
   const rejected = f.get(plan.id, 'claude')
   assert.equal(rejected.status, 'rejected')
+  assert.deepEqual(rejected.rules, { mode: 'required', seq: 1 })
   assert.deepEqual(rejected.violations, ['too-long'])
   assert.equal(rejected.preview.length, 300)
   assert.equal(f.state.plans[0].proposalText.length, PLAN_LIMITS.maxProposalChars)
@@ -234,14 +246,18 @@ test('[SIMULATED] checked plans can be cancelled or expire at the deadline', () 
   const first = f.create(body(), 'claude').plan
   assert.equal(f.cancel(first.id), false)
   f.finish()
+  f.rules.seq = 2
   assert.equal(f.cancel(first.id).status, 'cancelled')
+  assert.deepEqual(f.snapshots.at(-1).plans[0].rules, { mode: 'required', seq: 2 })
   assert.equal(f.cancel(first.id), false)
   assert.equal(f.approve(first.id, 'claude').code, 409)
   const second = f.create(body('second'), 'claude').plan
   f.finish()
+  f.rules.seq = 3
   f.advance(PLAN_LIMITS.ttlMs)
   assert.equal(f.approve(second.id, 'claude').code, 409)
   assert.equal(f.get(second.id, 'claude').status, 'expired')
+  assert.deepEqual(f.get(second.id, 'claude').rules, { mode: 'required', seq: 3 })
   assert.equal(f.state.graphs.length, 0)
 })
 
@@ -250,19 +266,25 @@ test('[SIMULATED] proposal failures, startup recovery and watchdog never relaunc
   const lost = f.create(body(), 'claude').plan
   f.jobs.clear()
   const live = f.create(body('live'), 'claude').plan
+  f.rules.seq = 2
   f.recoverOnStart()
   assert.deepEqual(f.get(lost.id, 'claude').violations, ['unknown-outcome'])
+  assert.deepEqual(f.get(lost.id, 'claude').rules, { mode: 'required', seq: 2 })
   assert.equal(f.get(live.id, 'claude').status, 'proposing')
   f.tick()
   assert.equal(f.nudges(), 1)
   f.advance(30 * 60_000)
+  f.rules.seq = 3
   f.tick()
   assert.deepEqual(f.get(live.id, 'claude').violations, ['proposal-timeout'])
+  assert.deepEqual(f.get(live.id, 'claude').rules, { mode: 'required', seq: 3 })
   assert.deepEqual(f.cancelled, ['j-2'])
   const failed = f.create(body('failed'), 'claude').plan
   f.jobs.set('j-3', { final: true, ok: false })
+  f.rules.seq = 4
   f.tick()
   assert.deepEqual(f.get(failed.id, 'claude').violations, ['proposal-failed'])
+  assert.deepEqual(f.get(failed.id, 'claude').rules, { mode: 'required', seq: 4 })
   assert.equal(f.launches.length, 3)
 })
 
@@ -271,7 +293,31 @@ test('[SIMULATED] finished plan history is bounded and pruned keys cannot launch
   for (let i = 0; i < 101; i++) assert.equal(f.create(body(`k${i}`), 'claude').code, 201)
   assert.equal(f.state.plans.length, 100)
   assert.equal(f.list('claude').length, 50)
+  assert.deepEqual(f.snapshots.at(-1).plans.at(-1).violations, ['proposal-failed'])
+  assert.deepEqual(f.snapshots.at(-1).plans.at(-1).rules, { mode: 'required', seq: 1 })
   assert.equal(f.create(body('k0'), 'claude').code, 409)
+})
+
+test('[SIMULATED] blocking rules reject both a fresh check and approval', () => {
+  const f = fixture()
+  const first = f.create(body(), 'claude').plan
+  f.rules.reason = 'unavailable'
+  f.finish()
+  assert.deepEqual(f.get(first.id, 'claude').violations, ['rules-blocked'])
+  assert.equal(f.get(first.id, 'claude').status, 'rejected')
+  assert.equal(f.launches.length, 1)
+
+  delete f.rules.reason
+  const second = f.create(body('second'), 'claude').plan
+  f.finish()
+  assert.equal(f.get(second.id, 'claude').status, 'checked')
+  f.rules.reason = 'unavailable'
+  f.rules.seq = 2
+  const result = f.approve(second.id, 'claude')
+  assert.equal(result.code, 409)
+  assert.deepEqual(result.plan.violations, ['rules-blocked'])
+  assert.deepEqual(result.plan.rules, { mode: 'required', seq: 2 })
+  assert.equal(f.state.graphs.length, 0)
 })
 
 test('[SIMULATED] proposal jobs and graph nodes cannot create plans or graphs', () => {
@@ -310,7 +356,8 @@ test('[SIMULATED HTTP] plan routes enforce authorization, record ownership, limi
   )
   const call = (method, client, value, path = '/api/plans', scopes = legacyScopes.get(client), rechecked = true, caller = {}) => {
     const can = scope => scopes?.includes(scope)
-    return dispatch(request(method, value), path, client, can, scope => rechecked && can(scope), deny, caller)
+    return dispatch(request(method, value), path, client, can,
+      scope => can(scope) && (typeof rechecked === 'function' ? rechecked(scope) : rechecked), deny, caller)
   }
   for (const client of ['ui', 'dot-gateway', 'chatgpt-gateway', 'courier', 'job-1'])
     assert.equal((await call('POST', client, body(), '/api/plans', ['plans:create'])).status, 403)
@@ -331,8 +378,11 @@ test('[SIMULATED HTTP] plan routes enforce authorization, record ownership, limi
   assert.match((await call('GET', 'claude', undefined, path)).data.preview, /nodes/)
   assert.equal((await call('GET', 'bridge', undefined, path)).status, 404)
   assert.equal((await call('GET', 'bridge')).data.plans.length, 0)
-  assert.equal((await call('POST', 'bridge', undefined, path + '/approve')).status, 404)
+  assert.equal((await call('POST', 'bridge', undefined, path + '/approve')).status, 410)
   assert.equal((await call('POST', 'bridge', undefined, path + '/cancel')).status, 404)
+  for (const [method, suffix] of [['GET', ''], ['POST', '/approve'], ['POST', '/cancel']])
+    assert.deepEqual(await call(method, 'bridge', undefined, path + suffix),
+      await call(method, 'bridge', undefined, '/api/plans/p-0' + suffix))
   assert.equal((await call('POST', 'claude', 'x'.repeat(16384), path + '/cancel')).status, 413)
   assert.equal((await call('POST', 'claude', { graph: null }, path + '/approve')).status, 400)
   assert.equal((await call('POST', 'claude', body())).status, 200)
@@ -340,7 +390,22 @@ test('[SIMULATED HTTP] plan routes enforce authorization, record ownership, limi
   for (let i = 1; i < PLAN_LIMITS.maxPending; i++)
     assert.equal((await call('POST', 'bridge', body(`k${i}`))).status, 201)
   assert.equal((await call('POST', 'bridge', body('extra'))).status, 429)
-  const approved = await call('POST', 'claude', undefined, path + '/approve')
+  const approvePath = path + '/approve'
+  const planScope = ['plans:create']
+  const graphScopes = [...planScope, 'graphs:create']
+  assert.equal((await call('POST', 'claude', undefined, approvePath, planScope)).status, 403)
+  assert.equal((await call('POST', 'claude', undefined, approvePath, graphScopes, scope => scope !== 'graphs:create')).status, 403)
+  const stored = f.state.plans[0]
+  const executor = stored.nodes[0].executor
+  for (const codeExecutor of ['qwen', 'codex']) {
+    stored.nodes[0].executor = codeExecutor
+    assert.equal((await call('POST', 'claude', undefined, approvePath, graphScopes)).status, 403)
+    assert.equal((await call('POST', 'claude', undefined, approvePath, undefined, scope => scope !== 'jobs:code')).status, 403)
+  }
+  stored.nodes[0].executor = executor
+  assert.equal(f.state.graphs.length, 0)
+  assert.equal(stored.status, 'checked')
+  const approved = await call('POST', 'claude', undefined, path + '/approve', graphScopes)
   assert.equal(approved.status, 201)
   assert.equal((await call('POST', 'claude', {}, path + '/approve')).data.graph.id, approved.data.graph.id)
   assert.equal((await call('POST', 'claude', {}, path + '/cancel')).status, 409)
@@ -366,6 +431,7 @@ test('[SIMULATED adapters] proposer uses the registry catalogue and saves a read
     dot: { id: 'dot', role: 'Закрытый проект', kinds: ['research'], run() {} },
   }
   let remaining = 12
+  let reason
   const adapter = runInNewContext(
     section('function localRunContext(', 'function writeAnswer(') +
     section('function createTextJob(', 'function createJob(') +
@@ -373,7 +439,7 @@ test('[SIMULATED adapters] proposer uses the registry catalogue and saves a read
       state, save: () => snapshots.push(structuredClone(state)), now: () => new Date().toISOString(),
       byId: id => agents[id], kindOrder: () => ['codex'], graphExecutors: ['gpt', 'qwen', 'dot', 'codex'], CODE_RESERVE: 8, PLAN_LIMITS,
       DAILY_UNIT: { text: 'text-tasks', code: 'code-attempts' }, DAILY_TEXT: 30, today: () => 'today',
-      rules: { canReadProject: (_job, id) => id !== 'dot', status: () => ({}), check() {} },
+      rules: { canReadProject: (_job, id) => id !== 'dot', status: () => ({ mode: 'required', seq: 7, reason }), check() {} },
       routingView: agent => ({
         descriptor: { categories: agent.kinds, execution: { mode: 'auto' } },
         hold: null, status: 'ready', limits: { daily: [{ unit: 'text-tasks', remaining }] },
@@ -397,6 +463,8 @@ test('[SIMULATED adapters] proposer uses the registry catalogue and saves a read
   assert.match(job.task, /gpt — Текст, текст, анализ; codex — Ревью, ревью/)
   assert.doesNotMatch(job.task, /Закрытый проект/)
   assert.equal(adapter.planContext('tech', plan.id).executors.gpt.remaining, 12)
+  assert.equal(adapter.planContext('tech', plan.id).rules.mode, 'required')
+  assert.equal(adapter.planContext('tech', plan.id).rules.seq, 7)
   state.plans.push({ id: 'p-456', status: 'checked', checkedAt: new Date().toISOString(), cost: { gpt: 2 } })
   assert.equal(adapter.planContext('tech', plan.id).executors.gpt.remaining, 10)
 
@@ -407,4 +475,17 @@ test('[SIMULATED adapters] proposer uses the registry catalogue and saves a read
   assert.equal(adapter.launchPlanProposal(next).error, 'proposal-failed')
   assert.equal(next.jobId, null)
   assert.equal(state.jobs.length, 1)
+
+  remaining = 9
+  for (const status of ['queued', 'running']) {
+    state.jobs[0].status = status
+    assert.equal(adapter.launchPlanProposal(next).error, 'proposal-failed')
+    assert.equal(next.jobId, null)
+    assert.equal(state.jobs.length, 1)
+  }
+  state.jobs[0].status = 'done'
+  assert.ok(adapter.launchPlanProposal(next).jobId)
+  assert.equal(state.jobs.length, 2)
+  reason = 'unavailable'
+  assert.ok(Object.values(adapter.planContext('tech', next.id).executors).every(executor => !executor.ready))
 })

@@ -13,6 +13,7 @@ function view(plan) {
   const { id, project, goal, status, createdAt, checkedAt, graphId, violations, proposals, proposalText } = plan
   return structuredClone({
     id, project, goal, status, createdAt, checkedAt, graphId, violations, proposals,
+    ...(plan.rules !== undefined ? { rules: plan.rules } : {}),
     ...(proposalText !== undefined ? { preview: proposalText.slice(0, 300) } : {}),
     ...(['checked', 'approved'].includes(status) ? { nodes: plan.nodes, cost: plan.cost, fingerprint: plan.fingerprint } : {}),
   })
@@ -46,17 +47,18 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     try { save() } catch (error) { undo(); throw error }
   }
 
-  const reject = (plan, ...violations) => store(plan, { status: 'rejected', violations })
+  const reject = (plan, violations, rules = decisionContext(plan).rules) =>
+    store(plan, { status: 'rejected', violations, rules })
 
-  function launch(plan, refine, proposalText) {
+  function launch(plan, refine, proposalText, rules = decisionContext(plan).rules) {
     // The hub launch attaches the job to this record before its save. A stub may return only the id.
-    const fields = { proposals: plan.proposals + 1, jobId: null, proposalStartedAt: now() }
+    const fields = { proposals: plan.proposals + 1, jobId: null, proposalStartedAt: now(), rules }
     if (proposalText !== undefined) Object.assign(fields, { proposalText, violations: refine.map(v => v.code) })
     const undo = update(plan, fields)
     launching.add(plan.id)
     try {
       const job = attempt(() => launchProposal(plan, refine), null)
-      if (!job?.jobId) reject(plan, 'proposal-failed')
+      if (!job?.jobId) reject(plan, ['proposal-failed'], rules)
       else if (plan.jobId !== job.jobId) store(plan, { jobId: job.jobId })
     } catch (error) {
       undo()
@@ -108,10 +110,14 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     return { code: 201, plan: view(plan) }
   }
 
-  function validate(text, plan) {
+  function decisionContext(plan) {
+    const { rules, ...ctx } = context(plan.project, plan.id)
+    return { ctx, blocked: Boolean(rules?.reason), rules: rules && { mode: rules.mode, seq: rules.seq } }
+  }
+
+  function validate(text, ctx) {
     const parsed = parsePlan(text)
     if (!parsed.ok) return parsed
-    const ctx = context(plan.project, plan.id)
     // other waiting plans' and running plan graphs' attempts are already subtracted from ctx.executors[*].remaining by context()
     const result = checkPlan(parsed.plan, ctx)
     if (!result.ok) return result
@@ -124,7 +130,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
 
   function expire(plan) {
     if (plan.status === 'checked' && Date.parse(now()) - Date.parse(plan.checkedAt) >= PLAN_LIMITS.ttlMs)
-      store(plan, { status: 'expired' })
+      store(plan, { status: 'expired', rules: decisionContext(plan).rules })
   }
 
   function tick() {
@@ -135,25 +141,27 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
         expire(plan)
         if (plan.status !== 'proposing' || launching.has(plan.id)) continue
         const job = plan.jobId && attempt(() => jobView(plan.jobId), null)
-        if (!job || (job.final && !job.ok)) reject(plan, 'proposal-failed')
+        if (!job || (job.final && !job.ok)) reject(plan, ['proposal-failed'])
         else if (!job.final) {
           if (Date.parse(now()) - Date.parse(plan.proposalStartedAt) >= PROPOSAL_MAX_MS) {
-            reject(plan, 'proposal-timeout')
+            reject(plan, ['proposal-timeout'])
             attempt(() => cancelJob(plan.jobId))
           } else if (job.queued) attempt(nudge)
         } else {
           const text = typeof job.result === 'string' ? job.result.trim() : ''
           const proposalText = text.slice(0, PLAN_LIMITS.maxProposalChars)
-          const result = text.length > PLAN_LIMITS.maxProposalChars
+          const { ctx, blocked, rules } = decisionContext(plan)
+          const result = blocked ? { ok: false, violations: [{ code: 'rules-blocked' }] }
+            : text.length > PLAN_LIMITS.maxProposalChars
             ? { ok: false, violations: [{ code: 'too-long' }] }
-            : validate(text, plan)
+            : validate(text, ctx)
           if (result.ok) {
             const { nodes, fingerprint, cost } = result
-            store(plan, { status: 'checked', proposalText, checkedAt: now(), nodes, fingerprint, cost, violations: [] })
-          } else if (plan.proposals < PLAN_LIMITS.proposals) {
-            launch(plan, result.violations.map(({ code }) => ({ code })), proposalText)
+            store(plan, { status: 'checked', proposalText, checkedAt: now(), nodes, fingerprint, cost, violations: [], rules })
+          } else if (!blocked && plan.proposals < PLAN_LIMITS.proposals) {
+            launch(plan, result.violations.map(({ code }) => ({ code })), proposalText, rules)
           } else {
-            store(plan, { status: 'rejected', proposalText, violations: result.violations.map(v => v.code) })
+            store(plan, { status: 'rejected', proposalText, violations: result.violations.map(v => v.code), rules })
           }
         }
       }
@@ -162,17 +170,18 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     }
   }
 
-  function approve(id, client) {
+  function approve(id, client, authorize = () => true) {
     const owner = typeof client === 'string' ? client : client?.id
     if (client?.job?.graph || client?.graph || client?.job?.plan || client?.plan)
       return failure(403, 'Задание не может одобрять планы.')
     const plan = find(id)
     // Approval requires the original plan record even after its request key has been evicted.
-    if (!plan) return failure(410, 'План больше недоступен.')
-    if (plan.owner !== owner) return failure(404, 'Нет такого плана.')
+    if (!plan || plan.owner !== owner) return failure(410, 'План больше недоступен.')
+    if (plan.nodes?.some(node => ['qwen', 'codex'].includes(node.executor)) && !authorize('jobs:code'))
+      return failure(403, 'Нет доступа.')
     expire(plan)
     if (!canRead(plan.project, owner)) {
-      if (plan.status === 'checked') reject(plan, 'no-project-rights')
+      if (plan.status === 'checked') reject(plan, ['no-project-rights'])
       return failure(403, 'Нет доступа к проекту.')
     }
     if (plan.status === 'approved') {
@@ -180,15 +189,23 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
       return { code: 200, plan: view(plan), graph: graphs.get?.(plan.graphId, owner) ?? { id: plan.graphId } }
     }
     if (plan.status !== 'checked') return failure(409, 'План недоступен для одобрения.')
-    const checked = validate(plan.proposalText, plan)
-    if (!checked.ok || checked.fingerprint !== plan.fingerprint) {
-      reject(plan, ...(checked.ok ? ['fingerprint-changed'] : checked.violations.map(v => v.code)))
+    const { ctx, blocked, rules } = decisionContext(plan)
+    if (blocked) {
+      reject(plan, ['rules-blocked'], rules)
       return { ...failure(409, 'План не прошёл повторную проверку.'), plan: view(plan) }
     }
-    const approved = graph => ({ status: 'approved', graphId: graph.id })
+    const checked = validate(plan.proposalText, ctx)
+    if (!checked.ok || checked.fingerprint !== plan.fingerprint) {
+      reject(plan, checked.ok ? ['fingerprint-changed'] : checked.violations.map(v => v.code), rules)
+      return { ...failure(409, 'План не прошёл повторную проверку.'), plan: view(plan) }
+    }
+    const approved = graph => ({ status: 'approved', graphId: graph.id, rules })
     const result = graphs.create({ project: plan.project, nodes: checked.nodes, requestKey: `plan-${id}` }, client,
       graph => update(plan, approved(graph)))
-    if (!result.graph || ![200, 201].includes(result.code)) return result
+    if (!result.graph || ![200, 201].includes(result.code)) {
+      store(plan, { rules })
+      return result
+    }
     if (plan.status !== 'approved') store(plan, approved(result.graph))
     return { code: result.code, plan: view(plan), graph: result.graph }
   }
@@ -198,7 +215,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     if (!plan) return false
     expire(plan)
     if (plan.status !== 'checked') return false
-    store(plan, { status: 'cancelled' })
+    store(plan, { status: 'cancelled', rules: decisionContext(plan).rules })
     return view(plan)
   }
 
@@ -206,7 +223,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     for (const plan of state.plans.filter(pending)) {
       expire(plan)
       if (plan.status === 'proposing' && (!plan.jobId || !attempt(() => jobView(plan.jobId), null)))
-        reject(plan, 'unknown-outcome')
+        reject(plan, ['unknown-outcome'])
     }
     if (state.plans.filter(plan => !pending(plan)).length > KEEP_FINISHED) store(state.plans.at(-1), {})
   }

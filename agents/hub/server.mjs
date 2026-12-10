@@ -659,7 +659,7 @@ const RESPONDED_MS = 24 * 3600_000
 function lastRunOf(id, visibleJob) {
   let last = null
   for (const j of state.jobs) {
-    if (j.plan || !visibleJob(j) || (j.doneBy ?? j.agent) !== id || !j.finishedAt || !['done', 'failed', 'error'].includes(j.status)) continue
+    if (!visibleJob(j) || (j.doneBy ?? j.agent) !== id || !j.finishedAt || !['done', 'failed', 'error'].includes(j.status)) continue
     if (!last || j.finishedAt > last.finishedAt) last = j
   }
   return last ? { jobId: last.id, at: last.finishedAt, ok: last.status === 'done', error: last.status === 'done' ? null : String(last.error ?? last.note ?? '').slice(0, 160) } : null
@@ -686,7 +686,9 @@ function verdictOf(a, { status, st, underCap, hold }, visibleJob) {
 async function agentView(a, visibleJob = () => true) {
   const hold = holdOf(a.id)
   const st = await a.status().catch((e) => ({ error: e.message }))
-  const r = running.get(a.id)
+  const slot = running.get(a.id)
+  const job = slot && state.jobs.find(job => job.id === slot.jobId)
+  const r = (job?.graph || job?.plan) && !visibleJob(job) ? null : slot
   const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued' && visibleJob(j)).length
   if (a.id === 'chatgpt') return {
     id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation: [],
@@ -1927,6 +1929,7 @@ graphs.recoverOnStart()
 
 function planContext(project, planId) {
   const job = { project, rulesProject: project }
+  const { mode, seq, reason } = rules.status()
   const reserved = {}
   for (const plan of state.plans) {
     if (plan.id === planId || plan.status !== 'checked' || Date.now() - Date.parse(plan.checkedAt) >= PLAN_LIMITS.ttlMs) continue
@@ -1955,14 +1958,14 @@ function planContext(project, planId) {
     })
     executors[id] = {
       // 'busy' is occupancy, not unavailability: a queued node waits its turn. Every other status (limit, error, held, off) still refuses.
-      ready: (status === 'ready' || status === 'busy') && !hold && descriptor.execution.mode === 'auto' &&
+      ready: !reason && (status === 'ready' || status === 'busy') && !hold && descriptor.execution.mode === 'auto' &&
         agent.canRun?.() !== false && Boolean(code ? agent.code : agent.run) && kinds.length > 0,
       canRead: rules.canReadProject(job, id),
       remaining: daily ? daily.remaining - (reserved[id] ?? 0) : null,
       kinds,
     }
   }
-  return { project, executors, reserve: CODE_RESERVE }
+  return { project, executors, reserve: CODE_RESERVE, rules: { mode, seq, reason } }
 }
 
 function launchPlanProposal(plan, refine) {
@@ -1976,7 +1979,9 @@ function launchPlanProposal(plan, refine) {
   }
   const labels = { text: 'текст', docs: 'документы', review: 'ревью', analysis: 'анализ', research: 'исследования' }
   const { executors, reserve } = planContext(plan.project, plan.id)
-  if ((executors.gpt?.remaining ?? 0) <= reserve) return { error: 'proposal-failed' }
+  const pendingProposals = state.jobs.filter(job => job.plan && job.plan.id !== plan.id &&
+    job.agent === 'gpt' && ['queued', 'running'].includes(job.status)).length
+  if ((executors.gpt?.remaining ?? 0) - pendingProposals <= reserve) return { error: 'proposal-failed' }
   const catalog = Object.entries(executors).filter(([, facts]) => facts.ready && facts.canRead)
     .map(([id, facts]) => `${id} — ${byId(id).role}, ${facts.kinds.map(kind => labels[kind]).join(', ')}`).join('; ')
   const task = buildProposalTask({ goal: plan.goal, catalog, refine })
@@ -2085,7 +2090,10 @@ async function handlePlanRequest(req, res, path, client, can, recheck, deny) {
     if (hasRuleFields(body)) return send(res, 400, { error: 'Поля обязательных правил запрещены.' })
     if (hasGraphFields(body)) return send(res, 400, { error: 'Поля связи с графом или планом запрещены.' })
     if (create || route[2] === '/approve') {
-      const { code, plan, graph, error } = create ? plans.create(body, client) : plans.approve(route[1], client)
+      const authorize = scope => can(scope) && recheck(scope)
+      if (!create && !authorize('graphs:create')) return deny()
+      const { code, plan, graph, error } = create ? plans.create(body, client)
+        : plans.approve(route[1], client, authorize)
       if (error) return send(res, code, { error, ...(plan ? { violations: plan.violations } : {}) })
       return send(res, code, graph ? { plan, graph } : plan)
     }
@@ -2169,7 +2177,8 @@ const server = createServer(async (req, res) => {
       const actsForDot = client === 'dot-gateway' && hasScope(caller, 'mcp:dot') && caller.actFor?.includes('dot')
       if (!actsForDot && (caller !== undefined || !legacyEnabled)) return send(res, 403, { error: 'Нет доступа.' })
       return await dot.handle(req, res, send,
-        (id) => state.jobs.find(job => job.id === id && !job.plan && (!job.graph || rules.canReadProject(job, 'dot'))),
+        (id) => state.jobs.find(job => job.id === id &&
+          (!(job.graph || job.plan) || (job.by === 'dot' && rules.canReadProject(job, 'dot')))),
         () => shuttingDown || running.get('dot')?.cancelled || running.get('dot')?.expired, actsForDot,
         () => {
           if (shuttingDown) return false
@@ -2185,10 +2194,10 @@ const server = createServer(async (req, res) => {
     const can = (scope) => hasScope(caller, scope)
     const canReadJobs = can('view') || can('jobs:read')
     const jobForCaller = job => publicJob(job, client === 'chatgpt-gateway' || (!can('view') && job.agent === 'chatgpt'))
-    const canReadJobProject = job => !(job.graph || job.plan) || rules.canReadProject(job, client)
-    const visible = (job) => !job.plan && canReadJobProject(job) && (client === 'chatgpt-gateway' ? job.by === client
+    const canReadJobProject = job => !(job.graph || job.plan) || (job.by === client && rules.canReadProject(job, client))
+    const visible = (job) => canReadJobProject(job) && (client === 'chatgpt-gateway' ? job.by === client
       : client !== 'bridge' || job.by !== 'claude')
-    const visibleNotice = job => visible(job) || (!job.plan && canReadJobProject(job) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
+    const visibleNotice = job => visible(job) || (canReadJobProject(job) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
     const findVisibleJob = (id) => state.jobs.find((job) => job.id === id && visible(job))
     const recheck = (scope) => !shuttingDown && hasScope(clientOf(req, true), scope)
     const checkEmptyAction = async (scope) => {
@@ -2223,7 +2232,7 @@ const server = createServer(async (req, res) => {
         let changed = false
         const jobs = []
         for (const job of state.jobs) {
-          if (job.agent !== 'chatgpt') continue
+          if (job.agent !== 'chatgpt' || !canReadJobProject(job)) continue
           if (refreshChatGPT(job, at)) changed = true
           if (job.status === 'queued') {
             const { id, createdAt, deadlineAt } = job
@@ -2319,7 +2328,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/' || path === '/index.html'))
       return can('view') ? send(res, 200, readFileSync(join(HERE, 'ui.html')), 'text/html; charset=utf-8') : deny()
     if (req.method === 'GET' && path === '/api/agents')
-      return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(a => agentView(a, job => !job.plan && canReadJobProject(job)))), rules: rules.status() }) : deny()
+      return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(a => agentView(a, canReadJobProject))), rules: rules.status() }) : deny()
     const registryRoute = /^\/api\/registry(?:\/([^/]+))?$/.exec(path)
     if (req.method === 'GET' && registryRoute) {
       if (!can('view')) return deny()
@@ -2801,7 +2810,7 @@ const server = createServer(async (req, res) => {
       if (!can('jobs:cancel')) return deny()
       if (!await checkEmptyAction('jobs:cancel')) return
       const j = findVisibleJob(m[1])
-      if (!j || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
+      if (!j || j.plan || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
       const refreshed = j.agent === 'chatgpt' ? refreshChatGPT(j, now(), false) : refreshInboxJob(j, now(), setState)
       if (refreshed) save()
       if (j.workflow) return workflows.cancel(j.id) ? send(res, 200, jobForCaller(j))
