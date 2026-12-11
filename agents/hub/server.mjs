@@ -635,9 +635,13 @@ function coordinatorOverview(seen, includeOrphans) {
     recoveryWarning('Lifecycle journal read failed', error)
   }
   const orphans = new Set()
+  let orphansArchived = 0
   for (const entry of entries) {
     if (entry.event === 'orphan') {
-      if (includeOrphans) orphans.add(entry.job)
+      if (includeOrphans) {
+        if (TERMINAL.includes(entry.to)) orphansArchived++
+        else if (STATES.includes(entry.to)) orphans.add(entry.job)
+      }
       continue
     }
     const job = visibleJobs.get(entry.job)
@@ -663,6 +667,7 @@ function coordinatorOverview(seen, includeOrphans) {
     needsOwner: needsOwner
       // the most dangerous first, so the cap never hides an unresolved external write
       .sort((a, b) => (OWNER_PRIORITY[a.reason] ?? 9) - (OWNER_PRIORITY[b.reason] ?? 9)).slice(0, COORDINATOR_LIMIT),
+    orphansArchived,
     warnings: [...recoveryWarnings],
   }
 }
