@@ -105,5 +105,8 @@ export function loadClients(file, { ownerUid = 0 } = {}) {
       [...reasons].map(([reason, { count }]) => ({ id, reason, count })))
   }
 
-  return { authenticate, failures }
+  // registry record of an id (revoked/expired/scopes) for the legacy shared-token path; undefined when absent
+  function lookup(id) { return readRegistry()?.get(id) }
+
+  return { authenticate, failures, lookup }
 }

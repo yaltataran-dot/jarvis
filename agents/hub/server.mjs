@@ -2501,6 +2501,9 @@ function clientOf(req, recheck = false) {
       legacyWarnings.set(id, at)
       console.warn(`[hub] legacy caller token used by ${id}`)
     }
+    // the shared token never outlives a revocation or expiry made in the registry (scope removal: disable the legacy token)
+    const entry = registry.lookup?.(id)
+    if (entry && (entry.revoked || (entry.expiresAt !== undefined && Date.parse(entry.expiresAt) <= at))) return null
     return { id, scopes: legacyScopes.get(id) }
   }
   const result = registry.authenticate({ id, key, recheck })
@@ -2564,7 +2567,8 @@ const server = createServer(async (req, res) => {
     const can = (scope) => permits(caller, scope)
     const canReadJobs = can('view') || can('jobs:read')
     const jobForCaller = job => publicJob(job, client === 'chatgpt-gateway' || (!can('view') && job.agent === 'chatgpt'))
-    const visible = (job) => canReadJobProject(job, client, keyed) && (client === 'chatgpt-gateway' ? job.by === client
+    // only the owner-side clients see ordinary jobs of other clients; any other registry client sees its own jobs
+    const visible = (job) => canReadJobProject(job, client, keyed) && (client === 'chatgpt-gateway' || !['ui', 'bridge', 'claude', 'courier'].includes(client) ? job.by === client
       : client !== 'bridge' || job.by !== 'claude')
     const visibleNotice = job => visible(job) || (canReadJobProject(job, client, keyed) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
     const findVisibleJob = (id) => state.jobs.find((job) => job.id === id && visible(job))
