@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { recoverJob, recoverLease, textBackup } from '../jobQueue.mjs'
 import { createGraphRunner } from '../graphRunner.mjs'
 import { checkPlan, PLAN_LIMITS } from '../planCheck.mjs'
-import { CANDIDATE } from '../candidates.mjs'
+import { CANDIDATE, fingerprintOf, rememberSubmitted } from '../candidates.mjs'
 import { buildVerifyTask, pickVerifier, VERIFY } from '../verify.mjs'
 
 const result = 'Verified work records the outcome of each task before starting any downstream task.'
@@ -177,6 +177,18 @@ test('[SIMULATED] a verified addition keeps the outbox bounded and evicts handle
   assert.equal(f.state.candidates[0].id, 'old-0')
   assert.ok(!f.state.candidates.some(item => item.id === 'old-1'))
   assert.equal(f.state.candidates.at(-1).text, result)
+  assert.ok(f.snapshots.at(-1).submittedCandidateHashes.includes(fingerprintOf('seed 1')))
+})
+
+test('[SIMULATED] a verified result reports the count when the outbox is full of unhandled entries', () => {
+  const candidates = Array.from({ length: CANDIDATE.outbox }, (_, i) => ({
+    id: 'old-' + i, status: 'new', project: 'tech', text: String(i), fingerprint: fingerprintOf(String(i)),
+  }))
+  const f = fixture({ candidates })
+  const graph = f.start()
+  f.answer(graph)
+  assert.deepEqual(graph.nodes[0].candidate, { status: 'skipped', reason: 'outbox-full', count: 200 })
+  assert.deepEqual(f.state.candidates.map(item => item.id), candidates.map(item => item.id))
 })
 
 const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8')
@@ -191,14 +203,14 @@ const deny = () => send(null, 403)
 
 test('[SIMULATED HTTP] candidates require Claude and scope, project rights, newest first and idempotent handling', async () => {
   const state = { candidates: Array.from({ length: 60 }, (_, i) => ({
-    id: 'c-' + i.toString(16).padStart(12, '0'), project: i === 58 ? 'helpers' : 'tech', status: 'new',
+    id: 'c-' + i.toString(16).padStart(12, '0'), project: i === 58 ? 'helpers' : 'tech', status: 'new', fingerprint: fingerprintOf(String(i)),
   })) }
   let saves = 0
   const rules = { canReadProject: ({ project }) => project === 'tech' }
   const { handleCandidateRequest, legacyScopes } = runInNewContext(
     section('async function handleCandidateRequest', 'const registry = loadClients') +
     section('const legacyScopes', 'const legacyEnabled') + ';({ handleCandidateRequest, legacyScopes })',
-    { state, rules, send, Buffer, save: () => saves++ },
+    { state, rules, send, Buffer, rememberSubmitted, save: () => saves++ },
   )
   const call = (id, path = '/api/candidates', body, scope = true, recheck = true) => handleCandidateRequest({
     method: body === undefined ? 'GET' : 'POST',
@@ -219,6 +231,7 @@ test('[SIMULATED HTTP] candidates require Claude and scope, project rights, newe
   assert.equal((await call('claude', handle(59), { status: 'submitted' })).data.status, 'submitted')
   assert.equal((await call('claude', handle(59), { status: 'rejected' })).data.status, 'submitted')
   assert.equal(saves, 1)
+  assert.deepEqual(state.submittedCandidateHashes, [state.candidates[59].fingerprint])
 })
 
 test('[SIMULATED HTTP] verifier jobs are owner-only and cannot create plans or graphs', async () => {
