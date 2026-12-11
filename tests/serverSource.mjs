@@ -38,6 +38,7 @@ export function loadHttp(bindings, { trusted = true, closed = false } = {}) {
       ...createAccess({ JARVIS_ALLOWED_ORIGINS: pageOrigin }),
       ACCESS_CLOSED: closed,
       MEMORY_HTTP: async () => false,
+      PANEL_HTTP: async () => false,
       trustedClient: () => trusted,
       SCRIBE_TOKEN_PATH: '/scribe-token',
       IMG_PATH_PREFIX: '/img?',

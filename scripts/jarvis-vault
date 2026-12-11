@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cli="$root/bridge/vault/cli.mjs"
+if [[ ! -f "$cli" ]]; then
+  echo "jarvis-vault: $cli not found" >&2
+  exit 1
+fi
+exec node --disable-warning=ExperimentalWarning "$cli" "$@"
