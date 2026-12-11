@@ -227,3 +227,19 @@ test('agent_job_status returns a saved code document and summary without the ans
   assert.equal(result.document, name)
   assert.ok(!('answer' in result))
 })
+
+test('agent_plan sends the goal to the hub as a plan with a stable key and never approves anything', async () => {
+  const calls = []
+  const s = agentsServer({ call: async (m, p, b) => { calls.push([m, p, b]); return { ok: true, status: 201, body: { id: 'p-1' } } } }, { configured: () => ({}) })
+  const tools = s.instance?._registeredTools ?? {}
+  assert.ok(tools.agent_plan, 'the tool exists')
+  const args = { goal: 'Подготовь обзор рисков автоматизации', project: 'tech' }
+  const a = await tools.agent_plan.handler(args, {})
+  const b = await tools.agent_plan.handler(args, {})
+  assert.match(a.content[0].text, /Составляю план/)
+  assert.equal(calls[0][1], '/api/plans')
+  assert.equal(calls[0][2].project, 'tech')
+  assert.equal(calls[0][2].requestKey, calls[1][2].requestKey) // the same words twice = one plan
+  assert.ok(calls.every(c => !/approve|voice-decision/.test(c[1])))
+  assert.equal(Object.keys(tools).filter(n => /approve|decision/.test(n)).length, 0)
+})

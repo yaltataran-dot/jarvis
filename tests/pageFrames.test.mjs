@@ -48,7 +48,7 @@ function rig({ dryAsk = false, init = () => Promise.resolve(), mayOpen = true } 
     TRACE: false, DIALOG_LOG: false, TURN_LOG: null, recordTrace: () => {},
     DRY_ASK: dryAsk, DRY_REPLY: 'Готово.', EFFORT: 'medium', MEMORY: null,
     ASK_GUARD: { check: () => 'go' }, factClient: 'test',
-    AGENT_NOTICES: null, AGENTS_HUB: null, ownerReview: null, ownerVoice: false,
+    AGENT_NOTICES: null, AGENTS_HUB: null, ownerReview: null, ownerVoice: false, planVoice: { wants: () => false }, // 5.8: the handler now consults plan voice first
     RESUMABLE: resumable, account: 'claude', PROFILE: { dir: join(dir, 'claude') },
     MODEL_LINK: { mayOpenSession: () => mayOpen },
     send: (f) => sent.push(f), reply: (f) => replies.push(f),

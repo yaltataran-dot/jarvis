@@ -4,7 +4,9 @@ import { draftFrom, enqueue } from './candidates.mjs'
 import { parseVerdict, outcomeOfVerdict, suspectResult } from './verify.mjs'
 import { PROJECTS } from './router.mjs'
 
-const open = graph => ['running', 'cancelling'].includes(graph.status)
+const open = graph => ['running', 'paused', 'cancelling'].includes(graph.status)
+const final = graph => ['done', 'partial', 'failed', 'cancelled'].includes(graph.status)
+const PAUSE_MAX_MS = 24 * 3_600_000
 const failure = (code, error) => ({ code, error })
 const view = graph => structuredClone(viewOf(graph))
 
@@ -15,12 +17,56 @@ export const CANCEL_GRACE_MS = 5 * 60_000
 const activeJob = node => node.phase === 'verifying' ? node.verifyJobId : node.jobId
 const attempt = (fn, fallback) => { try { return fn() } catch { return fallback } }
 
+function boundedText(full, maxChars, maxBytes) {
+  let low = 0
+  let high = Math.min(full.length, maxChars)
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (Buffer.byteLength(JSON.stringify(full.slice(0, mid))) - 2 <= maxBytes) low = mid
+    else high = mid - 1
+  }
+  return full.slice(0, low).replace(/[\uD800-\uDBFF]$/, '')
+}
+
+function resultOf(graph) {
+  let truncated = false
+  const metadata = text => {
+    if (text == null) return null
+    const bounded = boundedText(text, 200, 600)
+    if (bounded.length < text.length) truncated = true
+    return bounded
+  }
+  const report = { id: graph.id, nodes: graph.nodes.map(node => ({
+    id: node.id, goal: metadata(node.goal), state: node.state, reason: metadata(node.reason),
+    verdict: node.verdict ? {
+      verdict: node.verdict.verdict, reason: metadata(node.verdict.reason), verifier: node.verdict.verifier,
+    } : null,
+    ...(node.verification ? { verification: node.verification } : {}),
+    result: '',
+  })), truncated }
+  // Budget the serialized body in bytes, including JSON escapes and metadata.
+  let remaining = 30_000 - Buffer.byteLength(JSON.stringify(report))
+  for (const [index, node] of graph.nodes.entries()) {
+    const full = node.result ?? ''
+    const result = boundedText(full, 6000, remaining)
+    report.nodes[index].result = result
+    remaining -= Buffer.byteLength(JSON.stringify(result)) - 2
+    if (result.length < full.length) report.truncated = true
+  }
+  return report
+}
+
 export function createGraphRunner({ state, save, launchText, launchVerify, verifyNonce, jobView, cancelJob, now, canReadProject, nodeMaxMs = NODE_MAX_MS, cancelGraceMs = CANCEL_GRACE_MS, nudge = () => {} }) {
   state.graphs ??= []
   state.candidates ??= []
   const find = id => state.graphs.find(graph => graph.id === id)
   const canRead = (project, owner) => canReadProject({ project, rulesProject: project }, owner)
   const visible = (graph, owner) => graph.owner === owner && canRead(graph.project, owner)
+  const owned = (id, owner) => {
+    const graph = find(id)
+    return graph && visible(graph, owner) ? graph : null
+  }
+  const pauseExpired = graph => graph.status === 'paused' && Date.parse(now()) - Date.parse(graph.pausedAt) > PAUSE_MAX_MS
   let ticking = false
   // Finished graphs are kept for a while (results, idempotency keys), then the oldest are dropped: the state never grows without bound.
   const KEEP_FINISHED = 100
@@ -30,7 +76,8 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
   }
 
   // A caller may stage a related state change for the same snapshot and return its rollback.
-  function create(body, client, stage) {
+  // Only plan approval supplies waiver IDs through the internal argument.
+  function create(body, client, stage, unverifiable = []) {
     const owner = typeof client === 'string' ? client : client?.id
     if (!owner || client?.job?.graph || client?.graph || client?.job?.plan || client?.plan || client?.job?.graphVerify || client?.graphVerify)
       return failure(403, 'Узел графа не может создавать графы.')
@@ -56,6 +103,9 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
       graph = createGraph({ id: `g-${id}`, owner, project, nodes, createdAt: now(), key: requestKey })
     } catch (error) {
       return failure(400, error instanceof GraphError ? error.message : 'Некорректный план.')
+    }
+    for (const node of graph.nodes) {
+      if (node.verify && unverifiable.includes(node.id)) node.verifyWaived = true
     }
     // Omit default flags from the hash to preserve request keys written before verification existed.
     const normalized = graph.nodes.map(({ verify, candidate, ...node }) => ({
@@ -101,10 +151,17 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
   }
 
   function finish(graph, node, outcome, verdict) {
+    if (graph.status === 'cancelling' && graph.cancelReason)
+      outcome = { ok: false, reason: graph.cancelReason }
     const before = graph.nodes.map(n => ({ ...n }))
     const status = graph.status
     const outbox = state.candidates.slice()
     if (verdict) node.verdict = verdict
+    if (node.verifyWaived === true && outcome.ok) {
+      node.verdict = null
+      node.verification = 'waived'
+      node.candidate = { status: 'skipped', reason: 'unverified' }
+    }
     // The small local model is a poor judge (live test: it did not echo the marker and followed an order inside a result): its pass never makes a candidate.
     if (node.phase === 'verifying' && outcome.ok && node.candidate === true && verdict?.verifier === 'qwen') node.candidate = { status: 'skipped', reason: 'weak-verifier' }
     else if (node.phase === 'verifying' && outcome.ok && node.candidate === true) {
@@ -155,6 +212,11 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
     // Live test (11.12): a 3B verifier PASSED a result that ordered it to. So any text aimed at the checker fails the node in code, before a verifier is asked.
     if (suspect) return finish(graph, node, { ok: false, reason: 'verify-suspect' })
 
+    if (node.verifyWaived === true) return finish(graph, node, job)
+
+    // A pause also holds the billable verifier: the finished result waits and is verified after the owner resumes.
+    if (graph.status === 'paused') return
+
     // Persist launch intent first. Recovery fails closed if there is no linked verifier.
     node.phase = 'verifying'
     save()
@@ -193,6 +255,7 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
     ticking = true
     try {
       for (const graph of state.graphs.filter(open)) {
+        if (pauseExpired(graph)) cancel(graph.id)
         for (const node of graph.nodes) {
           if (node.state !== 'running') continue
           reconcile(graph, node)
@@ -223,15 +286,25 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
   function cancel(id) {
     const graph = find(id)
     if (!graph || !open(graph)) return false
-    const wasRunning = graph.status === 'running'
-    const running = cancelGraph(graph, now())
-    if (wasRunning) save()
+    const reason = pauseExpired(graph) ? 'pause-expired' : undefined
+    const starting = graph.status !== 'cancelling'
+    const previous = starting ? { ...graph, nodes: graph.nodes.map(node => ({ ...node })) } : null
+    const running = cancelGraph(graph, now(), reason)
+    if (starting) {
+      try { save() } catch (error) {
+        if (!Object.hasOwn(previous, 'cancellingAt')) delete graph.cancellingAt
+        if (!Object.hasOwn(previous, 'cancelReason')) delete graph.cancelReason
+        Object.assign(graph, previous)
+        throw error
+      }
+    }
     for (const node of running) reconcile(graph, node, { recovering: true })
     return view(graph)
   }
 
   function recoverOnStart() {
     for (const graph of state.graphs.filter(open)) {
+      if (pauseExpired(graph)) cancel(graph.id)
       for (const node of graph.nodes) {
         if (node.state === 'running') reconcile(graph, node, { recovering: true, restarting: true })
       }
@@ -242,8 +315,64 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
     }
   }
 
+  function control(id, owner, from, to) {
+    const graph = owned(id, owner)
+    if (!graph) return null
+    if (pauseExpired(graph)) cancel(id)
+    if (graph.status !== from) return false
+    const previous = graph.pausedAt
+    graph.status = to
+    if (to === 'paused') graph.pausedAt = now()
+    else delete graph.pausedAt
+    try { save() } catch (error) {
+      graph.status = from
+      if (previous === undefined) delete graph.pausedAt
+      else graph.pausedAt = previous
+      throw error
+    }
+    return view(graph)
+  }
+
+  function urgent(id, owner) {
+    const graph = owned(id, owner)
+    if (!graph) return null
+    const pending = graph.nodes.filter(node => node.state === 'pending' && !node.jobId && !node.urgent)
+    if (pending.length) {
+      const priorities = pending.map(node => node.priority)
+      // Queue at priority 2 with the same reserve admission checks as priority 0.
+      for (const node of pending) Object.assign(node, { priority: 2, urgent: true })
+      try { save() } catch (error) {
+        for (const [index, node] of pending.entries()) {
+          node.priority = priorities[index]
+          delete node.urgent
+        }
+        throw error
+      }
+    }
+    return view(graph)
+  }
+
+  function announced(id, owner) {
+    const graph = owned(id, owner)
+    if (!graph) return null
+    if (!final(graph)) return false
+    if (!graph.announcedAt) {
+      graph.announcedAt = now()
+      try { save() } catch (error) { delete graph.announcedAt; throw error }
+    }
+    return view(graph)
+  }
+
   return {
-    create, tick, cancel, recoverOnStart,
+    create, tick, cancel, recoverOnStart, urgent, announced,
+    pause: (id, owner) => control(id, owner, 'running', 'paused'),
+    resume: (id, owner) => control(id, owner, 'paused', 'running'),
+    pendingAnnouncements: owner => state.graphs.filter(graph => final(graph) && !graph.announcedAt && visible(graph, owner))
+      .reverse().sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 20).map(view),
+    result(id, owner) {
+      const graph = owned(id, owner)
+      return graph ? resultOf(graph) : null
+    },
     get(id, owner) {
       const graph = find(id)
       return graph && (owner === undefined || visible(graph, owner)) ? view(graph) : null
