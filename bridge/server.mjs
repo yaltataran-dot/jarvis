@@ -69,7 +69,8 @@ import { calendarServer } from './calendar.mjs'
 import { createOrchClient, instagramServer } from './instagramOrch.mjs'
 import { agentsServer, createHubClient } from './agentsHub.mjs'
 import { createLiveRegistry, registryInterval } from './liveRegistry.mjs'
-import { createAgentNotices, writeCodeReport } from './agentNotices.mjs'
+import { createAgentNotices, writeCodeReport, writeGraphReport } from './agentNotices.mjs'
+import { createPlanVoice } from './planVoice.mjs'
 import { approvalIntent, createOfferPresenter, createVoiceApproval, isVoiceActionStatus, selectedMailSubject } from './voiceApproval.mjs'
 import { vseZakazyServer } from './vseZakazyOrch.mjs'
 import { dispatcherStoreServer, loadDispatcherReader } from './dispatcherStore.mjs'
@@ -279,9 +280,10 @@ const IG_ORCH = IG_ORCH_SOCKET ? createOrchClient(IG_ORCH_SOCKET) : null
 const AGENTS_SOCKET = process.env.JARVIS_AGENTS_SOCKET?.trim() || null
 const AGENTS_HUB = AGENTS_SOCKET ? createHubClient(AGENTS_SOCKET) : null
 const saveReport = (job) => writeCodeReport(join(knowledgeDir(), 'docs'), job)
+const saveGraphReport = (id, result) => writeGraphReport(join(knowledgeDir(), 'docs'), id, result)
 // The results of the agents' background jobs, told by voice when they are over (agentNotices.mjs): the hub keeps what is not
 // yet told; every page gets it, the first one to have said it in full marks it told.
-const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, saveReport, log: (line) => console.log(line),
+const AGENT_NOTICES = AGENTS_HUB ? createAgentNotices({ hub: AGENTS_HUB, saveReport, saveGraphReport, log: (line) => console.log(line),
   onFinished: (job) => {
     try { DELEGATION_MEMORY?.finished(job.id, job.answer) } catch (err) { console.warn(`[memory] delegation: ${safeError(err)}`) }
     DELEGATION_MEMORY?.proposals(job)
@@ -1869,6 +1871,7 @@ wss.on('connection', (socket, req) => {
   const ownerVoice = viaSite(req) && req.headers.origin === 'https://jarvis.example.invalid'
     && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)
   const voiceApproval = createVoiceApproval({ call: AGENTS_HUB?.call, allowed: ownerVoice && Boolean(AGENTS_HUB) })
+  const planVoice = createPlanVoice({ call: AGENTS_HUB?.call, allowed: ownerVoice && Boolean(AGENTS_HUB), otherOffer: () => Boolean(voiceApproval.currentId()) })
   let playbackAck
   const offerPresenter = ownerVoice && AGENTS_HUB ? createOfferPresenter({
     call: AGENTS_HUB.call,
@@ -3018,6 +3021,25 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         })()
         return
       }
+    }
+
+    // Plans and graphs by voice (5.8): decided by code in front of the model. A start needs the explicit phrase, an offer
+    // that was heard (the page's playback ack) and the hub's one-time token. Placed after the dedupe, dry-run and rules guards;
+    // only phrases plan control wants are taken here, the rest goes on as before.
+    if (msg.type === 'ask' && typeof msg.text === 'string' && planVoice.wants(msg.text)) {
+      const ask = typeof msg.id === 'string' ? msg.id : null
+      void planVoice.handle(msg.text).then((result) => {
+        const say = result?.say ?? 'Не понял, повторите, пожалуйста.'
+        send({ type: 'text', delta: say, ask })
+        send({ type: 'done', text: say, costUsd: 0, ask })
+        voiceApproval.suspend() // like any unrelated turn: an earlier mail confirmation must not stay armed behind a plan command
+        offerPresenter?.clear()
+        console.log('[agents] voice plan input handled')
+      }).catch(() => {
+        send({ type: 'text', delta: 'Не удалось выполнить, повторите, пожалуйста.', ask })
+        send({ type: 'done', text: 'Не удалось выполнить, повторите, пожалуйста.', costUsd: 0, ask })
+      })
+      return
     }
 
     if (msg.type === 'ask' && typeof msg.text === 'string' && ownerVoice && AGENTS_HUB) {

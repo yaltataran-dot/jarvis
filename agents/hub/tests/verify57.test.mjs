@@ -3,7 +3,13 @@ import assert from 'node:assert/strict'
 import { VERIFY, buildVerifyTask, outcomeOfVerdict, parseVerdict, pickVerifier, suspectResult } from '../verify.mjs'
 import { CANDIDATE, draftFrom, enqueue, fingerprintOf, similarity } from '../candidates.mjs'
 
-test('verifier is never the producer, prefers another sign-in, and must be ready and allowed on the project', () => {
+test('verifier is never the producer, prefers another sign-in, and must be ready and allowed on the project', t => {
+  const previous = process.env.HUB_QWEN_VERIFIER
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_QWEN_VERIFIER
+    else process.env.HUB_QWEN_VERIFIER = previous
+  })
+  process.env.HUB_QWEN_VERIFIER = '1'
   const both = { gpt: { ready: true, canRead: true }, qwen: { ready: true, canRead: true } }
   assert.equal(pickVerifier('codex', both), 'qwen') // gpt shares the ChatGPT sign-in with codex: used only when nothing else is left
   assert.equal(pickVerifier('codex', { gpt: both.gpt }), 'gpt')
