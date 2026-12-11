@@ -487,7 +487,7 @@ test('[SIMULATED adapters] Qwen executes a verifier with graph limits and return
     section('async function runCode', 'function planCodeRoute') +
     section('function localRunContext', 'function writeAnswer') +
     section('function graphJobView', 'const graphs =') + ';({ runCode, graphJobView })', {
-      state: { agents: {}, jobs: [job] }, now, DATA: 'data', join: (...parts) => parts.join('/'),
+      state: { agents: {}, jobs: [job] }, shuttingDown: false, now, DATA: 'data', join: (...parts) => parts.join('/'),
       running: new Map([['qwen', { jobId: job.id }]]), readFileSync: () => '{"files":[]}',
       byId: id => ({ id, code(options, context) {
         invocation = { options, context }
