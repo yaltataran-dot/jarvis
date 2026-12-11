@@ -295,6 +295,25 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
             : 'Поручение принято.'
         return text({ jobId: job.id, status: job.status, existing: job.existing, sayExactlyAndEndTheTurn: say })
       }),
+      tool(
+        'agent_plan',
+        'Use when the owner states a GENERAL GOAL that needs several steps or several helpers (not one simple task): the hub composes a checked plan. Pass the goal in the owner\'s words. Returns at once; the plan is ready in about half a minute. Then your whole answer is WORD FOR WORD its sayExactlyAndEndTheTurn sentence. NEVER start a plan yourself: only the owner\'s own phrase «запускай план» does, and the bridge handles it before you. Never name helpers, routes or models unless the owner asks.',
+        { goal: z.string().min(5).max(1500).describe('The goal in the owner\'s words. No customer personal data.'), project: z.string().max(40).optional().describe('yug-transfer or tech only if the owner named it.') },
+        async ({ goal, project }) => {
+          const p = projectOf(goal, project)
+          if (p.fail) return p.fail
+          const time = now()
+          const hash = createHash('sha256').update(JSON.stringify(['agent_plan', p.project, goal])).digest('hex')
+          let entry = requestKeys.get(hash)
+          if (!entry || entry.expires <= time) {
+            entry = { key: `${hash.slice(0, 40)}.${randomBytes(8).toString('hex')}`, expires: time + REQUEST_KEY_MS, offered: new Set() }
+            requestKeys.set(hash, entry)
+          }
+          const r = await hub.call('POST', '/api/plans', { project: p.project, goal, requestKey: entry.key })
+          if (!r.ok) { requestKeys.delete(hash); return refused(r) }
+          return text({ sayExactlyAndEndTheTurn: 'Составляю план. Когда будет готов, скажите «покажи план».', planId: r.body?.id })
+        },
+      ),
       tool('agent_mail_preview', 'Read the exact immutable parameters of an external action awaiting confirmation. For mail this includes recipient, copies, subject, body and the attached files (name and size). Call when the owner asks to review the action.', {
         jobId,
       }, async ({ jobId: id }) => {

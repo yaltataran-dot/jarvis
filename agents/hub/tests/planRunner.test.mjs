@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { createGraphRunner } from '../graphRunner.mjs'
 import { createPlanRunner } from '../planRunner.mjs'
-import { buildProposalTask, PLAN_LIMITS } from '../planCheck.mjs'
+import { buildProposalTask, checkPlan, PLAN_LIMITS } from '../planCheck.mjs'
 
 const body = (requestKey = 'key', fields = {}) => ({ project: 'tech', goal: 'Подготовь сводку.', requestKey, ...fields })
 const proposal = (fields = {}) => JSON.stringify({
@@ -72,6 +72,32 @@ test('[SIMULATED] plan creation requires a key, valid goal and project rights, d
   for (let i = 1; i < PLAN_LIMITS.maxPending; i++) assert.equal(f.create(body(`k${i}`), 'claude').code, 201)
   assert.equal(f.create(body('extra'), 'claude').code, 429)
   assert.equal(f.launches.length, PLAN_LIMITS.maxPending)
+})
+
+test('[SIMULATED] no independent verifier is recorded without dropping verification or charging for it', () => {
+  const f = fixture()
+  const { plan } = f.create(body(), 'claude')
+  f.finish(proposal({ verify: true, candidate: true }))
+  const checked = f.get(plan.id, 'claude')
+  assert.equal(checked.status, 'checked')
+  assert.deepEqual(checked.unverifiable, ['a'])
+  assert.deepEqual(checked.cost, { gpt: 2 })
+  assert.equal(checked.nodes[0].verify, true)
+  assert.equal(checked.nodes[0].candidate, true)
+  assert.equal(f.approve(plan.id, 'claude').code, 201)
+  assert.equal(f.state.graphs[0].nodes[0].verify, true)
+  assert.equal(f.state.graphs[0].nodes[0].verifyWaived, true)
+})
+
+test('[SIMULATED] a change in unverifiable nodes changes the approval fingerprint', () => {
+  const plan = JSON.parse(proposal({ verify: true }))
+  const ready = { ready: true, canRead: true, remaining: 30 }
+  const executors = { gpt: ready, dot: ready }
+  const withVerifier = checkPlan(plan, { project: 'tech', executors })
+  const withoutVerifier = checkPlan(plan, { project: 'tech', executors, verifiers: {} })
+  assert.deepEqual(withVerifier.unverifiable, [])
+  assert.deepEqual(withoutVerifier.unverifiable, ['a'])
+  assert.notEqual(withVerifier.fingerprint, withoutVerifier.fingerprint)
 })
 
 test('[SIMULATED] a checked proposal requires approval and the graph and approval survive one snapshot', () => {
@@ -346,15 +372,14 @@ function request(method, value) {
 
 test('[SIMULATED HTTP] plan routes enforce authorization, record ownership, limits, and action body validation', async () => {
   const f = fixture()
-  const { dispatch, legacyScopes } = runInNewContext(
+  const dispatch = runInNewContext(
     section('function hasGraphFields', 'const registry = loadClients') +
-    section('const legacyScopes', 'const legacyEnabled') +
-    'async function dispatch(req, path, client, can, recheck, deny, caller = {}) {' +
+    'async function dispatch(req, path, client, can, recheck, deny, caller = {}, keyed = true) {' +
     section("    if (path === '/api/plans' ||", "    if (req.method === 'POST' && path === '/api/jobs')") +
-    '}\n;({ dispatch, legacyScopes })',
+    '}\n;dispatch',
     { plans: f, graphs: f.graphs, send, Buffer, res: null, hasRuleFields: body => Boolean(body?.rules), checkEmptyAction: async () => true },
   )
-  const call = (method, client, value, path = '/api/plans', scopes = legacyScopes.get(client), rechecked = true, caller = {}) => {
+  const call = (method, client, value, path = '/api/plans', scopes = ['plans:create', 'graphs:create', 'jobs:code'], rechecked = true, caller = {}) => {
     const can = scope => scopes?.includes(scope)
     return dispatch(request(method, value), path, client, can,
       scope => can(scope) && (typeof rechecked === 'function' ? rechecked(scope) : rechecked), deny, caller)
