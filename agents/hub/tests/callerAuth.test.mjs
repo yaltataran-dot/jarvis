@@ -700,10 +700,14 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
       { memoryPack: 'private' }, { notify: true }, { research: 'monitoring' }, { task: 'Review my inbox' }]) {
       assert.equal((await api('POST', '/api/jobs', gateway, { ...research, ...extra })).status, 403)
     }
-    const accepted = await api('POST', '/api/jobs', gateway, { ...research, research: 'deep' })
-    assert.equal(accepted.status, 201)
-    assert.equal(accepted.body.agent, 'gpt')
-    assert.equal(accepted.body.by, 'chatgpt-gateway')
+    const unavailable = await api('POST', '/api/jobs', gateway, { ...research, research: 'deep' })
+    assert.equal(unavailable.status, 503)
+    assert.equal((await api('GET', '/api/jobs')).body.jobs.length, 19)
+    await stop()
+    const snapshot = JSON.parse(readFileSync(stateFile))
+    snapshot.jobs.push({ ...researchJobs[1], id: 'j-20261208-000033' })
+    writeFileSync(stateFile, JSON.stringify(snapshot))
+    await start()
     assert.equal((await api('POST', '/api/jobs', gateway, research)).status, 429)
     assert.equal((await api('POST', '/api/jobs', gateway, { ...research, requestKey: 'earlier' })).body.id, ownId)
     assert.equal((await api('GET', '/api/jobs')).body.jobs.length, 20)

@@ -46,7 +46,7 @@ function fixture({ utc = false } = {}) {
   const registrySource = readFileSync(new URL('../registry.mjs', import.meta.url), 'utf8')
   const projectLimits = runInNewContext(registrySource.replace(/^import .*\n/, '').replace(/^export /gm, '') + '\nprojectLimits')
   const context = {
-    ...router, memoryPackOf, memoryRefsOf, createHash, lstatSync, readdirSync, readlinkSync, Date: Clock, state, AGENTS, byId, holdOver, rules, projectLimits, queueFields,
+    ...router, syncDirectory: () => {}, memoryPackOf, memoryRefsOf, createHash, lstatSync, readdirSync, readlinkSync, Date: Clock, state, AGENTS, byId, holdOver, rules, projectLimits, queueFields,
     LOCAL_MODELS: [{ id: 'qwen', lead: ['docs', 'analyze'] }, { id: 'manual', backup: ['review'] }], process: { env: { HUB_DAILY_CODE_AGY: '40' } },
     descriptorOf: a => ({
       id: a.id, label: a.id, connection: { type: 'cli' }, execution: { mode: a.id === 'manual' ? 'manual' : 'auto' },

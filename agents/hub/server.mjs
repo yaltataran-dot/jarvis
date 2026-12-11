@@ -38,7 +38,7 @@ import { createPlanRunner } from './planRunner.mjs'
 import { buildProposalTask, PLAN_LIMITS } from './planCheck.mjs'
 import { markRunning, buildNodeTask } from './graph.mjs'
 import { buildVerifyTask, pickVerifier } from './verify.mjs'
-import { CANDIDATE } from './candidates.mjs'
+import { CANDIDATE, rememberSubmitted } from './candidates.mjs'
 import { hasScope, loadClients } from './clients.mjs'
 import { createDot, validProposals } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
@@ -126,6 +126,9 @@ try {
         !snapshot.candidates.every(item => isRecord(item) && typeof item.id === 'string' &&
           PROJECTS.includes(item.project) && typeof item.fingerprint === 'string' && typeof item.text === 'string' &&
           ['new', 'submitted', 'rejected'].includes(item.status)))) ||
+      ('submittedCandidateHashes' in snapshot && (!Array.isArray(snapshot.submittedCandidateHashes) ||
+        snapshot.submittedCandidateHashes.length > CANDIDATE.submitted ||
+        !snapshot.submittedCandidateHashes.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)))) ||
       ('plans' in snapshot && (!Array.isArray(snapshot.plans) ||
         !snapshot.plans.every(plan => isRecord(plan) && typeof plan.id === 'string' &&
           typeof plan.owner === 'string' && typeof plan.goal === 'string' && PROJECTS.includes(plan.project) &&
@@ -192,8 +195,12 @@ const save = () => {
   if (shuttingDown) return
   const tmp = `${STATE_FILE}.${process.pid}.tmp`
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flush: true })
-  renameSync(tmp, STATE_FILE)
   syncDirectory(DATA)
+  renameSync(tmp, STATE_FILE)
+  // After publication callers must keep the staged work, even if the durability sync fails.
+  try { syncDirectory(DATA) } catch (error) {
+    log('state snapshot directory sync failed after publication', error.code ?? error.message)
+  }
 }
 function syncDirectory(dir) {
   const directory = openSync(dir, 'r')
@@ -1022,6 +1029,7 @@ function memoryFor(job, executor) {
 const textBackupHolds = new Map()
 
 async function availableTextBackup(job) {
+  if (job.by === 'chatgpt-gateway') return null
   const backup = byId(textBackup(job))
   if (!backup || !rules.canReadProject(job, backup.id)) return null
   const hold = state.agents[backup.id]?.hold
@@ -1328,6 +1336,11 @@ async function pump() {
       const job = nextQueued(state.jobs, j => ![...running.values()].some(slot => slot.jobId === j.id) &&
         (j === codeJob || (j.agent === a.id && j.status === 'queued' && !j.workflow)))
       if (!job) continue
+      // Older snapshots can contain gateway research previously routed to GPT.
+      if (job.by === 'chatgpt-gateway' && job.type === 'text' && a.id !== 'dot') {
+        cancelQueuedJob(job, 'hub', 'access')
+        continue
+      }
       // A child job needs a ready helper; any other non-code job is not started on a helper whose state is unknown
       // (it reported no sign of being signed in or available — codex re-audit 07.12.2026). Code jobs have their own
       // order of helpers and move on to the next one.
@@ -2008,7 +2021,11 @@ function createCodeJob(body, by = 'claude', queue = {}, graphNode = null, verifi
   }
   if (verification) verification.node.verifyJobId = job.id
   state.jobs.push(job)
-  try { save() } catch (error) {
+  try {
+    syncDirectory(dir)
+    syncDirectory(join(DATA, 'jobs'))
+    save()
+  } catch (error) {
     if (verification) delete verification.node.verifyJobId
     state.jobs.pop()
     if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
@@ -2332,6 +2349,8 @@ async function handleGraphRequest(req, res, path, client, can, recheck, checkEmp
     if (hasGraphFields(body)) return send(res, 400, { error: 'Поля связи с графом запрещены.' })
     if (typeof body?.requestKey === 'string' && body.requestKey.startsWith('plan-'))
       return send(res, 400, { error: 'Ключи с префиксом plan- зарезервированы.' })
+    if (Array.isArray(body?.nodes) && body.nodes.some(node => ['qwen', 'codex'].includes(node?.executor)) &&
+        (!can('jobs:code') || !recheck('jobs:code'))) return deny()
     const { code, graph, error } = graphs.create(body, client)
     return send(res, code, error ? { error } : graph)
   }
@@ -2433,9 +2452,12 @@ async function handleCandidateRequest(req, res, url, caller, can, recheck, deny)
     const item = state.candidates.find(candidate => candidate.id === route[1] && canRead(candidate))
     if (item) {
       if (item.status === 'new') {
+        const submitted = state.submittedCandidateHashes
         item.status = body.status
+        if (item.status === 'submitted') state.submittedCandidateHashes = rememberSubmitted(submitted ?? [], item.fingerprint)
         try { save() } catch (error) {
           item.status = 'new'
+          state.submittedCandidateHashes = submitted
           throw error
         }
       }
@@ -2641,7 +2663,7 @@ const server = createServer(async (req, res) => {
       if (refreshChatGPT(job, at)) save()
       if (typeof body?.claim !== 'string' || body.claim !== job.inboxClaim) return unavailable()
       const { outcome, report, proposals } = body
-      if (!['done', 'failed'].includes(outcome) || typeof report !== 'string' || !report.length
+      if (!['done', 'failed'].includes(outcome) || typeof report !== 'string' || !report.trim()
           || [...report].length > 40000 || (proposals !== undefined && !validProposals(proposals))) return invalid()
       const receipt = createHash('sha256').update(JSON.stringify([outcome, report, proposals?.map(p =>
         Object.fromEntries(Object.entries(p).sort(([a], [b]) => a.localeCompare(b))))])).digest('hex')
@@ -3054,7 +3076,8 @@ const server = createServer(async (req, res) => {
         let job = existing()
         if (job) return send(res, 200, jobForCaller(job))
         if (atCap()) return capped()
-        const route = selectTool(await workflowInventory('research.public'), { tool: 'research.public', effect: 'read' })[0]
+        const inventory = await workflowInventory('research.public')
+        const route = selectTool(inventory.filter(view => view.id === 'dot'), { tool: 'research.public', effect: 'read' })[0]
         if (!recheck('jobs:research')) return deny()
         job = existing()
         if (job) return send(res, 200, jobForCaller(job))
@@ -3062,18 +3085,6 @@ const server = createServer(async (req, res) => {
         if (!route) return send(res, 503, { error: 'Сейчас нет доступного исполнителя исследования.' })
         const selected = byId(route.agent.id)
         const r = createTextJob(selected, { task: body.task, by: client, research: selected.callbackJobs === true, queue })
-        return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
-      }
-      if (body.agent === 'chatgpt') {
-        if (!['bridge', 'claude'].includes(client) || !can('jobs:create') || !recheck('jobs:create')) return deny()
-        if (body.type !== 'text' || body.research !== undefined) return send(res, 400, { error: 'Нужна текстовая задача.' })
-        const queue = requestFields()
-        if (!queue) return invalidFields()
-        delete queue.deadlineAt
-        const existing = findRequestJob(state.jobs, client, body.requestKey)
-        if (existing) return send(res, 200, jobForCaller(existing))
-        if (blockedMemory()) return
-        const r = createTextJob(byId('chatgpt'), { task: body.task, by: client === 'bridge' ? 'jarvis' : client, notify: body.notify, queue })
         return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
       }
       const directCode = (client === 'claude' || client === 'bridge') && can('jobs:code')
@@ -3090,6 +3101,17 @@ const server = createServer(async (req, res) => {
           send(res, 200, jobForCaller(job))
         else deny()
         return true
+      }
+      if (body.agent === 'chatgpt') {
+        if (!['bridge', 'claude'].includes(client) || !can('jobs:create') || !recheck('jobs:create')) return deny()
+        if (body.type !== 'text' || body.research !== undefined) return send(res, 400, { error: 'Нужна текстовая задача.' })
+        const queue = requestFields()
+        if (!queue) return invalidFields()
+        delete queue.deadlineAt
+        if (repeat()) return
+        if (blockedMemory()) return
+        const r = createTextJob(byId('chatgpt'), { task: body.task, by: client === 'bridge' ? 'jarvis' : client, notify: body.notify, queue })
+        return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
       }
       // Code tasks come straight to the socket from Claude or the authenticated bridge.
       if (body?.type === 'code') {
@@ -3175,7 +3197,7 @@ const server = createServer(async (req, res) => {
       const j = findVisibleJob(m[1])
       const review = j?.lifecycle?.state === 'REVIEW'
       if (!j || (!review && (j.plan || j.graphVerify)) || (j.graph && !can('graphs:control')) || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
-      if (review && (!can('graphs:control') || !recheck('graphs:control'))) return deny()
+      if ((j.graph || review) && (!can('graphs:control') || !recheck('graphs:control'))) return deny()
       const refreshed = j.agent === 'chatgpt' ? refreshChatGPT(j, now(), false) : refreshInboxJob(j, now(), setState)
       if (refreshed) save()
       if (j.workflow && !review) return workflows.cancel(j.id) ? send(res, 200, jobForCaller(j))
