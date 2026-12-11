@@ -45,7 +45,7 @@ const v = (code, node) => (node === undefined ? { code } : { code, node })
  *  - ready: the helper is available now; canRead: it may work on the project; remaining: attempts left today (null = unlimited)
  *  - committed: { helper: attempts } already promised to OTHER plans waiting for approval (parallel plans are counted together)
  *  - reserve: attempts kept for the owner (priority 0 work) per helper.
- * Returns { ok, violations, nodes, fingerprint, cost } — nodes are normalized only when ok.
+ * Returns { ok, violations, nodes, fingerprint, cost, unverifiable } — nodes are normalized only when ok.
  */
 export function checkPlan(plan, ctx) {
   const violations = []
@@ -80,13 +80,14 @@ export function checkPlan(plan, ctx) {
   }
   // Facts about the helpers come from the registry the caller passes in, never from the proposal.
   const cost = {}
+  const unverifiable = []
   for (const node of nodes ?? []) {
     cost[node.executor] = (cost[node.executor] ?? 0) + PLAN_LIMITS.retryFactor
-    // a verification is one more job on ANOTHER helper (the first of gpt, qwen, dot that is not the producer): counted at the upper bound
+    // a verification on another helper is counted at the upper bound
     if (node.verify) {
       const verifier = pickVerifier(node.executor, ctx.verifiers ?? ctx.executors) // the very rule the runtime uses, so the budgeted helper is the one that will run
       if (verifier) cost[verifier] = (cost[verifier] ?? 0) + PLAN_LIMITS.retryFactor
-      else violations.push(v('verify-unavailable', node.id))
+      else unverifiable.push(node.id)
     }
   }
   for (const [id, need] of Object.entries(cost)) {
@@ -96,8 +97,13 @@ export function checkPlan(plan, ctx) {
     else if (facts.remaining !== null && facts.remaining !== undefined && facts.remaining - (ctx.reserve ?? 0) - (ctx.committed?.[id] ?? 0) < need) violations.push(v('over-budget', id))
   }
   if (violations.length) return { ok: false, violations }
-  const fingerprint = createHash('sha256').update(JSON.stringify([ctx.project, nodes.map((n) => [n.id, n.goal, n.deps, n.executor, n.kind, n.priority, n.criteria, n.join, ...(n.verify === true ? ['verify'] : []), ...(n.candidate === true ? ['candidate'] : [])])])).digest('hex')
-  return { ok: true, violations: [], nodes, fingerprint, cost }
+  const fingerprintInput = [ctx.project, nodes.map((n) => [
+    n.id, n.goal, n.deps, n.executor, n.kind, n.priority, n.criteria, n.join,
+    ...(n.verify === true ? ['verify'] : []), ...(n.candidate === true ? ['candidate'] : []),
+  ])]
+  if (unverifiable.length) fingerprintInput.push(unverifiable)
+  const fingerprint = createHash('sha256').update(JSON.stringify(fingerprintInput)).digest('hex')
+  return { ok: true, violations: [], nodes, fingerprint, cost, unverifiable }
 }
 
 /** The task for the proposer: the owner's goal and a catalogue of what exists — no data of any project. */

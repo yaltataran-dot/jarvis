@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { recoverJob, recoverLease, textBackup } from '../jobQueue.mjs'
 import { createGraphRunner } from '../graphRunner.mjs'
 import { checkPlan, PLAN_LIMITS } from '../planCheck.mjs'
-import { CANDIDATE } from '../candidates.mjs'
+import { CANDIDATE, fingerprintOf, rememberSubmitted } from '../candidates.mjs'
 import { buildVerifyTask, pickVerifier, VERIFY } from '../verify.mjs'
 
 const result = 'Verified work records the outcome of each task before starting any downstream task.'
@@ -95,6 +95,7 @@ for (const [label, answer, reason] of [
 test('[SIMULATED] no verifier available fails closed', () => {
   const f = fixture({}, new Map(), { launchVerify: () => ({ error: 'no helper' }) })
   const graph = f.start()
+  assert.equal(graph.nodes[0].verifyWaived, undefined)
   assert.equal(graph.nodes[0].reason, 'verify-unavailable')
   assert.equal(graph.status, 'failed')
 })
@@ -176,6 +177,18 @@ test('[SIMULATED] a verified addition keeps the outbox bounded and evicts handle
   assert.equal(f.state.candidates[0].id, 'old-0')
   assert.ok(!f.state.candidates.some(item => item.id === 'old-1'))
   assert.equal(f.state.candidates.at(-1).text, result)
+  assert.ok(f.snapshots.at(-1).submittedCandidateHashes.includes(fingerprintOf('seed 1')))
+})
+
+test('[SIMULATED] a verified result reports the count when the outbox is full of unhandled entries', () => {
+  const candidates = Array.from({ length: CANDIDATE.outbox }, (_, i) => ({
+    id: 'old-' + i, status: 'new', project: 'tech', text: String(i), fingerprint: fingerprintOf(String(i)),
+  }))
+  const f = fixture({ candidates })
+  const graph = f.start()
+  f.answer(graph)
+  assert.deepEqual(graph.nodes[0].candidate, { status: 'skipped', reason: 'outbox-full', count: 200 })
+  assert.deepEqual(f.state.candidates.map(item => item.id), candidates.map(item => item.id))
 })
 
 const source = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8')
@@ -190,14 +203,14 @@ const deny = () => send(null, 403)
 
 test('[SIMULATED HTTP] candidates require Claude and scope, project rights, newest first and idempotent handling', async () => {
   const state = { candidates: Array.from({ length: 60 }, (_, i) => ({
-    id: 'c-' + i.toString(16).padStart(12, '0'), project: i === 58 ? 'helpers' : 'tech', status: 'new',
+    id: 'c-' + i.toString(16).padStart(12, '0'), project: i === 58 ? 'helpers' : 'tech', status: 'new', fingerprint: fingerprintOf(String(i)),
   })) }
   let saves = 0
   const rules = { canReadProject: ({ project }) => project === 'tech' }
   const { handleCandidateRequest, legacyScopes } = runInNewContext(
     section('async function handleCandidateRequest', 'const registry = loadClients') +
     section('const legacyScopes', 'const legacyEnabled') + ';({ handleCandidateRequest, legacyScopes })',
-    { state, rules, send, Buffer, save: () => saves++ },
+    { state, rules, send, Buffer, rememberSubmitted, save: () => saves++ },
   )
   const call = (id, path = '/api/candidates', body, scope = true, recheck = true) => handleCandidateRequest({
     method: body === undefined ? 'GET' : 'POST',
@@ -218,6 +231,7 @@ test('[SIMULATED HTTP] candidates require Claude and scope, project rights, newe
   assert.equal((await call('claude', handle(59), { status: 'submitted' })).data.status, 'submitted')
   assert.equal((await call('claude', handle(59), { status: 'rejected' })).data.status, 'submitted')
   assert.equal(saves, 1)
+  assert.deepEqual(state.submittedCandidateHashes, [state.candidates[59].fingerprint])
 })
 
 test('[SIMULATED HTTP] verifier jobs are owner-only and cannot create plans or graphs', async () => {
@@ -230,7 +244,7 @@ test('[SIMULATED HTTP] verifier jobs are owner-only and cannot create plans or g
   rules.canReadProject = () => false
   assert.equal(visible(job, 'claude'), false)
   const dispatch = runInNewContext('(async (path, caller) => {' +
-    section("    if (path === '/api/plans' ||", "    if (req.method === 'POST' && path === '/api/jobs')") + '})', { deny })
+    section("    if (path === '/api/plans' ||", "    if (req.method === 'POST' && path === '/api/jobs')") + '})', { deny, keyed: true }) // keyed: the denial under test is the job caller's, not the missing key
   assert.equal((await dispatch('/api/plans', { id: 'claude', job })).status, 403)
   assert.equal((await dispatch('/api/graphs', { id: 'claude', job })).status, 403)
 })
@@ -361,7 +375,18 @@ test('[SIMULATED] missing, foreign and duplicate nonce fields cannot pass verifi
   assert.deepEqual(f.state.candidates, [])
 })
 
-test('[SIMULATED adapters] a running plan reserves Qwen verification capacity from a parallel plan', () => {
+function setQwenVerifier(t, value) {
+  const previous = process.env.HUB_QWEN_VERIFIER
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_QWEN_VERIFIER
+    else process.env.HUB_QWEN_VERIFIER = previous
+  })
+  if (value === undefined) delete process.env.HUB_QWEN_VERIFIER
+  else process.env.HUB_QWEN_VERIFIER = value
+}
+
+test('[SIMULATED adapters] a running plan reserves Qwen verification capacity from a parallel plan', t => {
+  setQwenVerifier(t, '1')
   const graph = { id: 'g-1', key: 'plan-p-aa', status: 'running', project: 'tech',
     nodes: [{ id: 'a', executor: 'gpt', state: 'pending', verify: true }] }
   const state = { jobs: [], plans: [], graphs: [graph] }
@@ -390,9 +415,16 @@ test('[SIMULATED adapters] a running plan reserves Qwen verification capacity fr
     assert.ok(checked.violations.some(({ code }) => code === 'over-budget'))
     assert.equal(pickVerifier('gpt', context('tech', undefined, graph.id).verifiers), 'qwen')
   }
+  Object.assign(graph.nodes[0], { verifyWaived: true, state: 'running', verifyJobId: undefined })
+  const parallel = context('tech', 'p-bb')
+  assert.equal(parallel.executors.gpt.remaining, 28)
+  assert.equal(parallel.executors.qwen.remaining, 11)
 })
 
-test('[SIMULATED adapters] Qwen uses the empty read-only graph code inbox with a verifier link', () => {
+test('[SIMULATED adapters] Qwen uses the empty read-only graph code inbox with a verifier link', t => {
+  setQwenVerifier(t)
+  const ready = { ready: true, canRead: true }
+  assert.equal(pickVerifier('gpt', { gpt: ready, qwen: ready, dot: ready }), 'dot')
   const graph = { id: 'g-1', project: 'tech', owner: 'claude' }
   const node = { id: 'a', jobId: 'producer', goal: 'Review', criteria: 'Complete' }
   const files = new Map()
@@ -408,6 +440,9 @@ test('[SIMULATED adapters] Qwen uses the empty read-only graph code inbox with a
     writeFileSync: (path, data) => files.set(path, data),
     createCodeJob: (...args) => { created = args; return { job: { id: 'q-verify' } } },
   })
+  assert.equal(launch({ graph, node, result }).error, 'verify-unavailable')
+  assert.equal(files.size, 0)
+  process.env.HUB_QWEN_VERIFIER = '1'
   rules.check = () => { throw new RulesBlocked() }
   assert.equal(launch({ graph, node, result }).error, 'verify-unavailable')
   assert.equal(files.size, 0)
@@ -465,7 +500,7 @@ test('[SIMULATED adapters] Qwen executes a verifier with graph limits and return
     section('async function runCode', 'function planCodeRoute') +
     section('function localRunContext', 'function writeAnswer') +
     section('function graphJobView', 'const graphs =') + ';({ runCode, graphJobView })', {
-      state: { agents: {}, jobs: [job] }, now, DATA: 'data', join: (...parts) => parts.join('/'),
+      state: { agents: {}, jobs: [job] }, shuttingDown: false, now, DATA: 'data', join: (...parts) => parts.join('/'),
       running: new Map([['qwen', { jobId: job.id }]]), readFileSync: () => '{"files":[]}',
       byId: id => ({ id, code(options, context) {
         invocation = { options, context }

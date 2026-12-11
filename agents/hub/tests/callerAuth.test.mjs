@@ -190,6 +190,19 @@ test('the common legacy token cannot authenticate ui or override an invalid key'
   assert.equal((await call('GET', '/api/auth/failures')).status, 403)
 })
 
+test('revoking a client in the registry also stops its legacy shared-token access', async () => {
+  const entry = registryClients.find(c => c.id === 'courier')
+  assert.equal((await call('GET', '/api/reference', { 'x-jarvis-client': 'courier', 'x-jarvis-hub-token': token })).status, 200)
+  entry.revoked = true; writeRegistry()
+  try {
+    for (let i = 0; i < 30; i++) {
+      if ((await call('GET', '/api/reference', { 'x-jarvis-client': 'courier', 'x-jarvis-hub-token': token })).status === 403) break
+      await new Promise(r => setTimeout(r, 200))
+    }
+    assert.equal((await call('GET', '/api/reference', { 'x-jarvis-client': 'courier', 'x-jarvis-hub-token': token })).status, 403)
+  } finally { delete entry.revoked; writeRegistry() }
+})
+
 test('the legacy caller token can be disabled', async () => {
   const socket = join(dir, 'no-legacy.sock')
   const second = startHub({ HUB_LEGACY_TOKEN: '0', HUB_SOCKET: socket, HUB_DATA: join(dir, 'no-legacy') })
@@ -517,14 +530,12 @@ test('ChatGPT is a pull-only text agent for bridge and Claude', async () => {
 
 test('coordinator routes require jobs:read and return bounded, visible metadata', { skip: !root }, async t => {
   const gatewayKey = randomBytes(32).toString('base64url')
+  const claudeKey = randomBytes(32).toString('base64url')
   const client = { id: 'chatgpt-gateway', kind: 'external', scopes: ['jobs:read'], keys: [hash(gatewayKey)] }
-  registryClients.push(client)
-  writeRegistry()
-  t.after(() => {
-    registryClients.splice(registryClients.indexOf(client), 1)
-    writeRegistry()
-  })
   const gateway = { 'x-jarvis-client': client.id, 'x-jarvis-key': gatewayKey }
+  const claude = { 'x-jarvis-client': 'claude', 'x-jarvis-key': claudeKey }
+  const legacyClaude = { ...bridgeHeaders, 'x-jarvis-client': 'claude' }
+  const keyedBridge = { 'x-jarvis-client': 'bridge', 'x-jarvis-key': bridgeKey }
   const data = join(dir, 'coordinator')
   const socket = join(dir, 'coordinator.sock')
   mkdirSync(data)
@@ -550,12 +561,14 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   const running = jobs.find(job => job.lifecycle.state === 'RUNNING')
   const foreign = makeJob('RUNNING', 999, false)
   const reviews = Array.from({ length: 105 }, (_, i) => makeJob('REVIEW', 100 + i))
+  const codeReview = { ...makeJob('REVIEW', 998, false), by: 'claude', type: 'code', agent: 'codex',
+    status: 'interrupted', items: [{ n: 1, status: 'interrupted' }] }
   const failures = Array.from({ length: 225 }, (_, i) => makeJob('FAILED', 300 + i))
   const completed = jobs.find(job => job.lifecycle.state === 'COMPLETED')
-  writeFileSync(join(data, 'state.json'), JSON.stringify({ jobs: [...jobs, foreign, ...reviews, ...failures],
+  writeFileSync(join(data, 'state.json'), JSON.stringify({ jobs: [...jobs, foreign, codeReview, ...reviews, ...failures],
     workflowWrites: { receipt: { jobId: completed.id, status: 'started' } },
   }))
-  const journal = [...jobs, ...failures].flatMap(job => {
+  const journal = [...jobs, codeReview, ...failures].flatMap(job => {
     const count = job === running ? 105 : 1
     return Array.from({ length: count }, (_, i) => ({
       event: 'migration', job: job.id, seq: 106 - count + i, to: job.lifecycle.state, from: null, at: since,
@@ -570,9 +583,19 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   mkdirSync(join(data, 'jobs', orphanId, 'work'), { recursive: true })
   writeFileSync(join(data, 'jobs', orphanId, 'work', 'file.txt'), 'staged')
   journal.push({ event: 'created', job: orphanId, seq: 1, to: 'CREATED', at: since })
+  const archivedOrphans = Array.from({ length: 124 }, (_, i) => ({
+    event: 'migration', job: makeJob('FAILED', 2000 + i).id, seq: 1,
+    to: ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMEOUT'][i % 4], at: since,
+  }))
+  journal.push(...archivedOrphans)
   const journalPath = join(data, 'job-transitions.jsonl')
   writeFileSync(journalPath, journal.map(entry => JSON.stringify(entry) + '\n').join('') + 'invalid\n')
-  const instance = startHub({ HUB_DATA: data, HUB_SOCKET: socket })
+  const clients = join(data, 'clients.json')
+  writeFileSync(clients, JSON.stringify({ clients: [
+    ...registryClients.map(entry => entry.id === 'bridge' ? { ...entry, scopes: ['jobs:read', 'jobs:code', 'graphs:control'] } : entry),
+    client, { id: 'claude', kind: 'internal', scopes: ['jobs:read', 'jobs:cancel', 'graphs:control'], keys: [hash(claudeKey)] },
+  ] }), { mode: 0o640 })
+  const instance = startHub({ HUB_DATA: data, HUB_SOCKET: socket, HUB_CLIENTS: clients })
   t.after(() => instance.kill())
   await ready(instance, socket)
   const api = (path, headers = gateway) => call('GET', path, headers, undefined, socket)
@@ -583,10 +606,20 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   }
   const overview = await api('/api/overview')
   assert.equal(overview.status, 200)
+  assert.equal(overview.body.orphansArchived, 0)
   assert.ok(overview.body.warnings.some(warning => warning.includes('corrupt lifecycle journal')))
   assert.ok(!overview.body.needsOwner.some(row => row.job === orphanId))
-  const ownerOverview = await api('/api/overview', { ...bridgeHeaders, 'x-jarvis-client': 'claude' })
+  for (const headers of [legacyClaude, bridgeHeaders, keyedBridge]) {
+    const response = await api('/api/overview', headers)
+    assert.equal(response.status, 200)
+    assert.equal(response.body.orphansArchived, 0)
+    assert.ok(!JSON.stringify(response.body).includes(orphanId))
+  }
+  const ownerOverview = await api('/api/overview', claude)
   assert.equal(ownerOverview.status, 200)
+  assert.equal(ownerOverview.body.orphansArchived, archivedOrphans.length)
+  assert.deepEqual(ownerOverview.body.needsOwner.filter(row => row.reason === 'orphan'),
+    [{ job: orphanId, reason: 'orphan' }])
   assert.ok(ownerOverview.body.needsOwner.some(row => row.job === orphanId && row.reason === 'orphan'))
   assert.ok(readFileSync(journalPath, 'utf8').includes('"event":"orphan"'))
   const { at, rules, counts, active, agents, stuck, overdue, attempts, errors, intermediate, needsOwner } = overview.body
@@ -623,6 +656,15 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   for (const body of [overview.body, history.body, failedHistory.body]) {
     assert.doesNotMatch(JSON.stringify(body), /"task"|"answer"|planted-private-coordinator-text/)
   }
+  const cancel = headers => call('POST', '/api/jobs/' + codeReview.id + '/cancel', headers, {}, socket)
+  assert.equal((await cancel(legacyClaude)).status, 403)
+  const cancelled = await cancel(claude)
+  assert.equal(cancelled.status, 200)
+  assert.equal(cancelled.body.lifecycle.state, 'CANCELLED')
+  assert.equal(cancelled.body.items[0].status, 'cancelled')
+  assert.ok(readFileSync(journalPath, 'utf8').trim().split('\n').filter(line => line.startsWith('{'))
+    .map(line => JSON.parse(line)).some(entry => entry.job === codeReview.id && entry.to === 'CANCELLED' && entry.actor === 'claude'))
+  assert.equal((await cancel(claude)).status, 409)
 })
 
 test('gateway inbox claims and results are atomic, durable, scoped and announceable', { skip: !root }, async () => {
@@ -671,10 +713,14 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
       { memoryPack: 'private' }, { notify: true }, { research: 'monitoring' }, { task: 'Review my inbox' }]) {
       assert.equal((await api('POST', '/api/jobs', gateway, { ...research, ...extra })).status, 403)
     }
-    const accepted = await api('POST', '/api/jobs', gateway, { ...research, research: 'deep' })
-    assert.equal(accepted.status, 201)
-    assert.equal(accepted.body.agent, 'gpt')
-    assert.equal(accepted.body.by, 'chatgpt-gateway')
+    const unavailable = await api('POST', '/api/jobs', gateway, { ...research, research: 'deep' })
+    assert.equal(unavailable.status, 503)
+    assert.equal((await api('GET', '/api/jobs')).body.jobs.length, 19)
+    await stop()
+    const snapshot = JSON.parse(readFileSync(stateFile))
+    snapshot.jobs.push({ ...researchJobs[1], id: 'j-20261208-000033' })
+    writeFileSync(stateFile, JSON.stringify(snapshot))
+    await start()
     assert.equal((await api('POST', '/api/jobs', gateway, research)).status, 429)
     assert.equal((await api('POST', '/api/jobs', gateway, { ...research, requestKey: 'earlier' })).body.id, ownId)
     assert.equal((await api('GET', '/api/jobs')).body.jobs.length, 20)

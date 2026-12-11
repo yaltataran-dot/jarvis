@@ -81,11 +81,12 @@ test('parallel plans are counted together: attempts promised to other waiting pl
 test('5.7: verify/candidate flags in plans: candidate needs verify, flags are boolean, verification costs a second helper and needs one available', () => {
   const ok = checkPlan({ nodes: [node('a', { verify: true, candidate: true })] }, ctx())
   assert.equal(ok.ok, true)
-  assert.deepEqual(ok.cost, { gpt: 2, qwen: 2 }) // producer gpt, verifier = first other ready helper (qwen)
+  assert.deepEqual(ok.cost, { gpt: 2, dot: 2 }) // producer gpt, verifier = first other ready TRUSTED helper (qwen is no longer a verifier, 11.12 live test)
   assert.ok(codes(checkPlan({ nodes: [node('a', { candidate: true })] }, ctx())).includes('candidate-needs-verify'))
   assert.ok(codes(checkPlan({ nodes: [node('a', { verify: 'yes' })] }, ctx())).includes('bad-flag'))
   const alone = ctx({ executors: { gpt: { ready: true, canRead: true, remaining: 30 } } })
-  assert.ok(codes(checkPlan({ nodes: [node('a', { verify: true })] }, alone)).includes('verify-unavailable'))
+  const lone = checkPlan({ nodes: [node('a', { verify: true })] }, alone) // 5.8 follow-up: not rejected, not silently degraded: reported as unverifiable and told to the owner
+  assert.equal(lone.ok, true); assert.deepEqual(lone.unverifiable, ['a']); assert.deepEqual(lone.cost, { gpt: 2 }) // the producer only: no verifier cost is reserved
   const without = checkPlan({ nodes: [node('a')] }, ctx()), withFlag = checkPlan({ nodes: [node('a', { verify: true })] }, ctx())
   assert.notEqual(without.fingerprint, withFlag.fingerprint) // the approval fingerprint covers the verification flags
 })
