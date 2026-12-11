@@ -12,15 +12,15 @@ export const VERIFY = Object.freeze({
 })
 
 /**
- * A verifier is any ready helper other than the producer; text helpers (gpt, qwen, dot) in this preference order.
- * Codex and GPT share one sign-in (same slot): when they share it, the other one is never chosen while the producer holds the slot is not
- * a concern here because jobs are queued one at a time; the caller still routes through the hub queue. `facts[id]` = {ready, canRead}.
+ * A verifier is a ready text helper with project read access other than the producer.
+ * Qwen's code verifier requires explicit opt-in. Prefer a different sign-in where possible.
  */
 export function pickVerifier(producer, facts, { order = ['gpt', 'qwen', 'dot'], sharesSignIn = (a, b) => ['gpt', 'codex'].includes(a) && ['gpt', 'codex'].includes(b) } = {}) {
+  const allowQwen = process.env.HUB_QWEN_VERIFIER === '1'
   // First pass: a helper on a different sign-in than the producer; second pass: any other helper (the hub queue still never runs a shared slot twice at once).
   for (const pass of [0, 1]) {
     for (const id of order) {
-      if (id === producer || (pass === 0 && sharesSignIn(id, producer))) continue
+      if (id === producer || (id === 'qwen' && !allowQwen) || (pass === 0 && sharesSignIn(id, producer))) continue
       const f = facts?.[id]
       if (f?.ready && f.canRead) return id
     }

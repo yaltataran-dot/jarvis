@@ -114,7 +114,7 @@ export function createGraph({ id, owner, project, nodes, createdAt, key = null, 
 }
 
 /** Nodes that may start now: all dependencies done (or, for a partial join, final with at least one done),
- * ordered by priority then id, within the parallel budget and without write-set clashes. Pure: changes nothing. */
+ * ordered by urgency, priority then id, within the parallel budget and without write-set clashes. Pure: changes nothing. */
 export function nextBatch(graph, { maxParallel = graph.limits.maxParallel, busyWrites = [] } = {}) {
   const nodes = byId(graph)
   const running = graph.nodes.filter((n) => n.state === 'running')
@@ -122,7 +122,7 @@ export function nextBatch(graph, { maxParallel = graph.limits.maxParallel, busyW
   if (room <= 0 || graph.status !== 'running') return []
   const taken = [...busyWrites, ...running.map((n) => n.writes)]
   const chosen = []
-  const ready = graph.nodes.filter((n) => n.state === 'pending' && depsSettled(n, nodes)).sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : 1))
+  const ready = graph.nodes.filter((n) => n.state === 'pending' && depsSettled(n, nodes)).sort((a, b) => Number(Boolean(b.urgent)) - Number(Boolean(a.urgent)) || a.priority - b.priority || (a.id < b.id ? -1 : 1))
   for (const node of ready) {
     if (room <= 0) break
     if (taken.some((w) => writeConflict(node.writes, w))) continue
@@ -192,11 +192,14 @@ export function cascade(graph) {
 }
 
 /** Owner cancel: pending nodes are cancelled at once; running ones are returned so the runner cancels their jobs. */
-export function cancelGraph(graph, at = null) {
-  if (!['running', 'cancelling'].includes(graph.status)) return [] // a finished graph keeps its outcome; a second cancel changes nothing
-  if (graph.status === 'running') graph.cancellingAt = at
-  graph.status = graph.status === 'running' ? 'cancelling' : graph.status
-  for (const n of graph.nodes) if (n.state === 'pending') { n.state = 'cancelled'; n.reason = 'owner-cancelled' }
+export function cancelGraph(graph, at = null, reason = 'owner-cancelled') {
+  if (!['running', 'paused', 'cancelling'].includes(graph.status)) return [] // a finished graph keeps its outcome; a second cancel changes nothing
+  if (graph.status !== 'cancelling') {
+    graph.cancellingAt = at
+    if (reason !== 'owner-cancelled') graph.cancelReason = reason
+    graph.status = 'cancelling'
+  }
+  for (const n of graph.nodes) if (n.state === 'pending') { n.state = 'cancelled'; n.reason = graph.cancelReason ?? reason }
   const running = graph.nodes.filter((n) => n.state === 'running')
   if (!running.length) graph.status = 'cancelled'
   return running
@@ -223,9 +226,11 @@ export function viewOf(graph) {
     nodes: graph.nodes.map((n) => ({ id: n.id, goal: n.goal.slice(0, 200), executor: n.executor, kind: n.kind, deps: n.deps, priority: n.priority,
       ...(n.phase ? { phase: n.phase } : {}),
       ...(n.suspect ? { suspect: n.suspect } : {}),
+      ...(n.verification ? { verification: n.verification } : {}),
       ...(n.verdict ? { verdict: { verdict: n.verdict.verdict, reason: n.verdict.reason, verifier: n.verdict.verifier } } : {}),
       ...(typeof n.candidate === 'object' && n.candidate ? { candidate: n.candidate } : {}),
       writes: n.writes, join: n.join, state: n.state, jobId: n.jobId, reason: n.reason, criteria: n.criteria, resultPreview: n.result ? n.result.slice(0, 200) : null })),
+    ...(graph.announcedAt ? { announcedAt: graph.announcedAt } : {}),
     parallelNow: graph.nodes.filter((n) => n.state === 'running').map((n) => n.id),
   }
 }
