@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { checkPlan, parsePlan, PLAN_LIMITS } from './planCheck.mjs'
 import { PROJECTS } from './router.mjs'
 
+const VOICE_TTL_MS = 10 * 60_000
 const PROPOSAL_MAX_MS = 30 * 60_000
 const KEEP_FINISHED = 100
 const KEEP_KEYS = 1000
@@ -15,7 +16,9 @@ function view(plan) {
     id, project, goal, status, createdAt, checkedAt, graphId, violations, proposals,
     ...(plan.rules !== undefined ? { rules: plan.rules } : {}),
     ...(proposalText !== undefined ? { preview: proposalText.slice(0, 300) } : {}),
-    ...(['checked', 'approved'].includes(status) ? { nodes: plan.nodes, cost: plan.cost, fingerprint: plan.fingerprint } : {}),
+    ...(['checked', 'approved'].includes(status) ? {
+      nodes: plan.nodes, cost: plan.cost, fingerprint: plan.fingerprint, unverifiable: plan.unverifiable ?? [],
+    } : {}),
   })
 }
 
@@ -156,8 +159,8 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
             ? { ok: false, violations: [{ code: 'too-long' }] }
             : validate(text, ctx)
           if (result.ok) {
-            const { nodes, fingerprint, cost } = result
-            store(plan, { status: 'checked', proposalText, checkedAt: now(), nodes, fingerprint, cost, violations: [], rules })
+            const { nodes, fingerprint, cost, unverifiable } = result
+            store(plan, { status: 'checked', proposalText, checkedAt: now(), nodes, fingerprint, cost, unverifiable, violations: [], rules })
           } else if (!blocked && plan.proposals < PLAN_LIMITS.proposals) {
             launch(plan, result.violations.map(({ code }) => ({ code })), proposalText, rules)
           } else {
@@ -170,7 +173,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     }
   }
 
-  function approve(id, client, authorize = () => true) {
+  function approve(id, client, authorize = () => true, voiceOffer) {
     const owner = typeof client === 'string' ? client : client?.id
     if (client?.job?.graph || client?.graph || client?.job?.plan || client?.plan || client?.job?.graphVerify || client?.graphVerify)
       return failure(403, 'Задание не может одобрять планы.')
@@ -195,13 +198,15 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
       return { ...failure(409, 'План не прошёл повторную проверку.'), plan: view(plan) }
     }
     const checked = validate(plan.proposalText, ctx)
-    if (!checked.ok || checked.fingerprint !== plan.fingerprint) {
+    const unverifiable = plan.unverifiable ?? []
+    if (!checked.ok || checked.fingerprint !== plan.fingerprint ||
+        JSON.stringify(checked.unverifiable) !== JSON.stringify(unverifiable)) {
       reject(plan, checked.ok ? ['fingerprint-changed'] : checked.violations.map(v => v.code), rules)
       return { ...failure(409, 'План не прошёл повторную проверку.'), plan: view(plan) }
     }
-    const approved = graph => ({ status: 'approved', graphId: graph.id, rules })
+    const approved = graph => ({ status: 'approved', graphId: graph.id, rules, ...(voiceOffer ? { voiceOffer } : {}) })
     const result = graphs.create({ project: plan.project, nodes: checked.nodes, requestKey: `plan-${id}` }, client,
-      graph => update(plan, approved(graph)))
+      graph => update(plan, approved(graph)), unverifiable)
     if (!result.graph || ![200, 201].includes(result.code)) {
       store(plan, { rules })
       return result
@@ -210,13 +215,59 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
     return { code: result.code, plan: view(plan), graph: result.graph }
   }
 
-  function cancel(id) {
+  function cancel(id, voiceOffer) {
     const plan = find(id)
     if (!plan) return false
     expire(plan)
     if (plan.status !== 'checked') return false
-    store(plan, { status: 'cancelled', rules: decisionContext(plan).rules })
+    store(plan, { status: 'cancelled', rules: decisionContext(plan).rules, ...(voiceOffer ? { voiceOffer } : {}) })
     return view(plan)
+  }
+
+  function voiceHash(plan, seq, token) {
+    return createHash('sha256').update(JSON.stringify([plan.id, plan.fingerprint, plan.owner, seq, token, ...(plan.unverifiable?.length ? [plan.unverifiable] : [])])).digest()
+  }
+
+  function voiceOffer({ id }, owner) {
+    const offeredAt = Date.parse(now())
+    const matches = state.plans.filter(plan => plan.status === 'checked' && visible(plan, owner) &&
+      (id === undefined || plan.id === id) && offeredAt < Date.parse(plan.checkedAt) + PLAN_LIMITS.ttlMs)
+    if (!matches.length) return { reason: 'missing' }
+    if (matches.length > 1) return { reason: 'ambiguous' }
+    const [plan] = matches
+    const seq = decisionContext(plan).rules?.seq
+    const expiresAt = new Date(Math.min(offeredAt + VOICE_TTL_MS, Date.parse(plan.checkedAt) + PLAN_LIMITS.ttlMs)).toISOString()
+    const token = randomBytes(32).toString('hex')
+    store(plan, { voiceOffer: { hash: voiceHash(plan, seq, token).toString('hex'), seq, expiresAt } })
+    const nodes = plan.nodes.map(node => ({ goal: node.goal.slice(0, 200) }))
+    const ids = [...(plan.unverifiable ?? [])]
+    return { id: plan.id, token, expiresAt, nodes, count: nodes.length, unverifiable: { count: ids.length, ids } }
+  }
+
+  function voiceDecision({ id, token, decision }, owner, authorize) {
+    const plan = find(id)
+    const offer = plan?.voiceOffer
+    const conflict = reason => ({ code: 409, reason })
+    if (!plan || !visible(plan, owner) || !/^[a-f0-9]{64}$/.test(offer?.hash ?? '') ||
+        typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token) || !['approve', 'reject'].includes(decision) ||
+        !timingSafeEqual(voiceHash(plan, offer.seq, token), Buffer.from(offer.hash, 'hex')))
+      return conflict('invalid')
+    if (!(Date.parse(now()) < Date.parse(offer.expiresAt))) return conflict('expired')
+    if (offer.seq !== decisionContext(plan).rules?.seq) return conflict('invalid')
+    if (offer.decision) {
+      if (offer.decision !== 'approve' || decision !== 'approve' || plan.status !== 'approved') return conflict('used')
+      const result = approve(id, owner, authorize)
+      return result.graph ? { ...result, replay: true } : result
+    }
+    if (plan.status !== 'checked') return conflict('invalid')
+    const consumed = { ...offer, decision }
+    if (decision === 'reject') {
+      const cancelled = cancel(id, consumed)
+      return cancelled ? { code: 200, plan: cancelled } : conflict('expired')
+    }
+    const result = approve(id, owner, authorize, consumed)
+    if (!result.graph && result.code !== 403) store(plan, { voiceOffer: consumed })
+    return result
   }
 
   function recoverOnStart() {
@@ -229,7 +280,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
   }
 
   return {
-    create, tick, approve, cancel, recoverOnStart,
+    create, tick, approve, cancel, voiceOffer, voiceDecision, recoverOnStart,
     get(id, owner) {
       const plan = find(id)
       return plan && visible(plan, owner) ? view(plan) : null
