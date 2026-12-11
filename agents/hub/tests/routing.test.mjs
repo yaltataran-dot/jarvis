@@ -391,8 +391,8 @@ test('[REAL] GET /api/overview scores only jobs visible to each reader', () => {
   f.state.agents.codex = { hold: { kind: 'limit', at, until: '2026-12-10T13:00:00Z' } }
   Object.assign(f.context, {
     send, deny, can: scope => scope === 'jobs:read', res: null, scoreHelper, visibleHelperStats, MAX_ATTEMPTS: 4, KEEP_JOBS: 100,
-    STATES: ['COMPLETED', 'FAILED'], TERMINAL: ['COMPLETED', 'FAILED'], recoveryWarnings: [],
-    lifecycle: { overviewEntries: (_visible, includeOrphans) => includeOrphans ? [{ event: 'orphan', job: 'orphan-id' }] : [] },
+    STATES: ['CREATED', 'COMPLETED', 'FAILED'], TERMINAL: ['COMPLETED', 'FAILED'], recoveryWarnings: [],
+    lifecycle: { overviewEntries: (_visible, includeOrphans) => includeOrphans ? [{ event: 'orphan', job: 'orphan-id', to: 'CREATED' }] : [] },
   })
   f.context.rules.status = () => ({ mode: 'active' })
   const overview = runInNewContext([
@@ -411,8 +411,8 @@ test('[REAL] GET /api/overview scores only jobs visible to each reader', () => {
   }
   const agent = result => result.data.agents.find(agent => agent.id === 'codex')
   assert.equal(bridge.status, 200)
-  assert.deepEqual(bridge.data.counts.byState, { COMPLETED: 5, FAILED: 0 })
-  assert.deepEqual(claude.data.counts.byState, { COMPLETED: 10, FAILED: 5 })
+  assert.deepEqual(bridge.data.counts.byState, { CREATED: 0, COMPLETED: 5, FAILED: 0 })
+  assert.deepEqual(claude.data.counts.byState, { CREATED: 0, COMPLETED: 10, FAILED: 5 })
   assert.deepEqual(agent(bridge).score, { quality: 1, speedMs: 2000, cost: 'quota' })
   assert.deepEqual(agent(claude).score, { quality: 10 / 15, speedMs: 7000, cost: 'quota' })
   assert.deepEqual(agent(unkeyed).score, { quality: 0.5, speedMs: 2000, cost: 'quota' })

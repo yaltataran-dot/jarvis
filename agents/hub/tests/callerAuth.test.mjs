@@ -570,6 +570,11 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   mkdirSync(join(data, 'jobs', orphanId, 'work'), { recursive: true })
   writeFileSync(join(data, 'jobs', orphanId, 'work', 'file.txt'), 'staged')
   journal.push({ event: 'created', job: orphanId, seq: 1, to: 'CREATED', at: since })
+  const archivedOrphans = Array.from({ length: 124 }, (_, i) => ({
+    event: 'migration', job: makeJob('FAILED', 2000 + i).id, seq: 1,
+    to: ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMEOUT'][i % 4], at: since,
+  }))
+  journal.push(...archivedOrphans)
   const journalPath = join(data, 'job-transitions.jsonl')
   writeFileSync(journalPath, journal.map(entry => JSON.stringify(entry) + '\n').join('') + 'invalid\n')
   const clients = join(data, 'clients.json')
@@ -588,15 +593,20 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   }
   const overview = await api('/api/overview')
   assert.equal(overview.status, 200)
+  assert.equal(overview.body.orphansArchived, 0)
   assert.ok(overview.body.warnings.some(warning => warning.includes('corrupt lifecycle journal')))
   assert.ok(!overview.body.needsOwner.some(row => row.job === orphanId))
   for (const headers of [legacyClaude, bridgeHeaders, keyedBridge]) {
     const response = await api('/api/overview', headers)
     assert.equal(response.status, 200)
+    assert.equal(response.body.orphansArchived, 0)
     assert.ok(!JSON.stringify(response.body).includes(orphanId))
   }
   const ownerOverview = await api('/api/overview', claude)
   assert.equal(ownerOverview.status, 200)
+  assert.equal(ownerOverview.body.orphansArchived, archivedOrphans.length)
+  assert.deepEqual(ownerOverview.body.needsOwner.filter(row => row.reason === 'orphan'),
+    [{ job: orphanId, reason: 'orphan' }])
   assert.ok(ownerOverview.body.needsOwner.some(row => row.job === orphanId && row.reason === 'orphan'))
   assert.ok(readFileSync(journalPath, 'utf8').includes('"event":"orphan"'))
   const { at, rules, counts, active, agents, stuck, overdue, attempts, errors, intermediate, needsOwner } = overview.body
