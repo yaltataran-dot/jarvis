@@ -1,3 +1,4 @@
+import { WRITE_KINDS } from './router.mjs'
 import { fromLegacy, MAX_ATTEMPTS, setState, unknownOutcome } from './jobLifecycle.mjs'
 
 const projects = new Set(['tech', 'helpers', 'jarvis', 'yug-transfer'])
@@ -152,7 +153,8 @@ export function resetRetry(job) {
     if (item.status === 'running') item.status = 'queued'
   }
   if (job.type === 'code') {
-    job.tried = (job.tried ?? []).filter(attempt => attempt.agent !== job.agent)
+    job.tried = (job.tried ?? []).filter(attempt => attempt.agent !== job.agent || attempt.partialWrites ||
+      job.route?.handoffs?.some(handoff => handoff.from === attempt.agent))
     job.agent = null
   }
 }
@@ -168,7 +170,9 @@ export function recoverLease(job, at, changeState = setState, restart = false) {
   if (job.status === 'cancelled' || !['CLAIMED', 'RUNNING'].includes(state)) return false
   const reason = restart ? 'restart' : 'lease-expired'
   const context = { at, reason, actor: 'recovery' }
-  if (!job.graphVerify && unknownOutcome(job)) {
+  const possibleCodeWrite = job.type === 'code' && !job.readOnly && WRITE_KINDS.includes(job.kind ?? 'code') &&
+    job.tried?.at(-1)?.agent === job.agent && Boolean(job.agent)
+  if (!job.graphVerify && (possibleCodeWrite || unknownOutcome(job))) {
     if (state === 'CLAIMED' && !changeState(job, 'running', { ...context, reason: 'unknown-outcome' })) return false
     if (!changeState(job, 'interrupted', { ...context, state: 'REVIEW', reason: 'unknown-outcome' })) return false
     job.note = 'Сервис не подтвердил изменение. Автоматического повтора не будет.'
