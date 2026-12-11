@@ -232,6 +232,9 @@ const internal = Object.freeze(['jarvis', 'tech', 'helpers', 'yug-transfer'])
 const external = Object.freeze(['tech', 'helpers', 'yug-transfer'])
 export const RULE_READ_PROJECTS = Object.freeze({
   codex: internal, qwen: internal, gpt: internal, dot: external, chatgpt: external, claude: internal,
+  // 5.8: the bridge is the owner's voice channel. It owns plans/graphs it creates (voice goal -> plan -> approve -> control),
+  // which needs the same project reading as the owner's own client. It is never an executor; no rule is delivered to it.
+  bridge: internal,
 })
 
 export function applicable(manifest, executor, project, { canRead, dotVisible, redactDotRecord } = {}) {
