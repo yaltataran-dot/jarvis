@@ -99,7 +99,7 @@ export function publicForDot(task) {
 const readOnlyText = job => job.type === 'text' && !job.workflow && (!job.parent || job.readOnlyResearch === true)
 
 function textBackupCandidate(job) {
-  if (job.graph || job.plan || !readOnlyText(job) || job.tried?.length > 1) return null
+  if (job.graph || job.plan || job.graphVerify || !readOnlyText(job) || job.tried?.length > 1) return null
   return job.agent === 'dot' ? 'gpt' : job.agent === 'gpt' ? 'dot' : null
 }
 
@@ -168,13 +168,15 @@ export function recoverLease(job, at, changeState = setState, restart = false) {
   if (job.status === 'cancelled' || !['CLAIMED', 'RUNNING'].includes(state)) return false
   const reason = restart ? 'restart' : 'lease-expired'
   const context = { at, reason, actor: 'recovery' }
-  if (unknownOutcome(job)) {
+  if (!job.graphVerify && unknownOutcome(job)) {
     if (state === 'CLAIMED' && !changeState(job, 'running', { ...context, reason: 'unknown-outcome' })) return false
     if (!changeState(job, 'interrupted', { ...context, state: 'REVIEW', reason: 'unknown-outcome' })) return false
     job.note = 'Сервис не подтвердил изменение. Автоматического повтора не будет.'
-  } else if ((!restart && Date.parse(job.deadlineAt) <= Date.parse(at)) || (!job.workflow && attempt >= MAX_ATTEMPTS)) {
-    if (!changeState(job, 'failed', { ...context, state: restart ? 'FAILED' : 'TIMEOUT' })) return false
-    job.note = restart ? 'Достигнут предел попыток после перезапуска.' : 'Срок аренды исполнителя истёк.'
+  } else if (job.graphVerify || (!restart && Date.parse(job.deadlineAt) <= Date.parse(at)) || (!job.workflow && attempt >= MAX_ATTEMPTS)) {
+    const cancelled = restart && job.graphVerify
+    if (!changeState(job, cancelled ? 'cancelled' : 'failed', { ...context, state: cancelled ? 'CANCELLED' : restart ? 'FAILED' : 'TIMEOUT' })) return false
+    job.note = restart && job.graphVerify ? 'Исход проверки после перезапуска неизвестен.'
+      : restart ? 'Достигнут предел попыток после перезапуска.' : 'Срок аренды исполнителя истёк.'
   } else {
     if (!changeState(job, 'queued', { ...context, state: 'RETRY' })) return false
     if (job.agent === 'dot') job.resumeDot = true
@@ -204,7 +206,7 @@ export function recoverJob(job, at, readAnswer, summarize, findAgent = () => nul
     Object.assign(job.items[0], { status: 'done', text: answer, ...(job.type === 'text' ? { summary: summarize(answer) } : {}) })
     return
   }
-  if (readOnlyText(job) && job.agent === 'dot' && !job.acceptedAt && !job.lifecycle) {
+  if (!job.graphVerify && readOnlyText(job) && job.agent === 'dot' && !job.acceptedAt && !job.lifecycle) {
     if (!changeState(job, 'queued', { state: 'RETRY', at, reason: 'restart', actor: 'recovery' })) return
     if (job.lifecycle) {
       job.resumeDot = true
@@ -214,8 +216,8 @@ export function recoverJob(job, at, readAnswer, summarize, findAgent = () => nul
     job.items[0].status = 'queued'
     return
   }
-  if (job.lifecycle && (unknownOutcome(job) || job.lifecycle.attempt >= MAX_ATTEMPTS ||
-      !job.acceptedAt || !textBackup(job))) return recoverLease(job, at, changeState, true)
+  if (job.graphVerify || (job.lifecycle && (unknownOutcome(job) || job.lifecycle.attempt >= MAX_ATTEMPTS ||
+      !job.acceptedAt || !textBackup(job)))) return recoverLease(job, at, changeState, true)
   const restartReason = 'Служба перезапустилась во время задачи.'
   const denied = job.acceptedAt && dotBackupDenied(job)
   if (job.acceptedAt && readOnlyText(job)) {

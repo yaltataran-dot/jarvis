@@ -438,7 +438,7 @@ test('[SIMULATED adapters] proposer uses the registry catalogue and saves a read
     section('function planContext(', 'const plans = createPlanRunner') + '\n;({ launchPlanProposal, planContext, localRunContext })', {
       state, save: () => snapshots.push(structuredClone(state)), now: () => new Date().toISOString(),
       byId: id => agents[id], kindOrder: () => ['codex'], graphExecutors: ['gpt', 'qwen', 'dot', 'codex'], CODE_RESERVE: 8, PLAN_LIMITS,
-      DAILY_UNIT: { text: 'text-tasks', code: 'code-attempts' }, DAILY_TEXT: 30, today: () => 'today',
+      DAILY_UNIT: { text: 'text-tasks', code: 'code-attempts' }, DAILY_TEXT: 30, today: () => 'today', codeToday: () => 0,
       rules: { canReadProject: (_job, id) => id !== 'dot', status: () => ({ mode: 'required', seq: 7, reason }), check() {} },
       routingView: agent => ({
         descriptor: { categories: agent.kinds, execution: { mode: 'auto' } },

@@ -16,7 +16,7 @@
  *   takes its finished pictures to the queue's own channel and writes back here what the queue answered (item.queue).
  */
 import { createServer } from 'node:http'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { chmodSync, chownSync, closeSync, copyFileSync, fsyncSync, openSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { resolve, join, dirname } from 'node:path'
@@ -36,6 +36,8 @@ import { createGraphRunner } from './graphRunner.mjs'
 import { createPlanRunner } from './planRunner.mjs'
 import { buildProposalTask, PLAN_LIMITS } from './planCheck.mjs'
 import { markRunning, buildNodeTask } from './graph.mjs'
+import { buildVerifyTask, pickVerifier } from './verify.mjs'
+import { CANDIDATE } from './candidates.mjs'
 import { hasScope, loadClients } from './clients.mjs'
 import { createDot, validProposals } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
@@ -119,6 +121,10 @@ try {
         !snapshot.jobs.every(job => isRecord(job) && typeof job.id === 'string'))) ||
       ('graphs' in snapshot && (!Array.isArray(snapshot.graphs) ||
         !snapshot.graphs.every(graph => isRecord(graph) && Array.isArray(graph.nodes) && graph.nodes.every(isRecord)))) ||
+      ('candidates' in snapshot && (!Array.isArray(snapshot.candidates) || snapshot.candidates.length > CANDIDATE.outbox ||
+        !snapshot.candidates.every(item => isRecord(item) && typeof item.id === 'string' &&
+          PROJECTS.includes(item.project) && typeof item.fingerprint === 'string' && typeof item.text === 'string' &&
+          ['new', 'submitted', 'rejected'].includes(item.status)))) ||
       ('plans' in snapshot && (!Array.isArray(snapshot.plans) ||
         !snapshot.plans.every(plan => isRecord(plan) && typeof plan.id === 'string' &&
           typeof plan.owner === 'string' && typeof plan.goal === 'string' && PROJECTS.includes(plan.project) &&
@@ -127,6 +133,7 @@ try {
           (!['checked', 'approved'].includes(plan.status) || (Array.isArray(plan.nodes) && isRecord(plan.cost) &&
             typeof plan.proposalText === 'string' && typeof plan.fingerprint === 'string' &&
             Number.isFinite(Date.parse(plan.checkedAt))))))) ||
+      ('verifySecret' in snapshot && (typeof snapshot.verifySecret !== 'string' || !/^[a-f0-9]{64}$/.test(snapshot.verifySecret))) ||
       ['agents', 'daily', 'dailyCodeUtc', 'workflowWrites', 'planKeys'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
     throw new Error('Invalid state snapshot')
   }
@@ -137,6 +144,8 @@ try {
     if (process.env.HUB_ALLOW_EMPTY_STATE !== '1') process.exit(1)
   }
 }
+
+state.verifySecret ??= randomBytes(32).toString('hex')
 
 const dot = process.env.JARVIS_DOT_TOKEN ? createDot({
   data: DATA,
@@ -456,7 +465,7 @@ for (const j of state.jobs) {
     ...(j.agent === 'chatgpt' && Number.isFinite(Date.parse(j.acceptedAt))
       ? { at: j.acceptedAt, holder: j.agent } : {}),
   }))) continue
-  if (j.lifecycle.state === 'RETRY') queueRetry(j, now(), setState)
+  if (j.lifecycle.state === 'RETRY' && !j.graphVerify) queueRetry(j, now(), setState)
   const at = now()
   const expiredClaim = expiredInbox(j, at)
   recoverJob(j, at, () => readAnswer(j), summaryOf, byId, setState)
@@ -688,7 +697,7 @@ async function agentView(a, visibleJob = () => true) {
   const st = await a.status().catch((e) => ({ error: e.message }))
   const slot = running.get(a.id)
   const job = slot && state.jobs.find(job => job.id === slot.jobId)
-  const r = (job?.graph || job?.plan) && !visibleJob(job) ? null : slot
+  const r = (job?.graph || job?.plan || job?.graphVerify) && !visibleJob(job) ? null : slot
   const queued = state.jobs.filter((j) => j.agent === a.id && j.status === 'queued' && visibleJob(j)).length
   if (a.id === 'chatgpt') return {
     id: a.id, title: a.title, role: a.role, capabilities: a.capabilities, delegation: [],
@@ -963,7 +972,7 @@ function localRunContext(job, slot) {
       log('intermediate journal write failed', job.id, error.code ?? error.name)
     }
   }
-  return { ...(job.plan ? { toolsDisabled: true } : {}), onOutput, onChild(child, spawned = child) {
+  return { ...((job.plan || job.graphVerify) ? { toolsDisabled: true } : {}), onOutput, onChild(child, spawned = child) {
     if (shuttingDown) {
       child.kill('SIGTERM')
       return
@@ -1095,7 +1104,7 @@ async function runText(job) {
     job.note = held ? `${res.error} Повторов не будет.` : res.error
     return
   }
-  if (agent.id === 'gpt') state.dailyText = { [today()]: (state.dailyText?.[today()] ?? 0) + 1 }
+  if (agent.id === 'gpt' && !job.graphVerify) state.dailyText = { [today()]: (state.dailyText?.[today()] ?? 0) + 1 }
   const dir = join(DATA, 'jobs', job.id)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   writeAnswer(dir, res.text)
@@ -1246,11 +1255,24 @@ async function pump() {
   try {
     const reason = rules.status().reason ?? null
     if (reason) {
-      for (const job of state.jobs) if (job.status === 'queued') rulesBlocked(job, reason)
+      for (const job of state.jobs) if (job.status === 'queued') {
+        if (job.graphVerify) failVerifierAdmission(job)
+        else rulesBlocked(job, reason)
+      }
       return
     }
     let expired = false
     for (const job of state.jobs) {
+      if (job.status === 'queued' && job.graphVerify) {
+        const id = job.agent ?? job.order?.[0]
+        const agent = byId(id)
+        if (!agent || !helperAvailable(agent) || !rules.canReadProject(job, job.by) ||
+            !rules.canReadProject(job, id) || verifierRemaining(agent) <= CODE_RESERVE ||
+            (job.type === 'code' && codeTakeReason(agent, job))) {
+          failVerifierAdmission(job)
+          continue
+        }
+      }
       if (job.status === 'queued') rulesBlocked(job, null)
       if (job.agent !== 'chatgpt' && !job.workflow && job.status === 'queued' && expireJob(job, at, setState)) expired = true
     }
@@ -1285,16 +1307,23 @@ async function pump() {
       // order of helpers and move on to the next one.
       const view = job.parent || job.type !== 'code' ? await agentView(a) : null
       if (shuttingDown) return
-      if (job.status !== 'queued' || rulesBlocked(job)) continue
+      if (job.status !== 'queued') continue
+      if (job.graphVerify && (!helperAvailable(a, rules.status().reason) || verifierRemaining(a) <= CODE_RESERVE ||
+          !rules.canReadProject(job, job.by) || !rules.canReadProject(job, a.id) || (view && view.status !== 'ready'))) {
+        failVerifierAdmission(job)
+        continue
+      }
+      if (rulesBlocked(job)) continue
       if (job.graph && job.type === 'code' && !rules.canReadProject(job, job.by)) {
         cancelQueuedJob(job, 'hub', 'access')
         continue
       }
-      if ((job.graph || job.plan) && job.type !== 'code') {
+      if ((job.graph || job.plan || job.graphVerify) && job.type !== 'code') {
         const { skipped } = routeTask(graphTextRouting(job.kind, [a.id], job.priority, job, job.task))
-        const reason = rules.canReadProject(job, job.by) ? skipped[0]?.reason : SKIP.noRights
+        const reason = !rules.canReadProject(job, job.by) ? SKIP.noRights : skipped[0]?.reason
         if (reason) {
-          if (setState(job, 'failed', { reason })) {
+          if (job.graphVerify) failVerifierAdmission(job)
+          else if (setState(job, 'failed', { reason })) {
             job.items[0].status = 'failed'
             job.finishedAt = now()
             save()
@@ -1304,7 +1333,8 @@ async function pump() {
       }
       try { rules.check(job, a.id) } catch (error) {
         if (!(error instanceof RulesBlocked)) throw error
-        rulesBlocked(job, error.message)
+        if (job.graphVerify) failVerifierAdmission(job)
+        else rulesBlocked(job, error.message)
         continue
       }
       if (expireJob(job, now(), setState)) {
@@ -1350,12 +1380,15 @@ async function pump() {
       }
       if (job.resumeDot) delete job.resumeDot
       if (!a.callbackJobs) job.startedAt = now()
+      // Persist the attempt charge and running job together, before invoking the helper.
+      if (job.graphVerify) chargeVerifier(job, a)
       save()
       log(`job ${job.id} started on ${a.id}: ${job.type === 'text' ? 'text task' : job.type === 'code' ? `development task (${job.kind})` : `${job.count} image(s)`}`)
       ;(job.type === 'text' ? runText(job) : job.type === 'code' ? runCode(job) : runImages(job))
         .catch((e) => {
           if (executionExpired(job, running.get(a.id))) return
           if (e instanceof RulesBlocked) {
+            if (job.graphVerify) return failVerifierAdmission(job)
             if (job.lifecycle?.state !== 'PAUSED' &&
                 !setState(job, 'queued', { state: 'PAUSED', reason: 'rules-blocked' })) return
             job.startedAt = null
@@ -1376,7 +1409,10 @@ async function pump() {
           const recent = new Set(state.jobs.slice(-KEEP_JOBS))
           const children = new Set(state.jobs.map(j => j.workflow?.child).filter(Boolean))
           for (const graph of state.graphs) {
-            for (const node of graph.nodes) if (node.state === 'running') children.add(node.jobId)
+            for (const node of graph.nodes) if (node.state === 'running') {
+              children.add(node.jobId)
+              if (node.verifyJobId) children.add(node.verifyJobId)
+            }
           }
           for (const plan of state.plans) if (plan.status === 'proposing') children.add(plan.jobId)
           state.jobs = state.jobs.filter((j) => recent.has(j) || children.has(j.id) || (j.requestKey && Date.now() - Date.parse(j.createdAt) < 24 * 3_600_000) || busyJob(j)
@@ -1395,10 +1431,10 @@ async function pump() {
 
 /** A text task for GPT: the owner's words, plain text, at most TASK_MAX characters. */
 
-function createTextJob(a, { task, by, notify, research = false, parent, graphNode, graphKind, proposalPlan, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
+function createTextJob(a, { task, by, notify, research = false, parent, graphNode, graphKind, proposalPlan, verification, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
   if (t.length < 3) return { error: 'Нужен текст задачи.', code: 400 }
-  const maxTask = graphNode ? 40_000 : proposalPlan ? 6000 : TASK_MAX
+  const maxTask = graphNode ? 40_000 : verification ? 16_000 : proposalPlan ? 6000 : TASK_MAX
   if (t.length > maxTask) return { error: `Задача длиннее ${maxTask} знаков.`, code: 422 }
   const hold = holdOf(a.id)
   const accessDenied = initialFailure && dotBackupDenied({ type: 'text', agent: a.id, task: t })
@@ -1413,6 +1449,7 @@ function createTextJob(a, { task, by, notify, research = false, parent, graphNod
     type: 'text',
     memoryAudience,
     ...(graphNode ? { graph: { id: graphNode.graph.id, node: graphNode.id }, kind: graphKind, readOnly: true } : {}),
+    ...(verification ? { graphVerify: { graphId: verification.graph.id, nodeId: verification.node.id }, kind: 'text', readOnly: true } : {}),
     ...(proposalPlan ? { plan: { id: proposalPlan.id }, kind: 'text', readOnly: true } : {}),
     ...(research ? { research: true } : {}),
     theme: t.slice(0, 300),
@@ -1435,6 +1472,8 @@ function createTextJob(a, { task, by, notify, research = false, parent, graphNod
   }
   Object.assign(job, queueFields({ ...job, ...queue }), queue)
   job.rulesProject ??= job.project ?? 'tech'
+  if (verification && (verification.node.phase !== 'verifying' || verification.node.verifyJobId))
+    return { code: 409, error: 'Проверка уже запрошена.' }
   if (!initializeJob(job)) return { code: 503, error: lifecycleBlocked }
   if (parent) parent.workflow.child = job.id
   if (initialFailure && (accessDenied || initialBackup)) {
@@ -1449,9 +1488,11 @@ function createTextJob(a, { task, by, notify, research = false, parent, graphNod
     return { code: 409, error: 'Узел уже запущен.' }
   if (proposalPlan?.jobId) return { code: 409, error: 'Предложение уже запрошено.' }
   if (proposalPlan) proposalPlan.jobId = job.id
+  if (verification) verification.node.verifyJobId = job.id
   state.jobs.push(job)
   try { save() } catch (error) {
     if (proposalPlan) proposalPlan.jobId = null
+    if (verification) delete verification.node.verifyJobId
     // not persisted: nothing is launched, the node returns to pending
     state.jobs.pop()
     if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
@@ -1596,6 +1637,7 @@ const codeCanTake = (a, job) => !codeTakeReason(a, job)
 const codeFreeNow = (a, job) => codeCanTake(a, job) && !running.has(a.id) && !toolRunning.has(slotOf(a)) && ![...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))
 
 function codeBackup(job, failed) {
+  if (job.graphVerify) return null
   const tried = job.tried.map(t => t.agent)
   const baseOrder = job.order
   const unavailable = baseOrder.filter(id => byId(id)?.canRun?.() === false)
@@ -1678,7 +1720,7 @@ async function runCode(job) {
         ...rulePrompt(delivery, codePrompt(job, files, agent), agent),
         work, last: join(dir, `last-${agent.id}.txt`), readOnly: job.readOnly, outFile: job.outFile,
         // a graph node is a short read-only answer: a local model must not ramble for minutes
-        ...(job.graph ? { maxTokens: 700 } : {}),
+        ...((job.graph || job.graphVerify) ? { maxTokens: 700 } : {}),
       }, localRunContext(job, slot))
     }))
   const expired = executionExpired(job, slot)
@@ -1691,7 +1733,7 @@ async function runCode(job) {
     return
   }
   // what a helper did counts against its day, done or not
-  countCodeAttempt(agent.id)
+  if (!job.graphVerify) countCodeAttempt(agent.id)
   if (res.ok) {
     if (state.agents[agent.id]?.lastLimit) state.agents[agent.id] = { hold: null }
     writeAnswer(dir, res.text ?? '')
@@ -1754,7 +1796,9 @@ function planCodeRoute(kind, { prefer, only, readOnly, priority = 1, project = '
 }
 
 /** A code task with its files staged in team-in/<inbox>/ (work/, manifest.json, task.md). */
-function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
+function createCodeJob(body, by = 'claude', queue = {}, graphNode = null, verification = null) {
+  if (verification && (verification.node.phase !== 'verifying' || verification.node.verifyJobId))
+    return { code: 409, error: 'Проверка уже запрошена.' }
   const kind = typeof body.kind === 'string' ? body.kind : 'code'
   if (!kindOrder(kind)) return { error: `Вид задачи: ${Object.keys(CODE_KINDS).join(', ')}.`, code: 400 }
   if (typeof body.inbox !== 'string' || !/^[0-9a-f]{24}$/.test(body.inbox)) return { error: 'Нужна папка задачи (inbox).', code: 400 }
@@ -1795,6 +1839,7 @@ function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
     order,
     route: { chosen: routed.chosen, promoted: routed.promoted, skipped: routed.skipped.slice(0, 64), at: now() },
     ...(graphNode ? { graph: { id: graphNode.graph.id, node: graphNode.id } } : {}),
+    ...(verification ? { graphVerify: { graphId: verification.graph.id, nodeId: verification.node.id } } : {}),
     tried: [],
     count: 1,
     status: 'queued',
@@ -1823,8 +1868,10 @@ function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
     undoStaging()
     return { code: 409, error: 'Узел уже запущен.' }
   }
+  if (verification) verification.node.verifyJobId = job.id
   state.jobs.push(job)
   try { save() } catch (error) {
+    if (verification) delete verification.node.verifyJobId
     state.jobs.pop()
     if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
     undoStaging()
@@ -1867,22 +1914,7 @@ function launchGraphText(node, inputs, graph) {
   // 'auto', gpt and dot answer as text jobs; an explicit qwen or codex takes read-only work as a code job (docs/analyze/review/research) with an empty snapshot.
   if (['qwen', 'codex'].includes(node.executor)) {
     const ckind = { text: 'docs', docs: 'docs', review: 'review', analyze: 'analyze', research: 'research' }[kind]
-    const inbox = randomBytes(12).toString('hex')
-    const idir = join(TEAM_IN, inbox)
-    try {
-      mkdirSync(join(idir, 'work'), { recursive: true, mode: 0o700 })
-      writeFileSync(join(idir, 'task.md'), task.length >= 10 ? task : `${task}          `, { mode: 0o600 })
-      writeFileSync(join(idir, 'manifest.json'), JSON.stringify({ files: [] }), { mode: 0o600 })
-    } catch { return { error: 'inbox-error' } }
-    const explicit = { prefer: node.executor, only: [node.executor] }
-    let result
-    try {
-      result = createCodeJob({ kind: ckind, inbox, readOnly: true, project: graph.project, ...explicit }, graph.owner,
-        { project: graph.project, rulesProject: graph.project, priority: node.priority }, { graph, id: node.id })
-    } finally {
-      if (!result?.job) rmSync(idir, { recursive: true, force: true })
-    }
-    return result.job ? { jobId: result.job.id } : { error: String(result.error ?? result.code).slice(0, 150) }
+    return launchGraphCode({ task, kind: ckind, executor: node.executor, graph, node, queue })
   }
   const eligible = graphExecutors.filter(id => {
     const agent = byId(id)
@@ -1907,65 +1939,174 @@ function launchGraphText(node, inputs, graph) {
   return result.job ? { jobId: result.job.id } : { error: String(result.code) }
 }
 
+function launchGraphCode({ task, kind, executor, graph, node, queue, verification }) {
+  const inbox = randomBytes(12).toString('hex')
+  const idir = join(TEAM_IN, inbox)
+  try {
+    mkdirSync(join(idir, 'work'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(idir, 'task.md'), task.length >= 10 ? task : `${task}          `, { mode: 0o600 })
+    writeFileSync(join(idir, 'manifest.json'), JSON.stringify({ files: [] }), { mode: 0o600 })
+  } catch { return { error: 'inbox-error' } }
+  const explicit = { prefer: executor, only: [executor] }
+  let result
+  try {
+    result = createCodeJob({ kind, inbox, readOnly: true, project: graph.project, ...explicit }, graph.owner,
+      queue, verification ? null : { graph, id: node.id }, verification)
+  } finally {
+    if (!result?.job) rmSync(idir, { recursive: true, force: true })
+  }
+  return result.job ? { jobId: result.job.id } : { error: String(result.error ?? result.code).slice(0, 150) }
+}
+
 function graphJobView(id) {
   const job = state.jobs.find(j => j.id === id)
   if (!job) return null
   const lifecycle = job.lifecycle ?? fromLegacy(job)
   return {
     final: TERMINAL.includes(lifecycle.state), ok: lifecycle.state === 'COMPLETED', queued: ['QUEUED', 'RETRY', 'PAUSED'].includes(lifecycle.state),
-    result: job.items[0]?.text, reason: lifecycle.reason ?? job.status,
+    result: job.items[0]?.text, reason: lifecycle.reason ?? job.status, executor: job.doneBy ?? job.agent ?? (job.graphVerify ? job.order?.[0] : undefined),
   }
 }
 
 const graphs = createGraphRunner({
-  state, save, now, launchText: launchGraphText, jobView: graphJobView, nudge: () => setImmediate(pump),
+  state, save, now, launchText: launchGraphText, launchVerify: launchGraphVerify, verifyNonce, jobView: graphJobView, nudge: () => setImmediate(pump),
   canReadProject: (job, id) => rules.canReadProject(job, id),
   cancelJob(id) {
-    const job = state.jobs.find(j => j.id === id && j.graph)
+    const job = state.jobs.find(j => j.id === id && (j.graph || j.graphVerify))
     if (job) cancelQueuedJob(job, 'owner', 'graph-cancelled')
   },
 })
-graphs.recoverOnStart()
-
-function planContext(project, planId) {
-  const job = { project, rulesProject: project }
+function planContext(project, planId, verifyingGraphId) {
   const { mode, seq, reason } = rules.status()
   const reserved = {}
+  const reserveAttempts = (id, cost) => { reserved[id] = (reserved[id] ?? 0) + cost }
   for (const plan of state.plans) {
     if (plan.id === planId || plan.status !== 'checked' || Date.now() - Date.parse(plan.checkedAt) >= PLAN_LIMITS.ttlMs) continue
-    for (const [id, cost] of Object.entries(plan.cost)) reserved[id] = (reserved[id] ?? 0) + cost
+    for (const [id, cost] of Object.entries(plan.cost)) reserveAttempts(id, cost)
   }
-  for (const graph of state.graphs) {
-    if (!/^plan-p-[a-f0-9-]+$/.test(graph.key) || !['running', 'cancelling'].includes(graph.status)) continue
-    if (graph.key === `plan-${planId}`) continue
+  const runningPlans = state.graphs.filter(graph => /^plan-p-[a-f0-9-]+$/.test(graph.key) &&
+    ['running', 'cancelling'].includes(graph.status) && graph.id !== verifyingGraphId && graph.key !== `plan-${planId}`)
+  for (const graph of runningPlans) {
     for (const node of graph.nodes) {
-      if (['pending', 'running'].includes(node.state))
-        reserved[node.executor] = (reserved[node.executor] ?? 0) + PLAN_LIMITS.retryFactor
+      if (['pending', 'running'].includes(node.state)) reserveAttempts(node.executor, PLAN_LIMITS.retryFactor)
     }
   }
+  const verifierReservations = []
+  for (const graph of runningPlans) {
+    if (graph.status !== 'running') continue
+    // A running plan can spend its own reservation. Use the same budget basis as its verifier launch.
+    const otherReservations = { ...reserved }
+    for (const node of graph.nodes) {
+      if (['pending', 'running'].includes(node.state)) otherReservations[node.executor] -= PLAN_LIMITS.retryFactor
+    }
+    const facts = verifierFacts(graph.project, otherReservations)
+    for (const node of graph.nodes) {
+      if (!node.verify || !['pending', 'running'].includes(node.state)) continue
+      const producer = graphJobView(node.jobId)?.executor ?? node.executor
+      const linked = node.verifyJobId && graphJobView(node.verifyJobId)
+      const verifier = linked?.executor ?? pickVerifier(producer, facts)
+      if (verifier) verifierReservations.push(verifier)
+    }
+  }
+  for (const verifier of verifierReservations) reserveAttempts(verifier, PLAN_LIMITS.retryFactor)
 
+  const job = { project, rulesProject: project }
   const executors = {}
   for (const id of graphExecutors) {
     const agent = byId(id)
     if (!agent) continue
-    const { descriptor, status, hold, limits } = routingView(agent)
+    const { descriptor } = routingView(agent)
     const code = id === 'codex' || id === 'qwen'
-    const daily = limits.daily?.find(limit => limit.unit === (id === 'gpt' ? DAILY_UNIT.text : DAILY_UNIT.code))
     const kinds = ['text', 'docs', 'review', 'analysis', 'research'].filter(kind => {
       const category = kind === 'analysis' ? 'analyze' : code && kind === 'text' ? 'docs' : kind
       return descriptor.categories.includes(category) &&
         (!code || (kindOrder(category)?.includes(id) && (id !== 'qwen' || kind !== 'review')))
     })
+    const remaining = verifierRemaining(agent)
     executors[id] = {
-      // 'busy' is occupancy, not unavailability: a queued node waits its turn. Every other status (limit, error, held, off) still refuses.
-      ready: !reason && (status === 'ready' || status === 'busy') && !hold && descriptor.execution.mode === 'auto' &&
-        agent.canRun?.() !== false && Boolean(code ? agent.code : agent.run) && kinds.length > 0,
+      ready: helperAvailable(agent, reason) && Boolean(code ? agent.code : agent.run) && kinds.length > 0,
       canRead: rules.canReadProject(job, id),
-      remaining: daily ? daily.remaining - (reserved[id] ?? 0) : null,
+      remaining: remaining === Infinity ? null : remaining - (reserved[id] ?? 0),
       kinds,
     }
   }
-  return { project, executors, reserve: CODE_RESERVE, rules: { mode, seq, reason } }
+  return { project, executors, verifiers: verifierFacts(project, reserved), reserve: CODE_RESERVE, rules: { mode, seq, reason } }
+}
+
+function helperAvailable(agent, reason = rules.status().reason) {
+  const { descriptor, status, hold } = routingView(agent)
+  return !reason && (status === 'ready' || status === 'busy') && !hold &&
+    descriptor.execution.mode === 'auto' && agent.canRun?.() !== false
+}
+
+function verifierRemaining(agent) {
+  const unit = agent.id === 'gpt' ? DAILY_UNIT.text : DAILY_UNIT.code
+  return routingView(agent).limits.daily?.find(limit => limit.unit === unit)?.remaining ??
+    (agent.id === 'dot' ? 40 - codeToday(agent.id) : Infinity)
+}
+
+function failVerifierAdmission(job) {
+  if (!setState(job, 'failed', { reason: 'verify-unavailable' })) return
+  job.items[0].status = 'failed'
+  job.finishedAt = now()
+  save()
+}
+
+function chargeVerifier(job, agent) {
+  if (job.verifyCharged) return
+  if (agent.id === 'gpt') {
+    const day = today()
+    state.dailyText = { [day]: (state.dailyText?.[day] ?? 0) + 1 }
+  } else countCodeAttempt(agent.id)
+  job.verifyCharged = true
+}
+
+function pendingHelperJobs(id) {
+  return state.jobs.filter(job => (job.agent === id || (job.type === 'code' && !job.agent && job.order?.[0] === id)) &&
+    ['queued', 'running'].includes(job.status) && !job.verifyCharged).length
+}
+
+function verifierFacts(project, reserved) {
+  const job = { project, rulesProject: project }
+  return Object.fromEntries(graphExecutors.flatMap(id => {
+    const agent = byId(id)
+    if (!agent) return []
+    const { descriptor } = routingView(agent)
+    const canVerify = id === 'qwen' ? agent.code && agent.delegation?.includes('code') &&
+      descriptor.categories.includes('docs') && kindOrder('docs').includes(id)
+      : agent.run && agent.capabilities?.includes('text') && descriptor.categories.includes('text') && !agent.callbackJobs
+    return [[id, {
+      ready: Boolean(canVerify && helperAvailable(agent, rules.status().reason) &&
+        verifierRemaining(agent) - (reserved[id] ?? 0) - pendingHelperJobs(id) > CODE_RESERVE),
+      canRead: rules.canReadProject(job, id),
+    }]]
+  }))
+}
+
+function verifyNonce(graph, node) {
+  return createHmac('sha256', Buffer.from(state.verifySecret, 'hex'))
+    .update(`${graph.id}|${node.id}|${node.jobId}`).digest('hex').slice(0, 16)
+}
+
+function launchGraphVerify({ graph, node, result }) {
+  const producer = graphJobView(node.jobId)?.executor
+  const queue = { project: graph.project, rulesProject: graph.project, priority: node.priority }
+  if (!producer || !rules.canReadProject(queue, graph.owner)) return { error: 'verify-unavailable' }
+  const verifier = pickVerifier(producer, planContext(graph.project, undefined, graph.id).verifiers)
+  if (!verifier) return { error: 'verify-unavailable' }
+  try { rules.check(queue, verifier) } catch (error) {
+    if (!(error instanceof RulesBlocked)) throw error
+    return { error: 'verify-unavailable' }
+  }
+  const { task, tooLong } = buildVerifyTask({ goal: node.goal, criteria: node.criteria, result, nonce: verifyNonce(graph, node) })
+  if (tooLong) return { error: 'verify-unavailable' }
+  const verification = { graph, node }
+  if (verifier === 'qwen') {
+    const created = launchGraphCode({ task, kind: 'docs', executor: verifier, graph, node, queue, verification })
+    return created.jobId ? created : { error: 'verify-unavailable' }
+  }
+  const created = createTextJob(byId(verifier), { task, by: graph.owner, queue, verification })
+  return created.job ? { jobId: created.job.id } : { error: 'verify-unavailable' }
 }
 
 function launchPlanProposal(plan, refine) {
@@ -1979,9 +2120,7 @@ function launchPlanProposal(plan, refine) {
   }
   const labels = { text: 'текст', docs: 'документы', review: 'ревью', analysis: 'анализ', research: 'исследования' }
   const { executors, reserve } = planContext(plan.project, plan.id)
-  const pendingProposals = state.jobs.filter(job => job.plan && job.plan.id !== plan.id &&
-    job.agent === 'gpt' && ['queued', 'running'].includes(job.status)).length
-  if ((executors.gpt?.remaining ?? 0) - pendingProposals <= reserve) return { error: 'proposal-failed' }
+  if ((executors.gpt?.remaining ?? 0) - pendingHelperJobs('gpt') <= reserve) return { error: 'proposal-failed' }
   const catalog = Object.entries(executors).filter(([, facts]) => facts.ready && facts.canRead)
     .map(([id, facts]) => `${id} — ${byId(id).role}, ${facts.kinds.map(kind => labels[kind]).join(', ')}`).join('; ')
   const task = buildProposalTask({ goal: plan.goal, catalog, refine })
@@ -1999,6 +2138,7 @@ const plans = createPlanRunner({
   },
 })
 plans.recoverOnStart()
+graphs.recoverOnStart()
 
 function tickGraphs() {
   if (shuttingDown) return
@@ -2016,7 +2156,7 @@ function hasGraphFields(body) {
     const value = pending.pop()
     if (!value || typeof value !== 'object') continue
     for (const [key, child] of Object.entries(value)) {
-      if (key === 'graph' || key === 'parentGraph' || key === 'plan' || key === 'parentPlan') return true
+      if (key === 'graph' || key === 'parentGraph' || key === 'graphVerify' || key === 'plan' || key === 'parentPlan') return true
       pending.push(child)
     }
   }
@@ -2105,10 +2245,55 @@ async function handlePlanRequest(req, res, path, client, can, recheck, deny) {
   return send(res, 404, { error: 'Нет такого плана.' })
 }
 
+async function handleCandidateRequest(req, res, url, caller, can, recheck, deny) {
+  const scope = 'memory:propose'
+  if (caller.id !== 'claude' || caller.job || !can(scope)) return deny()
+  const canRead = ({ project }) => rules.canReadProject({ project, rulesProject: project }, caller.id)
+  if (req.method === 'GET' && url.pathname === '/api/candidates') {
+    const project = url.searchParams.get('project')
+    const candidates = state.candidates.filter(item => (!project || item.project === project) && canRead(item))
+      .slice(-50).reverse()
+    return send(res, 200, { candidates })
+  }
+  const route = /^\/api\/candidates\/(c-[a-f0-9]{12})\/handled$/.exec(url.pathname)
+  if (req.method === 'POST' && route) {
+    const parts = []
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size > 4096) return send(res, 413, { error: 'Слишком длинный запрос.' })
+      parts.push(chunk)
+    }
+    if (!recheck(scope)) return deny()
+    let body
+    try { body = JSON.parse(Buffer.concat(parts).toString('utf8')) } catch {
+      return send(res, 400, { error: 'Нужен JSON.' })
+    }
+    if (!['submitted', 'rejected'].includes(body?.status))
+      return send(res, 400, { error: 'Укажите статус submitted или rejected.' })
+    const item = state.candidates.find(candidate => candidate.id === route[1] && canRead(candidate))
+    if (item) {
+      if (item.status === 'new') {
+        item.status = body.status
+        try { save() } catch (error) {
+          item.status = 'new'
+          throw error
+        }
+      }
+      return send(res, 200, item)
+    }
+  }
+  return send(res, 404, { error: 'Нет такого кандидата.' })
+}
+
+function canReadJobProject(job, client) {
+  return !(job.graph || job.plan || job.graphVerify) || (job.by === client && rules.canReadProject(job, client))
+}
+
 const registry = loadClients(process.env.HUB_CLIENTS || './config-agents/clients.json')
 const legacyScopes = new Map([
   ['bridge', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'agents:resume', 'workflows', 'graphs:create', 'plans:create', 'notices', 'view']],
-  ['claude', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'graphs:create', 'plans:create', 'view']],
+  ['claude', ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'graphs:create', 'plans:create', 'view']], // memory:propose only through a keyed credential: the shared legacy token cannot prove which caller it is
   ['courier', ['deliveries', 'reference:write']],
 ])
 const legacyEnabled = process.env.HUB_LEGACY_TOKEN !== '0'
@@ -2178,7 +2363,7 @@ const server = createServer(async (req, res) => {
       if (!actsForDot && (caller !== undefined || !legacyEnabled)) return send(res, 403, { error: 'Нет доступа.' })
       return await dot.handle(req, res, send,
         (id) => state.jobs.find(job => job.id === id &&
-          (!(job.graph || job.plan) || (job.by === 'dot' && rules.canReadProject(job, 'dot')))),
+          canReadJobProject(job, 'dot')),
         () => shuttingDown || running.get('dot')?.cancelled || running.get('dot')?.expired, actsForDot,
         () => {
           if (shuttingDown) return false
@@ -2194,10 +2379,9 @@ const server = createServer(async (req, res) => {
     const can = (scope) => hasScope(caller, scope)
     const canReadJobs = can('view') || can('jobs:read')
     const jobForCaller = job => publicJob(job, client === 'chatgpt-gateway' || (!can('view') && job.agent === 'chatgpt'))
-    const canReadJobProject = job => !(job.graph || job.plan) || (job.by === client && rules.canReadProject(job, client))
-    const visible = (job) => canReadJobProject(job) && (client === 'chatgpt-gateway' ? job.by === client
+    const visible = (job) => canReadJobProject(job, client) && (client === 'chatgpt-gateway' ? job.by === client
       : client !== 'bridge' || job.by !== 'claude')
-    const visibleNotice = job => visible(job) || (canReadJobProject(job) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
+    const visibleNotice = job => visible(job) || (canReadJobProject(job, client) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
     const findVisibleJob = (id) => state.jobs.find((job) => job.id === id && visible(job))
     const recheck = (scope) => !shuttingDown && hasScope(clientOf(req, true), scope)
     const checkEmptyAction = async (scope) => {
@@ -2232,7 +2416,7 @@ const server = createServer(async (req, res) => {
         let changed = false
         const jobs = []
         for (const job of state.jobs) {
-          if (job.agent !== 'chatgpt' || !canReadJobProject(job)) continue
+          if (job.agent !== 'chatgpt' || !canReadJobProject(job, client)) continue
           if (refreshChatGPT(job, at)) changed = true
           if (job.status === 'queued') {
             const { id, createdAt, deadlineAt } = job
@@ -2254,7 +2438,7 @@ const server = createServer(async (req, res) => {
       if (shuttingDown) return send(res, 503, { error: 'Служба останавливается.' })
       if (!recheck('inbox')) return deny()
       const unavailable = () => send(res, 404, { error: 'Нет такой задачи.' })
-      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt' && canReadJobProject(j))
+      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt' && canReadJobProject(j, client))
       if (!job) return unavailable()
       const at = now()
       let body
@@ -2328,7 +2512,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/' || path === '/index.html'))
       return can('view') ? send(res, 200, readFileSync(join(HERE, 'ui.html')), 'text/html; charset=utf-8') : deny()
     if (req.method === 'GET' && path === '/api/agents')
-      return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(a => agentView(a, canReadJobProject))), rules: rules.status() }) : deny()
+      return can('view') ? send(res, 200, { agents: await Promise.all(AGENTS.map(a => agentView(a, job => canReadJobProject(job, client)))), rules: rules.status() }) : deny()
     const registryRoute = /^\/api\/registry(?:\/([^/]+))?$/.exec(path)
     if (req.method === 'GET' && registryRoute) {
       if (!can('view')) return deny()
@@ -2626,12 +2810,15 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': statSync(f).size, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       return createReadStream(f).pipe(res)
     }
+    if (path === '/api/candidates' || path.startsWith('/api/candidates/')) {
+      return await handleCandidateRequest(req, res, url, caller, can, recheck, deny)
+    }
     if (path === '/api/plans' || path.startsWith('/api/plans/')) {
-      if (caller.job?.graph || caller.job?.plan) return deny()
+      if (caller.job?.graph || caller.job?.plan || caller.job?.graphVerify) return deny()
       return await handlePlanRequest(req, res, path, client, can, recheck, deny)
     }
     if (path === '/api/graphs' || path.startsWith('/api/graphs/')) {
-      if (caller.job?.graph || caller.job?.plan) return deny()
+      if (caller.job?.graph || caller.job?.plan || caller.job?.graphVerify) return deny()
       return await handleGraphRequest(req, res, path, client, can, recheck, checkEmptyAction, deny)
     }
     if (req.method === 'POST' && path === '/api/jobs') {
@@ -2649,7 +2836,7 @@ const server = createServer(async (req, res) => {
       let planFields = false
       try {
         body = JSON.parse(Buffer.concat(parts).toString('utf8'), (key, value) => {
-          if (key === 'graph' || key === 'parentGraph') graphFields = true
+          if (key === 'graph' || key === 'parentGraph' || key === 'graphVerify') graphFields = true
           if (key === 'plan' || key === 'parentPlan') planFields = true
           return value
         })
@@ -2722,7 +2909,7 @@ const server = createServer(async (req, res) => {
       const repeat = () => {
         const job = findRequestJob(state.jobs, client, body.requestKey)
         if (!job) return false
-        if (!canReadJobProject(job)) {
+        if (!canReadJobProject(job, client)) {
           send(res, 404, { error: 'Нет такой задачи.' })
           return true
         }
@@ -2810,7 +2997,7 @@ const server = createServer(async (req, res) => {
       if (!can('jobs:cancel')) return deny()
       if (!await checkEmptyAction('jobs:cancel')) return
       const j = findVisibleJob(m[1])
-      if (!j || j.plan || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
+      if (!j || j.plan || j.graphVerify || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
       const refreshed = j.agent === 'chatgpt' ? refreshChatGPT(j, now(), false) : refreshInboxJob(j, now(), setState)
       if (refreshed) save()
       if (j.workflow) return workflows.cancel(j.id) ? send(res, 200, jobForCaller(j))

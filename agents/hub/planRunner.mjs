@@ -70,7 +70,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
 
   function create(body, client) {
     const owner = typeof client === 'string' ? client : client?.id
-    if (!owner || client?.job?.graph || client?.graph || client?.job?.plan || client?.plan)
+    if (!owner || client?.job?.graph || client?.graph || client?.job?.plan || client?.plan || client?.job?.graphVerify || client?.graphVerify)
       return failure(403, 'Задание не может создавать планы.')
     if (!body || typeof body !== 'object' || Array.isArray(body))
       return failure(400, 'Нужен JSON-объект.')
@@ -172,7 +172,7 @@ export function createPlanRunner({ state, save, launchProposal, jobView, cancelJ
 
   function approve(id, client, authorize = () => true) {
     const owner = typeof client === 'string' ? client : client?.id
-    if (client?.job?.graph || client?.graph || client?.job?.plan || client?.plan)
+    if (client?.job?.graph || client?.graph || client?.job?.plan || client?.plan || client?.job?.graphVerify || client?.graphVerify)
       return failure(403, 'Задание не может одобрять планы.')
     const plan = find(id)
     // Approval requires the original plan record even after its request key has been evicted.
