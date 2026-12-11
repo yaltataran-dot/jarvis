@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { LIMITS, GraphError, createGraph, cascade, nextBatch, inputsOf, markRunning, settle, cancelGraph, viewOf } from './graph.mjs'
-import { draftFrom, enqueue } from './candidates.mjs'
+import { draftFrom, enqueue, fingerprintOf, rememberSubmitted } from './candidates.mjs'
 import { parseVerdict, outcomeOfVerdict, suspectResult } from './verify.mjs'
 import { PROJECTS } from './router.mjs'
 
@@ -59,6 +59,8 @@ function resultOf(graph) {
 export function createGraphRunner({ state, save, launchText, launchVerify, verifyNonce, jobView, cancelJob, now, canReadProject, nodeMaxMs = NODE_MAX_MS, cancelGraceMs = CANCEL_GRACE_MS, nudge = () => {} }) {
   state.graphs ??= []
   state.candidates ??= []
+  state.submittedCandidateHashes ??= state.candidates.filter(item => item.status === 'submitted')
+    .reduce((hashes, item) => rememberSubmitted(hashes, fingerprintOf(item.text)), [])
   const find = id => state.graphs.find(graph => graph.id === id)
   const canRead = (project, owner) => canReadProject({ project, rulesProject: project }, owner)
   const visible = (graph, owner) => graph.owner === owner && canRead(graph.project, owner)
@@ -96,7 +98,7 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
 
     let graph
     try {
-      // A save can throw after publishing the snapshot. Retrying approval must reuse its graph ID.
+      // Retrying approval must reuse its graph ID.
       const id = requestKey.startsWith('plan-')
         ? createHash('sha256').update(JSON.stringify([owner, requestKey])).digest('hex').slice(0, 32)
         : randomUUID()
@@ -170,9 +172,10 @@ export function createGraphRunner({ state, save, launchText, launchVerify, verif
       })
       if (skip) node.candidate = { status: 'skipped', reason: skip }
       else {
-        const queued = enqueue(state.candidates, draft, { now: now() })
+        const queued = enqueue(state.candidates, draft, { now: now(), submitted: state.submittedCandidateHashes })
         node.candidate = queued.added ? { status: 'added', id: queued.id }
-          : { status: 'duplicate', reason: queued.exact ? 'exact' : 'near' }
+          : queued.duplicateOf ? { status: 'duplicate', reason: queued.exact ? 'exact' : 'near' }
+            : { status: 'skipped', reason: queued.reason, count: queued.count }
       }
     }
     delete node.phase
