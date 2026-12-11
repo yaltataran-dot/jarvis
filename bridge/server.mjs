@@ -75,7 +75,7 @@ import { vseZakazyServer } from './vseZakazyOrch.mjs'
 import { dispatcherStoreServer, loadDispatcherReader } from './dispatcherStore.mjs'
 import { balanceServer } from './balance.mjs'
 import { createAutoLearner } from './autolearn.mjs'
-import { DB, PROJECTS, knowledgeDir } from './knowledge.mjs'
+import { backupKnowledge, DB, PROJECTS, knowledgeDir } from './knowledge.mjs'
 import { answerRequest, formatNotes, notesFor, startKnowledge } from './knowledgeRoute.mjs'
 import { clientFromHeaders, createFactPointers } from './factPointer.mjs'
 import { createAskGuard } from './askGuard.mjs'
@@ -83,8 +83,10 @@ import { createMemory, retention } from './memory.mjs'
 import { inspect } from './contentGuard.mjs'
 import { createMandatoryRules } from './mandatoryRules.mjs'
 import { applicable, loadRules } from './ruleManifest.mjs'
-import { canReadRule, createMemoryApi, createRuleProposer } from './memoryApi.mjs'
+import { canReadRule, createMemoryApi, createRuleProposer, DEFAULT_PRINCIPALS } from './memoryApi.mjs'
 import { createMemoryHttp, tokenStore } from './memoryHttp.mjs'
+import { createPanelHttp, isPanelPath } from './panel/http.mjs'
+import { createPanelQueries } from './panel/queries.mjs'
 import { createUsageLog, memoryMetrics } from './memoryUsage.mjs'
 import { createDelegationMemory } from './delegationMemory.mjs'
 import { accessMode, createMemoryOwner, createMemoryOwnerHttp, listDocs, offerMemoryDecision, prepareMemoryDecision, readDoc, readProjectStatus, settleMemoryDecision, siteVerified } from './memoryOwner.mjs'
@@ -579,6 +581,12 @@ const LIVE_REGISTRY = TEST_AGENT ? null : createLiveRegistry({
   loadAgents: () => AGENTS_HUB?.call('GET', '/api/agents'),
   loadDelegated: () => AGENTS_HUB?.call('GET', '/api/workflows/voice-inventory', undefined, { timeoutMs: 1200 }),
   intervalMs: registryInterval(process.env.JARVIS_REGISTRY_INTERVAL_MS),
+})
+
+const PANEL_HTTP = createPanelHttp({
+  queries: createPanelQueries({ dbFile: join(knowledgeDir(), 'knowledge.db') }),
+  hub: AGENTS_HUB, knowledgeDir, liveRegistry: LIVE_REGISTRY, viaSite, backupKnowledge,
+  principals: DEFAULT_PRINCIPALS,
 })
 
 /** MCP tools arrive as `mcp__<server>__<tool>`. */
@@ -1347,6 +1355,8 @@ const handleRequest = async (req, res) => {
     res.writeHead(403, { ...cors, 'cache-control': 'no-store' })
     return res.end('forbidden')
   }
+
+  if (await PANEL_HTTP(req, res)) return
 
   if (req.method === 'GET' && req.url === '/health') {
     // The browser reads this once at boot to decide which voice engine to use.
