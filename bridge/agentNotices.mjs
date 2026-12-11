@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { graphNotice } from './planSpeech.mjs'
 
 /**
  * Results of background agent jobs, told by voice without being asked.
@@ -48,6 +49,7 @@ function textNotice(j) {
 }
 
 /** Russian plural: 1 фотография, 2 фотографии, 5 фотографий. */
+
 export function plural(n, one, few, many) {
   const a = Math.abs(n) % 100
   const b = a % 10
@@ -95,6 +97,35 @@ export function writeCodeReport(dir, job) {
   const temp = `${file}.${randomBytes(12).toString('hex')}.tmp`
   try {
     writeFileSync(temp, `# ${title}\n\n${job.task ?? job.theme ?? ''}\n\n${job.answer}`, { mode: 0o600, flag: 'wx' })
+    renameSync(temp, file)
+  } finally {
+    rmSync(temp, { force: true })
+  }
+  return { name }
+}
+
+/** The detailed result of a finished plan for the owner's documents panel (the existing docs folder, like code reports). */
+export function writeGraphReport(dir, graphId, result) {
+  if (!/^g-[a-f0-9-]{8,60}$/.test(graphId) || !Array.isArray(result?.nodes)) return null
+  const name = `otchet-plan-${graphId.slice(2)}.md`
+  const file = join(dir, name)
+  try {
+    if (lstatSync(file).isFile()) return { name }
+    throw new Error('Report path is not a regular file')
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const states = { done: 'выполнен', failed: 'не выполнен', skipped: 'пропущен', cancelled: 'отменён', pending: 'не начат', running: 'не завершён' }
+  const verdicts = { pass: 'проверка пройдена', fail: 'проверка не пройдена', unclear: 'проверка неясна' }
+  const body = result.nodes.map((n, i) => [
+    `## Шаг ${i + 1}. ${String(n.goal ?? '').replace(/\s+/g, ' ').trim()}`,
+    `Состояние: ${states[n.state] ?? n.state}${n.reason ? ` (${n.reason})` : ''}${n.verdict ? `; ${verdicts[n.verdict.verdict] ?? n.verdict.verdict}: ${String(n.verdict.reason ?? '').trim()}` : ''}`,
+    '', n.result ? String(n.result) : '_Результата нет._', '',
+  ].join('\n')).join('\n')
+  mkdirSync(dir, { recursive: true })
+  const temp = `${file}.${randomBytes(12).toString('hex')}.tmp`
+  try {
+    writeFileSync(temp, `# Результат плана\n\n${body}${result.truncated ? '\n_Часть текста сокращена._\n' : ''}`, { mode: 0o600, flag: 'wx' })
     renameSync(temp, file)
   } finally {
     rmSync(temp, { force: true })
@@ -179,7 +210,7 @@ export function noticeText(j, report = null) {
  *   logError?: (line: string) => void, onFinished?: (job: object) => void,
  *   saveReport?: (job: object) => ({ name: string } | null) }} o
  */
-export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onFinished = null, saveReport = null, logError = console.error }) {
+export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onFinished = null, saveReport = null, saveGraphReport = null, logError = console.error }) {
   /** jobs already handed to onFinished */
   const finishedSeen = new Set()
   /** connected page sockets → the notice ids already sent on each */
@@ -210,7 +241,7 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
   }
 
   async function tell(id) {
-    const r = await hub.call('POST', `/api/jobs/${id}/announced`, {})
+    const r = await hub.call('POST', id.startsWith('g-') ? `/api/graphs/${id}/announced` : `/api/jobs/${id}/announced`, {})
     if (r.ok || r.status === 409 || r.status === 404) {
       toTell.delete(id)
       pending.delete(id)
@@ -270,6 +301,29 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
           }
         }
         if (j.confirmation?.to) confirmationNotices.add(id)
+      }
+      // Finished plans/graphs (5.8) are told the same way: one short sentence, details in the panel; a graph is told once.
+      const g = await hub.call('GET', '/api/graphs?pending=announce')
+      if (g.ok && Array.isArray(g.body?.graphs)) {
+        for (const graph of g.body.graphs) {
+          if (!/^g-[a-f0-9-]{8,60}$/.test(graph.id) || toTell.has(graph.id)) continue
+          if (!pending.has(graph.id) && saveGraphReport) {
+            // the detailed result goes to the documents panel first; the sentence says so only when it is there
+            let saved = null
+            try {
+              const detail = await hub.call('GET', `/api/graphs/${graph.id}/result`)
+              saved = detail.ok ? await saveGraphReport(graph.id, detail.body) : null
+            } catch (error) { logError(`[agents] plan report ${graph.id}: ${error?.message ?? error}`) }
+            if (!saved?.name) {
+              const failures = (reportFailures.get(graph.id) ?? 0) + 1
+              if (failures < 3) { reportFailures.set(graph.id, failures); continue }
+            }
+            reportFailures.delete(graph.id)
+            next.set(graph.id, graphNotice(graph, Boolean(saved?.name)))
+            continue
+          }
+          next.set(graph.id, pending.get(graph.id) ?? graphNotice(graph))
+        }
       }
       for (const id of next.keys()) if (!pending.has(id)) log(`[agents] notice ${id}: pending`)
       for (const id of pending.keys()) if (!next.has(id)) {

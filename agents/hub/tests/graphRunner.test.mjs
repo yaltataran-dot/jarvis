@@ -37,6 +37,36 @@ function fixture(state = {}, overrides = {}) {
   return { ...runner, state, jobs, launches, snapshots, cancelled, denied }
 }
 
+test('[SIMULATED] an approved waiver survives restart and settles with no verifier job', () => {
+  const f = fixture()
+  const nodes = [node('a', { verify: true, candidate: true, criteria: 'Complete' })]
+  const { graph } = f.create(body(nodes), 'claude', undefined, ['a'])
+  const direct = fixture()
+  direct.create(body([{ ...nodes[0], verifyWaived: true }]), 'claude')
+  assert.equal(direct.state.graphs[0].nodes[0].verifyWaived, undefined)
+  f.tick()
+  let verifierLaunches = 0
+  const g = fixture(JSON.parse(JSON.stringify(f.snapshots.at(-1))), {
+    launchVerify() { verifierLaunches++; return { jobId: 'verifier' } },
+    jobView: id => f.jobs.get(id),
+  })
+  f.jobs.set('job-1', { final: true, ok: true, result: 'Complete' })
+  g.recoverOnStart()
+  assert.equal(verifierLaunches, 0)
+  const [settled] = g.state.graphs[0].nodes
+  assert.equal(settled.verifyWaived, true)
+  assert.equal(settled.verifyJobId, undefined)
+  assert.equal(settled.verdict, null)
+  assert.equal(g.get(graph.id).status, 'done')
+  assert.equal(g.get(graph.id).nodes[0].verification, 'waived')
+  assert.deepEqual(settled.candidate, { status: 'skipped', reason: 'unverified' })
+  assert.deepEqual(g.state.candidates, [])
+  const [result] = g.result(graph.id, 'claude').nodes
+  assert.equal(result.verification, 'waived')
+  assert.equal(result.verdict, null)
+  assert.equal(result.result, 'Complete')
+})
+
 test('scenario 3 [SIMULATED] parallel budget and re-entrant ticks', () => {
   let launched = 0
   const f = fixture({}, { launchText() { f.tick(); return { jobId: `job-${++launched}` } } })
@@ -171,12 +201,11 @@ function request(method, value) {
 
 test('[SIMULATED HTTP] graph routes enforce scope, project access, visibility, body size, conflicts and cap', async () => {
   const graphs = fixture()
-  const { handleGraphRequest, legacyScopes } = runInNewContext(
-    section('function hasGraphFields', 'const registry = loadClients') +
-    section('const legacyScopes', 'const legacyEnabled') + '\n;({ handleGraphRequest, legacyScopes })',
+  const handleGraphRequest = runInNewContext(
+    section('function hasGraphFields', 'const registry = loadClients') + '\n;handleGraphRequest',
     { graphs, send, Buffer, hasRuleFields: () => false },
   )
-  const call = (method, client, value, path = '/api/graphs', scopes = legacyScopes.get(client), rechecked = true) => {
+  const call = (method, client, value, path = '/api/graphs', scopes = ['graphs:create', 'graphs:control'], rechecked = true) => {
     const can = scope => scopes?.includes(scope)
     return handleGraphRequest(request(method, value), null, path, client, can, scope => rechecked && can(scope),
       async () => true, deny)
@@ -400,7 +429,7 @@ test('[SIMULATED HTTP] job list, detail, wait and notices enforce graph project 
     section('    const canReadJobs =', '    const recheck =') +
     section("    if (req.method === 'GET' && path === '/api/agents')", '    const registryRoute =') +
     section('    const historyPath =', '    // -- the brand style reference:') +
-    '})', { state, rules, can: () => true, send, deny, publicJob: job => ({ id: job.id }),
+    '})', { state, rules, keyed: true, can: () => true, send, deny, publicJob: job => ({ id: job.id }),
       busyJob: () => false, req: { method: 'GET' }, res: null, mutating: false,
       lifecycle: { history: () => [] }, COORDINATOR_LIMIT: 10,
       AGENTS: [{ id: 'dot', status: async () => ({}) }], running: new Map([['dot', { jobId: graph.id }]]),
