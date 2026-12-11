@@ -95,6 +95,7 @@ for (const [label, answer, reason] of [
 test('[SIMULATED] no verifier available fails closed', () => {
   const f = fixture({}, new Map(), { launchVerify: () => ({ error: 'no helper' }) })
   const graph = f.start()
+  assert.equal(graph.nodes[0].verifyWaived, undefined)
   assert.equal(graph.nodes[0].reason, 'verify-unavailable')
   assert.equal(graph.status, 'failed')
 })
@@ -230,7 +231,7 @@ test('[SIMULATED HTTP] verifier jobs are owner-only and cannot create plans or g
   rules.canReadProject = () => false
   assert.equal(visible(job, 'claude'), false)
   const dispatch = runInNewContext('(async (path, caller) => {' +
-    section("    if (path === '/api/plans' ||", "    if (req.method === 'POST' && path === '/api/jobs')") + '})', { deny })
+    section("    if (path === '/api/plans' ||", "    if (req.method === 'POST' && path === '/api/jobs')") + '})', { deny, keyed: true }) // keyed: the denial under test is the job caller's, not the missing key
   assert.equal((await dispatch('/api/plans', { id: 'claude', job })).status, 403)
   assert.equal((await dispatch('/api/graphs', { id: 'claude', job })).status, 403)
 })
@@ -361,7 +362,18 @@ test('[SIMULATED] missing, foreign and duplicate nonce fields cannot pass verifi
   assert.deepEqual(f.state.candidates, [])
 })
 
-test('[SIMULATED adapters] a running plan reserves Qwen verification capacity from a parallel plan', () => {
+function setQwenVerifier(t, value) {
+  const previous = process.env.HUB_QWEN_VERIFIER
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_QWEN_VERIFIER
+    else process.env.HUB_QWEN_VERIFIER = previous
+  })
+  if (value === undefined) delete process.env.HUB_QWEN_VERIFIER
+  else process.env.HUB_QWEN_VERIFIER = value
+}
+
+test('[SIMULATED adapters] a running plan reserves Qwen verification capacity from a parallel plan', t => {
+  setQwenVerifier(t, '1')
   const graph = { id: 'g-1', key: 'plan-p-aa', status: 'running', project: 'tech',
     nodes: [{ id: 'a', executor: 'gpt', state: 'pending', verify: true }] }
   const state = { jobs: [], plans: [], graphs: [graph] }
@@ -390,9 +402,16 @@ test('[SIMULATED adapters] a running plan reserves Qwen verification capacity fr
     assert.ok(checked.violations.some(({ code }) => code === 'over-budget'))
     assert.equal(pickVerifier('gpt', context('tech', undefined, graph.id).verifiers), 'qwen')
   }
+  Object.assign(graph.nodes[0], { verifyWaived: true, state: 'running', verifyJobId: undefined })
+  const parallel = context('tech', 'p-bb')
+  assert.equal(parallel.executors.gpt.remaining, 28)
+  assert.equal(parallel.executors.qwen.remaining, 11)
 })
 
-test('[SIMULATED adapters] Qwen uses the empty read-only graph code inbox with a verifier link', () => {
+test('[SIMULATED adapters] Qwen uses the empty read-only graph code inbox with a verifier link', t => {
+  setQwenVerifier(t)
+  const ready = { ready: true, canRead: true }
+  assert.equal(pickVerifier('gpt', { gpt: ready, qwen: ready, dot: ready }), 'dot')
   const graph = { id: 'g-1', project: 'tech', owner: 'claude' }
   const node = { id: 'a', jobId: 'producer', goal: 'Review', criteria: 'Complete' }
   const files = new Map()
@@ -408,6 +427,9 @@ test('[SIMULATED adapters] Qwen uses the empty read-only graph code inbox with a
     writeFileSync: (path, data) => files.set(path, data),
     createCodeJob: (...args) => { created = args; return { job: { id: 'q-verify' } } },
   })
+  assert.equal(launch({ graph, node, result }).error, 'verify-unavailable')
+  assert.equal(files.size, 0)
+  process.env.HUB_QWEN_VERIFIER = '1'
   rules.check = () => { throw new RulesBlocked() }
   assert.equal(launch({ graph, node, result }).error, 'verify-unavailable')
   assert.equal(files.size, 0)

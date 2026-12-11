@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { codeSummary, createAgentNotices, noticeText, plural, writeCodeReport } from '../bridge/agentNotices.mjs'
+import { codeSummary, createAgentNotices, noticeText, plural, writeCodeReport, writeGraphReport } from '../bridge/agentNotices.mjs'
 
 /** The agents' results told by voice: worded right, sent to every page, told once, kept by the hub across everything. */
 
@@ -163,6 +163,7 @@ test('the pending list can omit the code report and the bridge reads it by job i
     call: async (method, path) => {
       assert.equal(method, 'GET')
       if (path === '/api/jobs?pending=announce&limit=50') return { ok: true, body: { jobs: [code] } }
+      if (path === '/api/graphs?pending=announce') return { ok: true, body: { graphs: [] } } // 5.8: graphs are polled too (this test still only checks jobs)
       assert.equal(path, `/api/jobs/${id}`)
       return { ok: true, body: { ...code, doneBy: 'codex', answer: 'Проверка прошла успешно.' } }
     },
@@ -284,4 +285,53 @@ test('a finished research or text task is said without source links or markup', 
   assert.equal(noticeText({ research: true, status: 'done', summary }), 'Исследование завершено. Active LTS — Node.js v26.')
   assert.equal(noticeText({ type: 'text', agent: 'gpt', status: 'done', summary: 'Сайт: https://www.python.org/downloads/. Это [официальный](https://x.invalid/a) адрес.' }),
     'GPT выполнил задачу. Сайт: www.python.org. Это официальный адрес.')
+})
+
+test('a finished graph is told once in one short sentence without internal names, and marked told in the hub', async () => {
+  const graph = { id: 'g-04bd965f-eae8-42ae-b557-d503b335e8c8', status: 'done', nodes: [{ id: 'a', goal: 'Собрать риски', state: 'done', executor: 'qwen' }, { id: 'b', goal: 'Свести', state: 'done', executor: 'codex' }] }
+  const told = []
+  const hub = { call: async (m, p) => {
+    if (p.startsWith('/api/jobs?')) return { ok: true, body: { jobs: [] } }
+    if (m === 'GET' && p === '/api/graphs?pending=announce') return { ok: true, body: { graphs: told.length ? [] : [graph] } }
+    if (m === 'POST' && p === `/api/graphs/${graph.id}/announced`) { told.push(p); return { ok: true, body: {} } }
+    return { ok: false, status: 404 }
+  } }
+  const saved = []
+  const n = createAgentNotices({ hub: { call: async (m, p) => p === `/api/graphs/${graph.id}/result`
+    ? { ok: true, body: { id: graph.id, truncated: false, nodes: [{ id: 'a', goal: 'Собрать риски', state: 'done', verdict: { verdict: 'pass', reason: 'Полно' }, result: 'Три риска: A, B, C' }, { id: 'b', goal: 'Свести', state: 'done', result: 'Итог' }] } }
+    : hub.call(m, p) },
+    saveGraphReport: (id, result) => { saved.push([id, result]); return { name: 'otchet-plan-x.md' } } })
+  const page = sock()
+  n.attach(page)
+  await n.look()
+  const notice = page.got.find((f) => f.type === 'notice')
+  assert.equal(notice.id, graph.id)
+  assert.equal(saved.length, 1)
+  assert.match(notice.text, /Подробный результат в панели документов/)
+  assert.match(notice.text, /План выполнен: 2 из 2 шагов/)
+  assert.doesNotMatch(notice.text, /qwen|codex|g-04bd/i)
+  await n.ack(graph.id, page)
+  assert.equal(told.length, 1)
+  await n.look()
+  assert.equal(page.got.filter((f) => f.type === 'notice').length, 1)
+})
+
+test('the plan report is a plain document with the steps, verdicts and results; written once; bad ids refused', () => {
+  const dir = mkdtempSync('jarvis-plan-reports-')
+  try {
+    const graphId = 'g-04bd965f-eae8-42ae-b557-d503b335e8c8'
+    const result = { truncated: true, nodes: [{ goal: 'Собрать риски', state: 'done', verdict: { verdict: 'pass', reason: 'Полно' }, result: 'Три риска' }, { goal: 'Свести', state: 'failed', reason: 'verify-failed', result: '' }] }
+    const first = writeGraphReport(dir, graphId, result)
+    assert.equal(first.name, 'otchet-plan-04bd965f-eae8-42ae-b557-d503b335e8c8.md')
+    assert.notEqual(writeGraphReport(dir, 'g-04bd965f-eae8-ffff-ffff-ffffffffffff', result).name, first.name) // same prefix, different graph: its own document
+    const text = readFileSync(join(dir, first.name), 'utf8')
+    assert.match(text, /## Шаг 1\. Собрать риски\nСостояние: выполнен; проверка пройдена: Полно\n\nТри риска/)
+    assert.match(text, /Состояние: не выполнен \(verify-failed\)\n\n_Результата нет\._/)
+    assert.match(text, /сокращена/)
+    writeFileSync(join(dir, first.name), 'edited')
+    assert.equal(writeGraphReport(dir, graphId, result).name, first.name) // never rewritten
+    assert.equal(readFileSync(join(dir, first.name), 'utf8'), 'edited')
+    assert.equal(writeGraphReport(dir, '../x', result), null)
+    assert.equal(writeGraphReport(dir, graphId, {}), null)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
