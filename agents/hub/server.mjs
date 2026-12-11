@@ -16,7 +16,7 @@
  *   takes its finished pictures to the queue's own channel and writes back here what the queue answered (item.queue).
  */
 import { createServer } from 'node:http'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { chmodSync, chownSync, closeSync, copyFileSync, fsyncSync, openSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { resolve, join, dirname } from 'node:path'
@@ -133,6 +133,7 @@ try {
           (!['checked', 'approved'].includes(plan.status) || (Array.isArray(plan.nodes) && isRecord(plan.cost) &&
             typeof plan.proposalText === 'string' && typeof plan.fingerprint === 'string' &&
             Number.isFinite(Date.parse(plan.checkedAt))))))) ||
+      ('verifySecret' in snapshot && (typeof snapshot.verifySecret !== 'string' || !/^[a-f0-9]{64}$/.test(snapshot.verifySecret))) ||
       ['agents', 'daily', 'dailyCodeUtc', 'workflowWrites', 'planKeys'].some(key => key in snapshot && !isRecord(snapshot[key]))) {
     throw new Error('Invalid state snapshot')
   }
@@ -143,6 +144,8 @@ try {
     if (process.env.HUB_ALLOW_EMPTY_STATE !== '1') process.exit(1)
   }
 }
+
+state.verifySecret ??= randomBytes(32).toString('hex')
 
 const dot = process.env.JARVIS_DOT_TOKEN ? createDot({
   data: DATA,
@@ -462,7 +465,7 @@ for (const j of state.jobs) {
     ...(j.agent === 'chatgpt' && Number.isFinite(Date.parse(j.acceptedAt))
       ? { at: j.acceptedAt, holder: j.agent } : {}),
   }))) continue
-  if (j.lifecycle.state === 'RETRY') queueRetry(j, now(), setState)
+  if (j.lifecycle.state === 'RETRY' && !j.graphVerify) queueRetry(j, now(), setState)
   const at = now()
   const expiredClaim = expiredInbox(j, at)
   recoverJob(j, at, () => readAnswer(j), summaryOf, byId, setState)
@@ -1054,7 +1057,6 @@ async function runText(job) {
   }
   const launch = delivery => {
     tryTextAgent(job, now())
-    if (job.graphVerify && agent.id !== 'gpt' && verifierRemaining(agent) !== Infinity) countCodeAttempt(agent.id)
     if (!agent.callbackJobs) it.status = 'running'
     save()
     return agent.run(agent.callbackJobs ? { job } : rulePrompt(delivery, taskPrompt(job.task + memoryFor(job, agent.id)), agent),
@@ -1102,7 +1104,7 @@ async function runText(job) {
     job.note = held ? `${res.error} Повторов не будет.` : res.error
     return
   }
-  if (agent.id === 'gpt') state.dailyText = { [today()]: (state.dailyText?.[today()] ?? 0) + 1 }
+  if (agent.id === 'gpt' && !job.graphVerify) state.dailyText = { [today()]: (state.dailyText?.[today()] ?? 0) + 1 }
   const dir = join(DATA, 'jobs', job.id)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   writeAnswer(dir, res.text)
@@ -1253,11 +1255,24 @@ async function pump() {
   try {
     const reason = rules.status().reason ?? null
     if (reason) {
-      for (const job of state.jobs) if (job.status === 'queued') rulesBlocked(job, reason)
+      for (const job of state.jobs) if (job.status === 'queued') {
+        if (job.graphVerify) failVerifierAdmission(job)
+        else rulesBlocked(job, reason)
+      }
       return
     }
     let expired = false
     for (const job of state.jobs) {
+      if (job.status === 'queued' && job.graphVerify) {
+        const id = job.agent ?? job.order?.[0]
+        const agent = byId(id)
+        if (!agent || !helperAvailable(agent) || !rules.canReadProject(job, job.by) ||
+            !rules.canReadProject(job, id) || verifierRemaining(agent) <= CODE_RESERVE ||
+            (job.type === 'code' && codeTakeReason(agent, job))) {
+          failVerifierAdmission(job)
+          continue
+        }
+      }
       if (job.status === 'queued') rulesBlocked(job, null)
       if (job.agent !== 'chatgpt' && !job.workflow && job.status === 'queued' && expireJob(job, at, setState)) expired = true
     }
@@ -1292,17 +1307,23 @@ async function pump() {
       // order of helpers and move on to the next one.
       const view = job.parent || job.type !== 'code' ? await agentView(a) : null
       if (shuttingDown) return
-      if (job.status !== 'queued' || rulesBlocked(job)) continue
+      if (job.status !== 'queued') continue
+      if (job.graphVerify && (!helperAvailable(a, rules.status().reason) || verifierRemaining(a) <= CODE_RESERVE ||
+          !rules.canReadProject(job, job.by) || !rules.canReadProject(job, a.id) || (view && view.status !== 'ready'))) {
+        failVerifierAdmission(job)
+        continue
+      }
+      if (rulesBlocked(job)) continue
       if (job.graph && job.type === 'code' && !rules.canReadProject(job, job.by)) {
         cancelQueuedJob(job, 'hub', 'access')
         continue
       }
       if ((job.graph || job.plan || job.graphVerify) && job.type !== 'code') {
         const { skipped } = routeTask(graphTextRouting(job.kind, [a.id], job.priority, job, job.task))
-        const verifyLimit = job.graphVerify && verifierRemaining(a) <= CODE_RESERVE
-        const reason = !rules.canReadProject(job, job.by) ? SKIP.noRights : verifyLimit ? SKIP.reserve : skipped[0]?.reason
+        const reason = !rules.canReadProject(job, job.by) ? SKIP.noRights : skipped[0]?.reason
         if (reason) {
-          if (setState(job, 'failed', { reason })) {
+          if (job.graphVerify) failVerifierAdmission(job)
+          else if (setState(job, 'failed', { reason })) {
             job.items[0].status = 'failed'
             job.finishedAt = now()
             save()
@@ -1312,7 +1333,8 @@ async function pump() {
       }
       try { rules.check(job, a.id) } catch (error) {
         if (!(error instanceof RulesBlocked)) throw error
-        rulesBlocked(job, error.message)
+        if (job.graphVerify) failVerifierAdmission(job)
+        else rulesBlocked(job, error.message)
         continue
       }
       if (expireJob(job, now(), setState)) {
@@ -1358,12 +1380,15 @@ async function pump() {
       }
       if (job.resumeDot) delete job.resumeDot
       if (!a.callbackJobs) job.startedAt = now()
+      // Persist the attempt charge and running job together, before invoking the helper.
+      if (job.graphVerify) chargeVerifier(job, a)
       save()
       log(`job ${job.id} started on ${a.id}: ${job.type === 'text' ? 'text task' : job.type === 'code' ? `development task (${job.kind})` : `${job.count} image(s)`}`)
       ;(job.type === 'text' ? runText(job) : job.type === 'code' ? runCode(job) : runImages(job))
         .catch((e) => {
           if (executionExpired(job, running.get(a.id))) return
           if (e instanceof RulesBlocked) {
+            if (job.graphVerify) return failVerifierAdmission(job)
             if (job.lifecycle?.state !== 'PAUSED' &&
                 !setState(job, 'queued', { state: 'PAUSED', reason: 'rules-blocked' })) return
             job.startedAt = null
@@ -1409,7 +1434,7 @@ async function pump() {
 function createTextJob(a, { task, by, notify, research = false, parent, graphNode, graphKind, proposalPlan, verification, memoryRefs = [], memoryPack = '', memoryAudience, backupMemoryRefs = [], backupMemoryPack = '', queue = {}, initialBackup = null, initialFailure = null }) {
   const t = typeof task === 'string' ? task.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim() : ''
   if (t.length < 3) return { error: 'Нужен текст задачи.', code: 400 }
-  const maxTask = graphNode ? 40_000 : verification ? 10_000 : proposalPlan ? 6000 : TASK_MAX
+  const maxTask = graphNode ? 40_000 : verification ? 16_000 : proposalPlan ? 6000 : TASK_MAX
   if (t.length > maxTask) return { error: `Задача длиннее ${maxTask} знаков.`, code: 422 }
   const hold = holdOf(a.id)
   const accessDenied = initialFailure && dotBackupDenied({ type: 'text', agent: a.id, task: t })
@@ -1612,6 +1637,7 @@ const codeCanTake = (a, job) => !codeTakeReason(a, job)
 const codeFreeNow = (a, job) => codeCanTake(a, job) && !running.has(a.id) && !toolRunning.has(slotOf(a)) && ![...running.keys()].some((id) => slotOf(byId(id)) === slotOf(a))
 
 function codeBackup(job, failed) {
+  if (job.graphVerify) return null
   const tried = job.tried.map(t => t.agent)
   const baseOrder = job.order
   const unavailable = baseOrder.filter(id => byId(id)?.canRun?.() === false)
@@ -1694,7 +1720,7 @@ async function runCode(job) {
         ...rulePrompt(delivery, codePrompt(job, files, agent), agent),
         work, last: join(dir, `last-${agent.id}.txt`), readOnly: job.readOnly, outFile: job.outFile,
         // a graph node is a short read-only answer: a local model must not ramble for minutes
-        ...(job.graph ? { maxTokens: 700 } : {}),
+        ...((job.graph || job.graphVerify) ? { maxTokens: 700 } : {}),
       }, localRunContext(job, slot))
     }))
   const expired = executionExpired(job, slot)
@@ -1707,7 +1733,7 @@ async function runCode(job) {
     return
   }
   // what a helper did counts against its day, done or not
-  countCodeAttempt(agent.id)
+  if (!job.graphVerify) countCodeAttempt(agent.id)
   if (res.ok) {
     if (state.agents[agent.id]?.lastLimit) state.agents[agent.id] = { hold: null }
     writeAnswer(dir, res.text ?? '')
@@ -1770,7 +1796,9 @@ function planCodeRoute(kind, { prefer, only, readOnly, priority = 1, project = '
 }
 
 /** A code task with its files staged in team-in/<inbox>/ (work/, manifest.json, task.md). */
-function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
+function createCodeJob(body, by = 'claude', queue = {}, graphNode = null, verification = null) {
+  if (verification && (verification.node.phase !== 'verifying' || verification.node.verifyJobId))
+    return { code: 409, error: 'Проверка уже запрошена.' }
   const kind = typeof body.kind === 'string' ? body.kind : 'code'
   if (!kindOrder(kind)) return { error: `Вид задачи: ${Object.keys(CODE_KINDS).join(', ')}.`, code: 400 }
   if (typeof body.inbox !== 'string' || !/^[0-9a-f]{24}$/.test(body.inbox)) return { error: 'Нужна папка задачи (inbox).', code: 400 }
@@ -1811,6 +1839,7 @@ function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
     order,
     route: { chosen: routed.chosen, promoted: routed.promoted, skipped: routed.skipped.slice(0, 64), at: now() },
     ...(graphNode ? { graph: { id: graphNode.graph.id, node: graphNode.id } } : {}),
+    ...(verification ? { graphVerify: { graphId: verification.graph.id, nodeId: verification.node.id } } : {}),
     tried: [],
     count: 1,
     status: 'queued',
@@ -1839,8 +1868,10 @@ function createCodeJob(body, by = 'claude', queue = {}, graphNode = null) {
     undoStaging()
     return { code: 409, error: 'Узел уже запущен.' }
   }
+  if (verification) verification.node.verifyJobId = job.id
   state.jobs.push(job)
   try { save() } catch (error) {
+    if (verification) delete verification.node.verifyJobId
     state.jobs.pop()
     if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
     undoStaging()
@@ -1883,22 +1914,7 @@ function launchGraphText(node, inputs, graph) {
   // 'auto', gpt and dot answer as text jobs; an explicit qwen or codex takes read-only work as a code job (docs/analyze/review/research) with an empty snapshot.
   if (['qwen', 'codex'].includes(node.executor)) {
     const ckind = { text: 'docs', docs: 'docs', review: 'review', analyze: 'analyze', research: 'research' }[kind]
-    const inbox = randomBytes(12).toString('hex')
-    const idir = join(TEAM_IN, inbox)
-    try {
-      mkdirSync(join(idir, 'work'), { recursive: true, mode: 0o700 })
-      writeFileSync(join(idir, 'task.md'), task.length >= 10 ? task : `${task}          `, { mode: 0o600 })
-      writeFileSync(join(idir, 'manifest.json'), JSON.stringify({ files: [] }), { mode: 0o600 })
-    } catch { return { error: 'inbox-error' } }
-    const explicit = { prefer: node.executor, only: [node.executor] }
-    let result
-    try {
-      result = createCodeJob({ kind: ckind, inbox, readOnly: true, project: graph.project, ...explicit }, graph.owner,
-        { project: graph.project, rulesProject: graph.project, priority: node.priority }, { graph, id: node.id })
-    } finally {
-      if (!result?.job) rmSync(idir, { recursive: true, force: true })
-    }
-    return result.job ? { jobId: result.job.id } : { error: String(result.error ?? result.code).slice(0, 150) }
+    return launchGraphCode({ task, kind: ckind, executor: node.executor, graph, node, queue })
   }
   const eligible = graphExecutors.filter(id => {
     const agent = byId(id)
@@ -1923,18 +1939,37 @@ function launchGraphText(node, inputs, graph) {
   return result.job ? { jobId: result.job.id } : { error: String(result.code) }
 }
 
+function launchGraphCode({ task, kind, executor, graph, node, queue, verification }) {
+  const inbox = randomBytes(12).toString('hex')
+  const idir = join(TEAM_IN, inbox)
+  try {
+    mkdirSync(join(idir, 'work'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(idir, 'task.md'), task.length >= 10 ? task : `${task}          `, { mode: 0o600 })
+    writeFileSync(join(idir, 'manifest.json'), JSON.stringify({ files: [] }), { mode: 0o600 })
+  } catch { return { error: 'inbox-error' } }
+  const explicit = { prefer: executor, only: [executor] }
+  let result
+  try {
+    result = createCodeJob({ kind, inbox, readOnly: true, project: graph.project, ...explicit }, graph.owner,
+      queue, verification ? null : { graph, id: node.id }, verification)
+  } finally {
+    if (!result?.job) rmSync(idir, { recursive: true, force: true })
+  }
+  return result.job ? { jobId: result.job.id } : { error: String(result.error ?? result.code).slice(0, 150) }
+}
+
 function graphJobView(id) {
   const job = state.jobs.find(j => j.id === id)
   if (!job) return null
   const lifecycle = job.lifecycle ?? fromLegacy(job)
   return {
     final: TERMINAL.includes(lifecycle.state), ok: lifecycle.state === 'COMPLETED', queued: ['QUEUED', 'RETRY', 'PAUSED'].includes(lifecycle.state),
-    result: job.items[0]?.text, reason: lifecycle.reason ?? job.status, executor: job.doneBy ?? job.agent,
+    result: job.items[0]?.text, reason: lifecycle.reason ?? job.status, executor: job.doneBy ?? job.agent ?? (job.graphVerify ? job.order?.[0] : undefined),
   }
 }
 
 const graphs = createGraphRunner({
-  state, save, now, launchText: launchGraphText, launchVerify: launchGraphVerify, jobView: graphJobView, nudge: () => setImmediate(pump),
+  state, save, now, launchText: launchGraphText, launchVerify: launchGraphVerify, verifyNonce, jobView: graphJobView, nudge: () => setImmediate(pump),
   canReadProject: (job, id) => rules.canReadProject(job, id),
   cancelJob(id) {
     const job = state.jobs.find(j => j.id === id && (j.graph || j.graphVerify))
@@ -1942,80 +1977,135 @@ const graphs = createGraphRunner({
   },
 })
 function planContext(project, planId, verifyingGraphId) {
-  const job = { project, rulesProject: project }
   const { mode, seq, reason } = rules.status()
   const reserved = {}
+  const reserveAttempts = (id, cost) => { reserved[id] = (reserved[id] ?? 0) + cost }
   for (const plan of state.plans) {
     if (plan.id === planId || plan.status !== 'checked' || Date.now() - Date.parse(plan.checkedAt) >= PLAN_LIMITS.ttlMs) continue
-    for (const [id, cost] of Object.entries(plan.cost)) reserved[id] = (reserved[id] ?? 0) + cost
+    for (const [id, cost] of Object.entries(plan.cost)) reserveAttempts(id, cost)
   }
-  for (const graph of state.graphs) {
-    if (!/^plan-p-[a-f0-9-]+$/.test(graph.key) || !['running', 'cancelling'].includes(graph.status)) continue
-    if (graph.id === verifyingGraphId || graph.key === `plan-${planId}`) continue
+  const runningPlans = state.graphs.filter(graph => /^plan-p-[a-f0-9-]+$/.test(graph.key) &&
+    ['running', 'cancelling'].includes(graph.status) && graph.id !== verifyingGraphId && graph.key !== `plan-${planId}`)
+  for (const graph of runningPlans) {
     for (const node of graph.nodes) {
-      if (['pending', 'running'].includes(node.state))
-        reserved[node.executor] = (reserved[node.executor] ?? 0) + PLAN_LIMITS.retryFactor
+      if (['pending', 'running'].includes(node.state)) reserveAttempts(node.executor, PLAN_LIMITS.retryFactor)
     }
   }
+  const verifierReservations = []
+  for (const graph of runningPlans) {
+    if (graph.status !== 'running') continue
+    // A running plan can spend its own reservation. Use the same budget basis as its verifier launch.
+    const otherReservations = { ...reserved }
+    for (const node of graph.nodes) {
+      if (['pending', 'running'].includes(node.state)) otherReservations[node.executor] -= PLAN_LIMITS.retryFactor
+    }
+    const facts = verifierFacts(graph.project, otherReservations)
+    for (const node of graph.nodes) {
+      if (!node.verify || !['pending', 'running'].includes(node.state)) continue
+      const producer = graphJobView(node.jobId)?.executor ?? node.executor
+      const linked = node.verifyJobId && graphJobView(node.verifyJobId)
+      const verifier = linked?.executor ?? pickVerifier(producer, facts)
+      if (verifier) verifierReservations.push(verifier)
+    }
+  }
+  for (const verifier of verifierReservations) reserveAttempts(verifier, PLAN_LIMITS.retryFactor)
 
+  const job = { project, rulesProject: project }
   const executors = {}
   for (const id of graphExecutors) {
     const agent = byId(id)
     if (!agent) continue
-    const { descriptor, status, hold, limits } = routingView(agent)
+    const { descriptor } = routingView(agent)
     const code = id === 'codex' || id === 'qwen'
-    const daily = limits.daily?.find(limit => limit.unit === (id === 'gpt' ? DAILY_UNIT.text : DAILY_UNIT.code))
     const kinds = ['text', 'docs', 'review', 'analysis', 'research'].filter(kind => {
       const category = kind === 'analysis' ? 'analyze' : code && kind === 'text' ? 'docs' : kind
       return descriptor.categories.includes(category) &&
         (!code || (kindOrder(category)?.includes(id) && (id !== 'qwen' || kind !== 'review')))
     })
-    const available = !reason && (status === 'ready' || status === 'busy') && !hold &&
-      descriptor.execution.mode === 'auto' && agent.canRun?.() !== false
-    // Callback jobs have no local toolsDisabled execution context.
-    const canVerify = Boolean(agent.run && agent.capabilities?.includes('text') &&
-      descriptor.categories.includes('text') && !agent.callbackJobs)
+    const remaining = verifierRemaining(agent)
     executors[id] = {
-      ready: available && (verifyingGraphId ? canVerify : Boolean(code ? agent.code : agent.run) && kinds.length > 0),
+      ready: helperAvailable(agent, reason) && Boolean(code ? agent.code : agent.run) && kinds.length > 0,
       canRead: rules.canReadProject(job, id),
-      remaining: daily ? daily.remaining - (reserved[id] ?? 0) : null,
+      remaining: remaining === Infinity ? null : remaining - (reserved[id] ?? 0),
       kinds,
     }
   }
-  return { project, executors, reserve: CODE_RESERVE, rules: { mode, seq, reason } }
+  return { project, executors, verifiers: verifierFacts(project, reserved), reserve: CODE_RESERVE, rules: { mode, seq, reason } }
+}
+
+function helperAvailable(agent, reason = rules.status().reason) {
+  const { descriptor, status, hold } = routingView(agent)
+  return !reason && (status === 'ready' || status === 'busy') && !hold &&
+    descriptor.execution.mode === 'auto' && agent.canRun?.() !== false
 }
 
 function verifierRemaining(agent) {
   const unit = agent.id === 'gpt' ? DAILY_UNIT.text : DAILY_UNIT.code
-  return routingView(agent).limits.daily?.find(limit => limit.unit === unit)?.remaining ?? Infinity
+  return routingView(agent).limits.daily?.find(limit => limit.unit === unit)?.remaining ??
+    (agent.id === 'dot' ? 40 - codeToday(agent.id) : Infinity)
+}
+
+function failVerifierAdmission(job) {
+  if (!setState(job, 'failed', { reason: 'verify-unavailable' })) return
+  job.items[0].status = 'failed'
+  job.finishedAt = now()
+  save()
+}
+
+function chargeVerifier(job, agent) {
+  if (job.verifyCharged) return
+  if (agent.id === 'gpt') {
+    const day = today()
+    state.dailyText = { [day]: (state.dailyText?.[day] ?? 0) + 1 }
+  } else countCodeAttempt(agent.id)
+  job.verifyCharged = true
 }
 
 function pendingHelperJobs(id) {
   return state.jobs.filter(job => (job.agent === id || (job.type === 'code' && !job.agent && job.order?.[0] === id)) &&
-    ['queued', 'running'].includes(job.status)).length
+    ['queued', 'running'].includes(job.status) && !job.verifyCharged).length
+}
+
+function verifierFacts(project, reserved) {
+  const job = { project, rulesProject: project }
+  return Object.fromEntries(graphExecutors.flatMap(id => {
+    const agent = byId(id)
+    if (!agent) return []
+    const { descriptor } = routingView(agent)
+    const canVerify = id === 'qwen' ? agent.code && agent.delegation?.includes('code') &&
+      descriptor.categories.includes('docs') && kindOrder('docs').includes(id)
+      : agent.run && agent.capabilities?.includes('text') && descriptor.categories.includes('text') && !agent.callbackJobs
+    return [[id, {
+      ready: Boolean(canVerify && helperAvailable(agent, rules.status().reason) &&
+        verifierRemaining(agent) - (reserved[id] ?? 0) - pendingHelperJobs(id) > CODE_RESERVE),
+      canRead: rules.canReadProject(job, id),
+    }]]
+  }))
+}
+
+function verifyNonce(graph, node) {
+  return createHmac('sha256', Buffer.from(state.verifySecret, 'hex'))
+    .update(`${graph.id}|${node.id}|${node.jobId}`).digest('hex').slice(0, 16)
 }
 
 function launchGraphVerify({ graph, node, result }) {
   const producer = graphJobView(node.jobId)?.executor
   const queue = { project: graph.project, rulesProject: graph.project, priority: node.priority }
   if (!producer || !rules.canReadProject(queue, graph.owner)) return { error: 'verify-unavailable' }
-  const { executors, reserve } = planContext(graph.project, undefined, graph.id)
-  const facts = Object.fromEntries(Object.entries(executors).map(([id, entry]) => {
-    const agent = byId(id)
-    // Callback jobs have no local toolsDisabled execution context.
-    const ready = entry.ready && agent?.run && agent.capabilities.includes('text') && !agent.callbackJobs &&
-      (entry.remaining === null || entry.remaining - pendingHelperJobs(id) > reserve)
-    return [id, { ...entry, ready: Boolean(ready) }]
-  }))
-  const verifier = pickVerifier(producer, facts)
+  const verifier = pickVerifier(producer, planContext(graph.project, undefined, graph.id).verifiers)
   if (!verifier) return { error: 'verify-unavailable' }
   try { rules.check(queue, verifier) } catch (error) {
     if (!(error instanceof RulesBlocked)) throw error
     return { error: 'verify-unavailable' }
   }
-  const { task, tooLong } = buildVerifyTask({ goal: node.goal, criteria: node.criteria, result })
-  if (tooLong) return { error: 'verify-unavailable' } // a result too long to be shown whole is never verified: the node fails closed
-  const created = createTextJob(byId(verifier), { task, by: graph.owner, queue, verification: { graph, node } })
+  const { task, tooLong } = buildVerifyTask({ goal: node.goal, criteria: node.criteria, result, nonce: verifyNonce(graph, node) })
+  if (tooLong) return { error: 'verify-unavailable' }
+  const verification = { graph, node }
+  if (verifier === 'qwen') {
+    const created = launchGraphCode({ task, kind: 'docs', executor: verifier, graph, node, queue, verification })
+    return created.jobId ? created : { error: 'verify-unavailable' }
+  }
+  const created = createTextJob(byId(verifier), { task, by: graph.owner, queue, verification })
   return created.job ? { jobId: created.job.id } : { error: 'verify-unavailable' }
 }
 

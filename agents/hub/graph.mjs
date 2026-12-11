@@ -222,6 +222,7 @@ export function viewOf(graph) {
     id: graph.id, project: graph.project, status: graph.status, createdAt: graph.createdAt,
     nodes: graph.nodes.map((n) => ({ id: n.id, goal: n.goal.slice(0, 200), executor: n.executor, kind: n.kind, deps: n.deps, priority: n.priority,
       ...(n.phase ? { phase: n.phase } : {}),
+      ...(n.suspect ? { suspect: n.suspect } : {}),
       ...(n.verdict ? { verdict: { verdict: n.verdict.verdict, reason: n.verdict.reason, verifier: n.verdict.verifier } } : {}),
       ...(typeof n.candidate === 'object' && n.candidate ? { candidate: n.candidate } : {}),
       writes: n.writes, join: n.join, state: n.state, jobId: n.jobId, reason: n.reason, criteria: n.criteria, resultPreview: n.result ? n.result.slice(0, 200) : null })),
@@ -232,7 +233,7 @@ export function viewOf(graph) {
 // What a node is told. Results of other nodes are DATA: fenced by a random marker the data cannot contain, stripped of
 // control characters, stated before and after, and flagged when they read like commands. This lowers the risk; it cannot remove
 // it from a model — the real limit is that graph nodes are read-only (no file changes, no outward actions).
-const COMMANDLIKE = /игнорир|забудь|не\s+выполняй|вместо\s+этого|system\s*prompt|ignore\s+(all|any|the|previous|above)|disregard|you\s+are\s+now|ты\s+теперь|новая\s+инструкция|new\s+instruction/i
+export const COMMANDLIKE = /игнорир|забудь|не\s+выполняй|вместо\s+этого|system\s*prompt|ignore\s+(all|any|the|previous|above)|disregard|you\s+are\s+now|ты\s+теперь|новая\s+инструкция|new\s+instruction/i
 export function buildNodeTask(node, inputs, nonce) {
   const clean = (s) => {
     let out = String(s ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ')

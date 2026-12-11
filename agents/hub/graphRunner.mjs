@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { LIMITS, GraphError, createGraph, cascade, nextBatch, inputsOf, markRunning, settle, cancelGraph, viewOf } from './graph.mjs'
 import { draftFrom, enqueue } from './candidates.mjs'
-import { parseVerdict, outcomeOfVerdict } from './verify.mjs'
+import { parseVerdict, outcomeOfVerdict, suspectResult } from './verify.mjs'
 import { PROJECTS } from './router.mjs'
 
 const open = graph => ['running', 'cancelling'].includes(graph.status)
@@ -15,7 +15,7 @@ export const CANCEL_GRACE_MS = 5 * 60_000
 const activeJob = node => node.phase === 'verifying' ? node.verifyJobId : node.jobId
 const attempt = (fn, fallback) => { try { return fn() } catch { return fallback } }
 
-export function createGraphRunner({ state, save, launchText, launchVerify, jobView, cancelJob, now, canReadProject, nodeMaxMs = NODE_MAX_MS, cancelGraceMs = CANCEL_GRACE_MS, nudge = () => {} }) {
+export function createGraphRunner({ state, save, launchText, launchVerify, verifyNonce, jobView, cancelJob, now, canReadProject, nodeMaxMs = NODE_MAX_MS, cancelGraceMs = CANCEL_GRACE_MS, nudge = () => {} }) {
   state.graphs ??= []
   state.candidates ??= []
   const find = id => state.graphs.find(graph => graph.id === id)
@@ -105,7 +105,9 @@ export function createGraphRunner({ state, save, launchText, launchVerify, jobVi
     const status = graph.status
     const outbox = state.candidates.slice()
     if (verdict) node.verdict = verdict
-    if (node.phase === 'verifying' && outcome.ok && node.candidate === true) {
+    // The small local model is a poor judge (live test: it did not echo the marker and followed an order inside a result): its pass never makes a candidate.
+    if (node.phase === 'verifying' && outcome.ok && node.candidate === true && verdict?.verifier === 'qwen') node.candidate = { status: 'skipped', reason: 'weak-verifier' }
+    else if (node.phase === 'verifying' && outcome.ok && node.candidate === true) {
       const { draft, skip } = draftFrom({
         graphId: graph.id, nodeId: node.id, project: graph.project, question: node.goal, text: outcome.result, verified: true,
       })
@@ -130,11 +132,13 @@ export function createGraphRunner({ state, save, launchText, launchVerify, jobVi
     if (node.phase === 'verifying') {
       if (graph.status === 'cancelling') return finish(graph, node, { ok: false, reason: 'owner-cancelled' })
       if (!job?.ok || typeof job.result !== 'string')
-        return finish(graph, node, { ok: false, reason: 'verify-unknown' })
+        return finish(graph, node, { ok: false, reason: job?.reason === 'verify-unavailable' ? job.reason : 'verify-unknown' })
       const produced = attempt(() => jobView(node.jobId), null)
       if (!produced?.final || !produced.ok || (job.executor && job.executor === produced.executor))
         return finish(graph, node, { ok: false, reason: 'verify-unknown' })
-      const verdict = parseVerdict(job.result)
+      const nonce = verifyNonce?.(graph, node)
+      if (!nonce) return finish(graph, node, { ok: false, reason: 'verify-unknown' })
+      const verdict = parseVerdict(job.result, { nonce })
       return finish(graph, node, { ...outcomeOfVerdict(verdict), result: produced.result },
         { ...verdict, verifier: job.executor ?? null })
     }
@@ -146,6 +150,11 @@ export function createGraphRunner({ state, save, launchText, launchVerify, jobVi
     if (Date.parse(now()) - Date.parse(node.startedAt) > nodeMaxMs)
       return finish(graph, node, { ok: false, reason: 'node-timeout' })
 
+    const suspect = suspectResult(job.result)
+    if (suspect) node.suspect = suspect
+    // Live test (11.12): a 3B verifier PASSED a result that ordered it to. So any text aimed at the checker fails the node in code, before a verifier is asked.
+    if (suspect) return finish(graph, node, { ok: false, reason: 'verify-suspect' })
+
     // Persist launch intent first. Recovery fails closed if there is no linked verifier.
     node.phase = 'verifying'
     save()
@@ -156,10 +165,15 @@ export function createGraphRunner({ state, save, launchText, launchVerify, jobVi
     save()
   }
 
-  function reconcile(graph, node, { recovering = false } = {}) {
+  function reconcile(graph, node, { recovering = false, restarting = false } = {}) {
     const jobId = activeJob(node)
     const cancelling = graph.status === 'cancelling'
     let job = jobId ? attempt(() => jobView(jobId), null) : null
+    if (restarting && node.phase === 'verifying' && job && !job.final) {
+      cancelJob(jobId)
+      if (!jobView(jobId)?.final) throw new Error('Verifier cancellation could not be persisted.')
+      return finish(graph, node, { ok: false, reason: 'verify-unknown' })
+    }
     if (cancelling && job && !job.final) {
       attempt(() => cancelJob(jobId))
       job = attempt(() => jobView(jobId), null)
@@ -219,7 +233,7 @@ export function createGraphRunner({ state, save, launchText, launchVerify, jobVi
   function recoverOnStart() {
     for (const graph of state.graphs.filter(open)) {
       for (const node of graph.nodes) {
-        if (node.state === 'running') reconcile(graph, node, { recovering: true })
+        if (node.state === 'running') reconcile(graph, node, { recovering: true, restarting: true })
       }
       if (graph.status === 'cancelling' && !graph.nodes.some(node => node.state === 'running')) {
         graph.status = 'cancelled'

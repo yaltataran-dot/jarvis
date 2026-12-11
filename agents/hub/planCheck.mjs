@@ -84,7 +84,7 @@ export function checkPlan(plan, ctx) {
     cost[node.executor] = (cost[node.executor] ?? 0) + PLAN_LIMITS.retryFactor
     // a verification is one more job on ANOTHER helper (the first of gpt, qwen, dot that is not the producer): counted at the upper bound
     if (node.verify) {
-      const verifier = pickVerifier(node.executor, ctx.executors) // the very rule the runtime uses, so the budgeted helper is the one that will run
+      const verifier = pickVerifier(node.executor, ctx.verifiers ?? ctx.executors) // the very rule the runtime uses, so the budgeted helper is the one that will run
       if (verifier) cost[verifier] = (cost[verifier] ?? 0) + PLAN_LIMITS.retryFactor
       else violations.push(v('verify-unavailable', node.id))
     }

@@ -173,7 +173,8 @@ export function recoverLease(job, at, changeState = setState, restart = false) {
     if (!changeState(job, 'interrupted', { ...context, state: 'REVIEW', reason: 'unknown-outcome' })) return false
     job.note = 'Сервис не подтвердил изменение. Автоматического повтора не будет.'
   } else if (job.graphVerify || (!restart && Date.parse(job.deadlineAt) <= Date.parse(at)) || (!job.workflow && attempt >= MAX_ATTEMPTS)) {
-    if (!changeState(job, 'failed', { ...context, state: restart ? 'FAILED' : 'TIMEOUT' })) return false
+    const cancelled = restart && job.graphVerify
+    if (!changeState(job, cancelled ? 'cancelled' : 'failed', { ...context, state: cancelled ? 'CANCELLED' : restart ? 'FAILED' : 'TIMEOUT' })) return false
     job.note = restart && job.graphVerify ? 'Исход проверки после перезапуска неизвестен.'
       : restart ? 'Достигнут предел попыток после перезапуска.' : 'Срок аренды исполнителя истёк.'
   } else {
@@ -215,8 +216,8 @@ export function recoverJob(job, at, readAnswer, summarize, findAgent = () => nul
     job.items[0].status = 'queued'
     return
   }
-  if (job.lifecycle && (unknownOutcome(job) || job.lifecycle.attempt >= MAX_ATTEMPTS ||
-      !job.acceptedAt || !textBackup(job))) return recoverLease(job, at, changeState, true)
+  if (job.graphVerify || (job.lifecycle && (unknownOutcome(job) || job.lifecycle.attempt >= MAX_ATTEMPTS ||
+      !job.acceptedAt || !textBackup(job)))) return recoverLease(job, at, changeState, true)
   const restartReason = 'Служба перезапустилась во время задачи.'
   const denied = job.acceptedAt && dotBackupDenied(job)
   if (job.acceptedAt && readOnlyText(job)) {
