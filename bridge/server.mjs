@@ -20,6 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { STT_PATH, cleanKey, createSttProxy, keyProblem } from './deepgramProxy.mjs'
 import { createResumable, transcriptPath } from './resumable.mjs'
 import { authStatus, createModelLink, modelStateFile, resolveProfile } from './modelLink.mjs'
+import { createUsageStats, usageFile } from './usageStats.mjs'
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk'
 import { chooseQuery, pathWithin, testFileRoots, testModeAllowsTool } from './agentQuery.mjs'
 import { displayServer } from './panels.mjs'
@@ -67,11 +68,13 @@ import { musicServer } from './music.mjs'
 import { createGoogleCalendar } from './googleCalendar.mjs'
 import { calendarServer } from './calendar.mjs'
 import { createOrchClient, instagramServer } from './instagramOrch.mjs'
+import { primaryMode, queuePrimary } from './gptPrimary.mjs'
 import { agentsServer, createHubClient } from './agentsHub.mjs'
 import { createLiveRegistry, registryInterval } from './liveRegistry.mjs'
 import { createAgentNotices, writeCodeReport, writeGraphReport } from './agentNotices.mjs'
 import { createPlanVoice } from './planVoice.mjs'
 import { approvalIntent, createOfferPresenter, createVoiceApproval, isVoiceActionStatus, selectedMailSubject } from './voiceApproval.mjs'
+import { TWO_QUESTIONS, ambiguousAnswer } from './ownerGuard.mjs'
 import { vseZakazyServer } from './vseZakazyOrch.mjs'
 import { dispatcherStoreServer, loadDispatcherReader } from './dispatcherStore.mjs'
 import { balanceServer } from './balance.mjs'
@@ -88,6 +91,7 @@ import { canReadRule, createMemoryApi, createRuleProposer, DEFAULT_PRINCIPALS } 
 import { createMemoryHttp, tokenStore } from './memoryHttp.mjs'
 import { createPanelHttp, isPanelPath } from './panel/http.mjs'
 import { createPanelQueries } from './panel/queries.mjs'
+import { authStatusFile } from '../scripts/claude-auth.mjs'
 import { createUsageLog, memoryMetrics } from './memoryUsage.mjs'
 import { createDelegationMemory } from './delegationMemory.mjs'
 import { accessMode, createMemoryOwner, createMemoryOwnerHttp, listDocs, offerMemoryDecision, prepareMemoryDecision, readDoc, readProjectStatus, settleMemoryDecision, siteVerified } from './memoryOwner.mjs'
@@ -589,6 +593,7 @@ const PANEL_HTTP = createPanelHttp({
   queries: createPanelQueries({ dbFile: join(knowledgeDir(), 'knowledge.db') }),
   hub: AGENTS_HUB, knowledgeDir, liveRegistry: LIVE_REGISTRY, viaSite, backupKnowledge,
   principals: DEFAULT_PRINCIPALS,
+  modelStatus: () => MODEL_LINK.status(), authStatusFile: authStatusFile(),
 })
 
 /** MCP tools arrive as `mcp__<server>__<tool>`. */
@@ -768,7 +773,13 @@ const RULES_UNAVAILABLE = LANG === 'ru'
 const ENV_LOGIN = process.env.JARVIS_CLAUDE_ALLOW_ENV_LOGIN === '1'
 const PROFILE = resolveProfile(process.env)
 const CLAUDE_BIN = fileURLToPath(new URL('../node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude', import.meta.url))
-const MODEL_LINK = createModelLink({
+const GPT_PRIMARY = primaryMode(process.env.JARVIS_PRIMARY) === 'gpt'
+// Numbers and names for the panel's Claude page; never any text of a conversation (usageStats.mjs).
+const usage = createUsageStats(usageFile(process.env))
+const MODEL_LINK = GPT_PRIMARY ? {
+  mayOpenSession: () => false,
+  status: () => ({ available: null, canAsk: Boolean(AGENTS_HUB), state: 'gpt-queue' }),
+} : createModelLink({
   configDir: PROFILE.dir,
   profileRefused: PROFILE.refused,
   stateFile: modelStateFile(process.env),
@@ -779,13 +790,13 @@ const MODEL_LINK = createModelLink({
 })
 const outcomeOf = createTurnOutcome({ modelLink: MODEL_LINK, limit: LIMIT, lang: LANG, noLogin })
 console.log(`[model] profile source: ${PROFILE.source}`)
-await MODEL_LINK.refresh()
+if (!GPT_PRIMARY) await MODEL_LINK.refresh()
 // Looks again only while no login is there. Once one is, looking would itself be a request on it (`auth status` asks Anthropic for
 // the profile), and a refused login shows at the next question anyway.
-setInterval(() => void MODEL_LINK.lookForLogin(), 5 * 60_000).unref()
+if (!GPT_PRIMARY) setInterval(() => void MODEL_LINK.lookForLogin(), 5 * 60_000).unref()
 // A limit survives a restart: no request is spent on finding it again.
 {
-  const saved = MODEL_LINK.savedLimit()
+  const saved = !GPT_PRIMARY && MODEL_LINK.savedLimit()
   if (saved) LIMIT.hold(saved.until, saved.clock)
 }
 
@@ -1813,7 +1824,7 @@ console.log(
  * The fallback channel for the usage limit — see fallback.mjs. Null unless it
  * is configured in full; one budget for the whole bridge, like the limit.
  */
-const FALLBACK = (() => {
+const FALLBACK = GPT_PRIMARY ? null : (() => {
   const conf = fallbackConfig()
   if (!conf.ok) {
     if (conf.reason) console.warn(`[jarvis] fallback channel off: ${conf.reason}`)
@@ -1908,7 +1919,7 @@ wss.on('connection', (socket, req) => {
     JSON.stringify({ type: 'ready', servers: Object.keys(LIVE_REGISTRY?.configured() ?? {}) }),
   )
   // what the agents finished while this page was away (or before it came) and nobody has said yet
-  AGENT_NOTICES?.attach(socket)
+  AGENT_NOTICES?.attach(socket, { owner: ownerVoice })
   if (offerPresenter) {
     const generation = voiceApproval.generation()
     void Promise.resolve().then(() => {
@@ -2356,7 +2367,8 @@ wss.on('connection', (socket, req) => {
             // Instagram of «Юг-Трансфер», read only (queue, history, statistics), through the orchestrator's socket; built only when it is given.
             ...(IG_ORCH ? { jarvis_instagram: instagramServer(IG_ORCH) } : {}),
             // Helper agents (Codex pictures): through the agents hub's socket; built only when it is given.
-            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY, saveReport, docsDir: join(knowledgeDir(), 'docs') }) } : {}),
+            ...(AGENTS_HUB ? { jarvis_agents: agentsServer(AGENTS_HUB, LIVE_REGISTRY, { memory: DELEGATION_MEMORY, saveReport, docsDir: join(knowledgeDir(), 'docs'), owner: ownerVoice,
+              screen: ownerVoice ? (blade) => { if (!turns.live()) return false; send({ type: 'blade', blade }); return true } : null }) } : {}),
             // Vse-Zakazy statistics: the ten approved aggregates; built only when its socket is given.
             ...(VZ_ORCH ? { jarvis_vse_zakazy: vseZakazyServer(VZ_ORCH) } : {}),
             // The dispatcher's permanent store (cards, comments, clients, drivers); built only when its reader is given.
@@ -2586,7 +2598,12 @@ No helper uses memoized claims about tools as a substitute for their latest regi
             break
           }
 
+          case 'rate_limit_event':
+            usage.limit(msg.rate_limit_info)
+            break
+
           case 'result': {
+            usage.turn(msg)
             const turnInterrupted = turns.interrupted()
             const outcome = outcomeOf(msg, {
               interrupted: turnInterrupted, apiError: turnApiError, seconds: turnSeconds, tools: turnTools,
@@ -2723,6 +2740,7 @@ No helper uses memoized claims about tools as a substitute for their latest regi
               break
             }
             if (msg.subtype === 'init') {
+              usage.model(msg.model)
               if (typeof msg.session_id === 'string') {
                 sessionId = msg.session_id
                 // The page keeps this to ask for the conversation back after a drop.
@@ -2913,6 +2931,10 @@ No helper uses memoized claims about tools as a substitute for their latest regi
     } catch {
       return
     }
+    // `null`, a number or a list parse as JSON too, and are not frames.
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return
+    // Whatever one frame breaks is that frame's: thrown from here it would be an uncaught exception that ends the bridge.
+    try {
 
     // The page said an agent's result in full: marked told in the hub, dropped on the other pages.
     if (msg.type === 'notice_ack') {
@@ -2977,6 +2999,18 @@ No helper uses memoized claims about tools as a substitute for their latest regi
         send({ type: 'text', delta: DRY_REPLY, ask: id })
         send({ type: 'done', text: DRY_REPLY, costUsd: 0, ask: id })
       }, 1500)
+      return
+    }
+
+    if (msg.type === 'ask' && typeof msg.text === 'string' && ownerVoice && savePending.peek()?.stage === 'confirm'
+        && voiceApproval.waiting() && ambiguousAnswer(msg.text)) {
+      savePending.resolve('')
+      voiceApproval.suspend()
+      offerPresenter?.clear()
+      const ask = typeof msg.id === 'string' ? msg.id : null
+      console.log('[agents] two open questions: nothing executed')
+      send({ type: 'text', delta: TWO_QUESTIONS, ask })
+      send({ type: 'done', text: TWO_QUESTIONS, costUsd: 0, ask })
       return
     }
 
@@ -3224,6 +3258,18 @@ No helper uses memoized claims about tools as a substitute for their latest regi
           return
         }
       }
+      if (GPT_PRIMARY) {
+        const ask = typeof msg.id === 'string' ? msg.id : null
+        const reply = text => {
+          if (closed) return
+          send({ type: 'text', delta: text, ask })
+          send({ type: 'done', text, costUsd: 0, ask })
+        }
+        void queuePrimary({ hub: AGENTS_HUB, memory: DELEGATION_MEMORY, owner: ownerVoice && !vzSession,
+          rules: rulesStatus(), id: ask, text: msg.text }).then(reply)
+          .catch(() => reply('Статус задания GPT неизвестен. Проверьте очередь хаба.'))
+        return
+      }
       // Each question keeps the session resumable for another thirty minutes.
       if (sessionId) RESUMABLE.issue(sessionId, account, owner)
       // Waits for the floor in turns.mjs: the turn before it is stopped and
@@ -3243,6 +3289,9 @@ No helper uses memoized claims about tools as a substitute for their latest regi
       // Stops the turn on the floor, primary or fallback, and drops any
       // question still waiting behind it.
       turns.interrupt()
+    }
+    } catch (err) {
+      console.warn(`[jarvis] client frame failed: ${err?.name ?? 'Error'}`)
     }
   })
 

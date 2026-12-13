@@ -38,3 +38,7 @@ Start the client with `VITE_BRIDGE_URL=ws://127.0.0.1:8788 npm run dev` for dire
 Set frontend options in a local Vite env file and pass server settings through the process environment. See `.env.example` for common settings. Store provider credentials outside Git. Hub connector write rules default to an empty list when no grants file is configured. An empty example is available at `agents/hub/connector-grants.example.json`.
 
 See [Agents Hub and Courier](agents/README.md) for private deployment settings for the Hub, Dot Gateway, voice approvals, and queue. Store deployment values outside Git and supply them to the corresponding processes.
+
+### Stage 9 local verification
+
+Use Node.js 24. For a CPU-only checkout run `ONNXRUNTIME_NODE_INSTALL=skip npm ci`, then `npm ci --prefix browser`, configure Chromium and run `npm run build`, `node scripts/check-inference.mjs` and `npm run test:combined`. The latter runs bridge and hub in separate temporary homes with two workers each. See [verification notes](docs/stage9-verification.md) for proof checks and remaining acceptance work.

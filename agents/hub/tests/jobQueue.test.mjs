@@ -195,3 +195,11 @@ test('ChatGPT claims survive recovery and time out without extending the queue d
   assert.equal(refreshInboxJob(late, '2026-12-09T00:59:00.000Z'), true)
   assert.equal(late.status, 'failed')
 })
+
+test('private GPT turns stay on GPT after failure and recovery', () => {
+  const turn = job({ type: 'text', task: 'Public example', agent: 'gpt', gptOnly: true,
+    status: 'running', acceptedAt: createdAt })
+  assert.equal(textBackup(turn), null)
+  restart(turn)
+  assert.equal(turn.agent, 'gpt')
+})

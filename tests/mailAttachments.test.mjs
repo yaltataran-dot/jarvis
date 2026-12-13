@@ -40,7 +40,7 @@ test('nothing outside the folder, no link, no unknown type: the letter is refuse
 test('agent_workflow sends the named documents to the hub as bytes; a wrong name sends nothing', async () => {
   const dir = folder()
   const calls = []
-  const s = agentsServer({ call: async (m, p, body) => { calls.push([m, p, body]); return { ok: true, status: 201, body: { id: 'j-1', status: 'queued' } } } }, null, { docsDir: dir })
+  const s = agentsServer({ call: async (m, p, body) => { calls.push([m, p, body]); return { ok: true, status: 201, body: { id: 'j-1', status: 'queued' } } } }, null, { docsDir: dir, owner: true })
   const wf = s.instance._registeredTools.agent_workflow
   const step = (attachments) => ({ task: 'письмо с отчётом', steps: [{ id: 'm', tool: 'gmail.send_email', effect: 'send',
     args: { to: 'owner@example.invalid', cc: 'a@example.invalid', subject: 'Отчёт', body: 'Во вложении', attachments } }] })

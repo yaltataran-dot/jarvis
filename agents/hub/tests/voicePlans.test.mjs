@@ -412,6 +412,7 @@ test('[SIMULATED HTTP] keyed graph, plan and candidate rights matrix', async () 
         join: (...parts) => parts.join('/'), readFileSync: () => createHash('sha256').update(shared).digest('hex'),
         console: { warn() {}, error: console.error }, createServer: handler => handler,
         loadClients: () => ({
+          legacyClient: () => ({ kind: 'internal', scopes: scopes ?? ['jobs:read'] }),
           authenticate: request => ({
             ok: request.id === id && request.key === key && !!scopes,
             client: { id, scopes, job },

@@ -245,7 +245,7 @@ test('[SIMULATED HTTP] graph routes enforce scope, project access, visibility, b
 
 test('[SIMULATED HTTP] job creation rejects forged graph fields', async () => {
   const post = runInNewContext('(async (req, client) => {' +
-    section("    if (req.method === 'POST' && path === '/api/jobs')", '    m = /^\\/api\\/jobs\\/(j-\\d{8}-[0-9a-f]{6})\\/cancel') + '})',
+    section("    const primaryGPT = path === '/api/jobs/gpt-primary'", '    m = /^\\/api\\/jobs\\/(j-\\d{8}-[0-9a-f]{6})\\/cancel') + '})',
   { Buffer, send, deny, can: () => true, path: '/api/jobs', res: null, hasRuleFields: () => false })
   for (const fields of [{ graph: null }, { parentGraph: null }, { graphVerify: null }, { nested: [{ graph: {} }] }]) {
     const req = request('POST', { type: 'text', ...fields })

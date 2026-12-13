@@ -154,7 +154,7 @@ async function boot(env = {}) {
 }
 
 /** A page's socket on `b`, with every frame it receives, and the session the bridge opened for it. */
-async function connect(b) {
+async function connect(b, { expectSession = true } = {}) {
   const from = b.events.length
   const ws = new WebSocket(`ws://127.0.0.1:${b.port}/`, { headers: { Host: 'localhost', Origin: ORIGIN } })
   const frames = []
@@ -173,7 +173,7 @@ async function connect(b) {
     ws.once('open', resolve)
     ws.once('unexpected-response', (_q, res) => reject(new Error(`handshake ${res.statusCode}`)))
   })
-  const opened = await b.event((e) => e.ev === 'query', { from })
+  const opened = expectSession ? await b.event((e) => e.ev === 'query', { from }) : null
   const sub = (fn) => {
     watchers.add(fn)
     return () => watchers.delete(fn)
@@ -181,7 +181,7 @@ async function connect(b) {
   return {
     ws,
     frames,
-    session: opened.session,
+    session: opened?.session,
     send: (f) => ws.send(JSON.stringify(f)),
     frame: (match, opts) => waitIn(frames, sub, match, { what: 'frame', ...opts }),
     closed: () => waitIn([true], sub, () => closedWith !== null, { what: 'socket close' }).then(() => closedWith),
@@ -504,4 +504,17 @@ test('a 429 holds subsequent questions on the service profile even when a legacy
   assert.equal(after.filter((e) => e.ev === 'query' && e.configDir === dir).length, 0, 'no session on the backup')
   assert.equal(after.filter((e) => e.ev === 'user').length, 1, 'asked once')
   await p.close()
+})
+
+test('GPT mode never opens a Claude session, even when the hub is unavailable', async () => {
+  const b = await boot({ JARVIS_PRIMARY: 'gpt' })
+  const p = await connect(b, { expectSession: false })
+  try {
+    for (const id of ['one', 'two']) {
+      p.send({ type: 'ask', id, text: 'Объясни граф JARVIS' })
+      const done = await p.frame(f => f.type === 'done' && f.ask === id)
+      assert.match(done.text, /GPT/)
+    }
+    assert.equal(b.events.some(e => e.ev === 'query'), false)
+  } finally { await p.close() }
 })

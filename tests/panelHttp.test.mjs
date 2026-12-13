@@ -462,3 +462,21 @@ test('backup listing bounds local metadata alongside system names', async (t) =>
     syncBuiltinESMExports()
   }
 })
+
+test('the Claude sign-in section shows both components without any secret', async () => {
+  const { createPanelHttp: create } = await import('../bridge/panel/http.mjs')
+  const { writeFileSync, mkdtempSync, rmSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { tmpdir } = await import('node:os')
+  const dir = mkdtempSync(join(tmpdir(), 'panel-claude-'))
+  const file = join(dir, 'auth.json')
+  writeFileSync(file, JSON.stringify({ checkedAt: 'now', profiles: [{ id: 'developer', state: 'signed-in', needsLogin: false, subscription: 'pro', token: 'leak' }] }))
+  const handle = create({ queries: {}, knowledgeDir: () => dir, viaSite: () => true, authStatusFile: file, modelStatus: () => ({ state: 'unauthorized', stop: { code: 'unauthorized' } }) })
+  let body = ''
+  await handle({ url: '/panel/api/claude', method: 'GET', headers: {} }, { writeHead() {}, end(value) { body = value } })
+  const rows = JSON.parse(body)
+  assert.equal(rows[0].reauth, 'да')
+  assert.equal(rows[1].status, 'signed-in')
+  assert.doesNotMatch(body, /leak/)
+  rmSync(dir, { recursive: true, force: true })
+})

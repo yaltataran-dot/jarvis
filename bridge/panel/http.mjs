@@ -1,6 +1,6 @@
 // The password-protected site admits only the owner, so the panel has no per-viewer project filter.
 import { randomBytes } from 'node:crypto'
-import { chmod, lstat, mkdir, opendir, rename, rm, statfs, unlink } from 'node:fs/promises'
+import { readFile, chmod, lstat, mkdir, opendir, rename, rm, statfs, unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { panelPage } from './page.mjs'
 
@@ -127,6 +127,7 @@ async function pruneBackups(dir, current) {
 export function createPanelHttp({
   queries, hub, knowledgeDir, backupsDir = './local', liveRegistry,
   now = Date.now, principals = [], viaSite = () => false, backupKnowledge,
+  modelStatus, authStatusFile,
 }) {
   let lastBackup = -Infinity
   let inFlight = 0
@@ -136,7 +137,7 @@ export function createPanelHttp({
     inFlight++
     let timer
     try {
-      const call = Promise.resolve().then(() => hub.call('GET', '/api/' + endpoint))
+      const call = Promise.resolve().then(() => hub.call('GET', '/api/' + endpoint, undefined, { timeoutMs: 3000 }))
       const deadline = new Promise((resolve) => { timer = setTimeout(resolve, 3000) })
       const result = await Promise.race([call, deadline])
       return result?.ok && result.body?.ok !== false ? result.body : null
@@ -191,6 +192,27 @@ export function createPanelHttp({
         const daily = Array.isArray(model?.limits?.daily) ? model.limits.daily : []
         return { id: name(model?.descriptor?.id), status: name(model?.status), limits: limits(daily[0]) }
       })
+    },
+    // «Авторизация Claude»: what the engine knows now plus the last saved check of both profiles. No address, no token,
+    // and no button that takes a code: signing in happens in Claude Code itself, on the server.
+    async claude() {
+      const text = (value) => typeof value === 'string' ? value.slice(0, 80) : null
+      let saved = null
+      try {
+        if (authStatusFile && (await statIfPresent(authStatusFile))?.size < 16_384) saved = JSON.parse(await readFile(authStatusFile, 'utf8'))
+      } catch {}
+      const live = modelStatus?.()
+      const of = (id) => Array.isArray(saved?.profiles) ? saved.profiles.find((row) => row?.id === id) : null
+      const engine = of('engine'); const developer = of('developer')
+      const reauth = (value) => value === true ? 'да' : value === false ? 'нет' : 'неизвестно'
+      return [
+        { name: 'Движок JARVIS', status: text(live?.state) ?? text(engine?.state) ?? 'неизвестно',
+          reauth: live?.stop ? 'да' : reauth(engine?.needsLogin), subscription: text(engine?.subscription),
+          lastOkAt: text(live?.lastOkAt) ?? text(engine?.lastOkAt), checkedAt: text(saved?.checkedAt) },
+        { name: 'Claude Code (разработчик)', status: text(developer?.state) ?? 'неизвестно', reauth: reauth(developer?.needsLogin),
+          subscription: text(developer?.subscription), expiresAt: text(developer?.expiresAt), checkedAt: text(saved?.checkedAt) },
+        { name: 'Как авторизоваться', status: 'На сервере: node scripts/claude-auth.mjs login' },
+      ]
     },
     mcp() {
       const configured = liveRegistry?.configured()

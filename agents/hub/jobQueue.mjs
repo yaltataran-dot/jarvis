@@ -100,7 +100,7 @@ export function publicForDot(task) {
 const readOnlyText = job => job.type === 'text' && !job.workflow && (!job.parent || job.readOnlyResearch === true)
 
 function textBackupCandidate(job) {
-  if (job.graph || job.plan || job.graphVerify || !readOnlyText(job) || job.tried?.length > 1) return null
+  if (job.gptOnly || job.graph || job.plan || job.graphVerify || !readOnlyText(job) || job.tried?.length > 1) return null
   return job.agent === 'dot' ? 'gpt' : job.agent === 'gpt' ? 'dot' : null
 }
 

@@ -375,7 +375,7 @@ test('[SIMULATED HTTP] plan routes enforce authorization, record ownership, limi
   const dispatch = runInNewContext(
     section('function hasGraphFields', 'const registry = loadClients') +
     'async function dispatch(req, path, client, can, recheck, deny, caller = {}, keyed = true) {' +
-    section("    if (path === '/api/plans' ||", "    if (req.method === 'POST' && path === '/api/jobs')") +
+    section("    if (path === '/api/plans' ||", "    const primaryGPT = path === '/api/jobs/gpt-primary'") +
     '}\n;dispatch',
     { plans: f, graphs: f.graphs, send, Buffer, res: null, hasRuleFields: body => Boolean(body?.rules), checkEmptyAction: async () => true },
   )
@@ -438,7 +438,7 @@ test('[SIMULATED HTTP] plan routes enforce authorization, record ownership, limi
 
 test('[SIMULATED HTTP] job creation rejects forged plan links', async () => {
   const post = runInNewContext('(async (req, client) => {' +
-    section("    if (req.method === 'POST' && path === '/api/jobs')", '    m = /^\\/api\\/jobs\\/(j-\\d{8}-[0-9a-f]{6})\\/cancel') + '})',
+    section("    const primaryGPT = path === '/api/jobs/gpt-primary'", '    m = /^\\/api\\/jobs\\/(j-\\d{8}-[0-9a-f]{6})\\/cancel') + '})',
   { Buffer, send, deny, can: () => true, path: '/api/jobs', res: null, hasRuleFields: () => false })
   for (const fields of [{ plan: null }, { parentPlan: null }, { nested: [{ plan: {} }] }]) {
     const req = request('POST', { type: 'text', ...fields })

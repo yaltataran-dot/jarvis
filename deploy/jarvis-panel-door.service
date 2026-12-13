@@ -1,0 +1,29 @@
+# Stage 10. Not installed by itself: install only with the owner's permission.
+[Unit]
+Description=JARVIS: the owner's panel door (Claude account; read-only hub, memory and documents)
+After=network-online.target
+
+[Service]
+User=root
+# The panel (user yug) may open the socket; the key is still required.
+Group=yug
+RuntimeDirectory=jarvis-panel
+RuntimeDirectoryMode=0750
+UMask=0007
+Environment=HOME=/root
+Environment=JARVIS_CLAUDE_ENGINE_DIR=./data/jarvis-claude/profile
+Environment=JARVIS_CLAUDE_ENGINE_BIN=./jarvis/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+Environment=JARVIS_CLAUDE_ALLOWED_FILE=./config/claude-allowed-accounts
+Environment=JARVIS_PANEL_DOOR_KEY_FILE=./config/keys/panel-door.key
+Environment=JARVIS_PANEL_HUB_KEY_FILE=./config/keys/panel-hub.key
+Environment=JARVIS_PANEL_DOOR_SOCKET=./run/jarvis-panel/door.sock
+ExecStart=/usr/bin/env node ./jarvis-bridge-20261102-direct/scripts/panel-door.mjs
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

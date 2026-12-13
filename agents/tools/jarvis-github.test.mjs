@@ -664,3 +664,16 @@ test('missing repository or scanner configuration stops before a remote call', a
     }
   }
 })
+
+test('a plausible but unsigned lock integrity and credentials still block publication', async t => {
+  const f = fixture(t)
+  const integrity = 'sha512-' + createHash('sha512').update('synthetic').digest('base64')
+  const pkg = { version: '1.0.0', resolved: 'https://registry.npmjs.org/demo/-/demo-1.0.0.tgz', integrity }
+  const lock = { lockfileVersion: 3, packages: { 'node_modules/demo': pkg },
+    password: 'synthetic-' + 'value', auth: 'ghp_' + 'syntheticfixture', key: '-----BEGIN RSA ' + 'PRIVATE KEY-----' }
+  f.commit('package-lock.json', JSON.stringify(lock, null, 2) + '\n')
+  await assert.rejects(f.run('check'), /Check detected/)
+  const hits = f.output.at(-1).findings
+  for (const rule of ['token', 'private key', 'long secret']) assert.ok(hits.some(hit => hit.rule === rule))
+  assert.equal(hits.filter(hit => hit.rule === 'long secret').length, 2)
+})

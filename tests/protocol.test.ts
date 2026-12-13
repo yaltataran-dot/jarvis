@@ -76,7 +76,7 @@ test('the bridge sends exactly the bridge frames of the contract', () => {
   assert.match(server, /const \{ ask, reply \} = createPageRequests\(\{ socket, send \}\)/)
   assert.match(server, /jarvis_eyes: visionServer\(ask\)/)
   assert.match(server, /jarvis_panel: controlPanelServer\(ask\)/)
-  assert.match(server, /AGENT_NOTICES\?\.attach\(socket\)/)
+  assert.match(server, /AGENT_NOTICES\?\.attach\(socket, \{ owner: ownerVoice \}\)/)
   assert.deepEqual(sorted(sent), sorted(values(BRIDGE_FRAMES) as Set<string>))
 })
 

@@ -85,6 +85,11 @@ export function loadClients(file, { ownerUid = 0 } = {}) {
       (notAfter === undefined || Date.parse(notAfter) > now) && timingSafeEqual(digest, Buffer.from(sha256, 'hex')))
     if (!matches) return reject(id, 'bad-key', now)
 
+    return admit(client, now, recheck)
+  }
+
+  function admit(client, now, recheck) {
+    const { id } = client
     if (recheck) return { ok: true, client }
 
     const window = limits.get(id) ?? {}
@@ -105,5 +110,13 @@ export function loadClients(file, { ownerUid = 0 } = {}) {
       [...reasons].map(([reason, { count }]) => ({ id, reason, count })))
   }
 
-  return { authenticate, failures }
+  // The caller has already checked the shared credential. Both entry
+  // points consume the same client budget, including across key rotation.
+  function legacyClient(id, now, recheck = false) {
+    const client = readRegistry()?.get(id)
+    if (client?.kind !== 'internal' || client.revoked || Date.parse(client.expiresAt) <= now) return null
+    return admit(client, now, recheck).client ?? null
+  }
+
+  return { authenticate, failures, legacyClient }
 }

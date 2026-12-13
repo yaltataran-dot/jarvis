@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto'
 
 export const CANDIDATE = Object.freeze({
-  maxText: 1500, minText: 40, maxQuestion: 200, outbox: 200, near: 0.8, // Jaccard over word 3-grams
+  maxText: 1500, minText: 40, maxQuestion: 200, outbox: 200, submitted: 2000, near: 0.8, // Jaccard over word 3-grams
 })
 const SECRETISH = /(?:\b[A-Za-z0-9+/_=-]{40,}\b|api[_-]?key|secret|password|парол[ьяю]|токен|token|bearer\s+[a-z0-9._-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|ghp|xox[bp])-[a-z0-9_-]{16,})/i
 
@@ -38,22 +38,28 @@ export function draftFrom({ graphId, nodeId, project, question, text, verified }
   } }
 }
 
+export function rememberSubmitted(hashes, fingerprint) {
+  return [...hashes.filter(hash => hash !== fingerprint), fingerprint].slice(-CANDIDATE.submitted)
+}
+
 /**
  * Adds a draft to the outbox (array of {id?, fingerprint, text, status}) unless an equal or near-equal text is already there
  * or already known to the memory (`known` = texts the coordinator fetched from UKB for this project, optional).
- * Returns { added, duplicateOf } and mutates only `outbox`.
+ * Returns an addition, duplicate, or capacity refusal and mutates only `outbox`.
  */
-export function enqueue(outbox, draft, { known = [], now = new Date().toISOString() } = {}) {
+export function enqueue(outbox, draft, { known = [], submitted = [], now = new Date().toISOString() } = {}) {
+  if (submitted.includes(draft.fingerprint)) return { added: false, duplicateOf: 'submitted', exact: true }
   for (const item of outbox) {
     if (item.project === draft.project && item.fingerprint === draft.fingerprint) return { added: false, duplicateOf: item.id ?? 'outbox', exact: true }
     if (item.project === draft.project && similarity(item.text, draft.text) >= CANDIDATE.near) return { added: false, duplicateOf: item.id ?? 'outbox', exact: false }
   }
   for (const text of known) if (fingerprintOf(text) === draft.fingerprint || similarity(text, draft.text) >= CANDIDATE.near) return { added: false, duplicateOf: 'memory', exact: fingerprintOf(text) === draft.fingerprint }
+  if (outbox.length >= CANDIDATE.outbox) {
+    const old = outbox.findIndex(item => item.status !== 'new')
+    if (old === -1) return { added: false, reason: 'outbox-full', count: outbox.length }
+    outbox.splice(old, 1)
+  }
   const id = `c-${createHash('sha256').update(`${draft.project}|${draft.fingerprint}`).digest('hex').slice(0, 12)}` // per project: equal texts in two projects are two rows
   outbox.push({ ...draft, id, status: 'new', createdAt: now })
-  while (outbox.length > CANDIDATE.outbox) {
-    const old = outbox.findIndex((x) => x.status !== 'new')
-    outbox.splice(old === -1 ? 0 : old, 1)
-  }
   return { added: true, id }
 }

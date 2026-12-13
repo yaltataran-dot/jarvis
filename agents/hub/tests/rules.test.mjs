@@ -374,8 +374,10 @@ test('hub dispatch, workflow and pull routes use the journal before entering ada
   process.env.HUB_LEGACY_TOKEN = '1'
   process.env.HUB_CALLER_HASH = join(data, 'caller')
   writeFileSync(process.env.HUB_CALLER_HASH, hash('fixture'))
+  const bridgeKey = 'b'.repeat(43)
   const gatewayKey = 'g'.repeat(43)
   writeFileSync(process.env.HUB_CLIENTS, JSON.stringify({ version: 1, clients: [
+    { id: 'bridge', kind: 'internal', scopes: ['jobs:read', 'jobs:create', 'jobs:cancel', 'agents:resume', 'view', 'workflows', 'notices', 'jobs:code'], keys: [{ sha256: hash(bridgeKey), createdAt: stamp }] },
     { id: 'chatgpt-gateway', kind: 'external', scopes: ['inbox', 'jobs:read'], keys: [{ sha256: hash(gatewayKey), createdAt: stamp }] },
   ] }), { mode: 0o600 })
   const gateway = { 'x-jarvis-client': 'chatgpt-gateway', 'x-jarvis-key': gatewayKey }
@@ -512,6 +514,19 @@ test('hub dispatch, workflow and pull routes use the journal before entering ada
   assert.match(calls.find(c => c.channel === 'image').payload.instructions, /JARVIS-MANDATORY-RULES/)
   assert.match(calls.find(c => c.agent === 'gpt' && c.channel === 'text').payload.instructions, /JARVIS-MANDATORY-RULES/)
   assert.ok(f.journal().some(e => e.job === inbox.id && e.event === 'outcome' && e.outcome === 'done'))
+  const primary = { type: 'text', agent: 'gpt', task: 'Review rainfall records', notify: true,
+    project: 'tech', requestKey: 'primary.' + hash('test-turn') }
+  const route = '/api/jobs/gpt-primary'
+  const keyed = { 'x-jarvis-client': 'bridge', 'x-jarvis-key': bridgeKey }
+  assert.equal((await request(route, primary)).status, 403)
+  assert.equal((await request(route, { ...primary, agent: 'dot' }, keyed)).status, 403)
+  const admission = await request(route, primary, keyed)
+  assert.equal(admission.status, 201)
+  const primaryJob = () => state().jobs.find(j => j.id === admission.body.id)
+  assert.equal(primaryJob().gptOnly, true)
+  assert.equal((await request(route, primary, keyed)).body.id, admission.body.id)
+  assert.equal((await request('/api/jobs', primary, keyed)).status, 409)
+  await waitFor(() => primaryJob().status === 'done')
   const gpt = agents.find(agent => agent.id === 'gpt')
   gpt.invokeRulesError = 'Коннектор не поддерживает обязательные правила.'
   const refused = await workflow('fixture.read', {})
@@ -656,5 +671,17 @@ test('release one requires an empty history when both accepted state and floor a
     writeFileSync(join(f.data, journal), '')
     assert.match(f.hub().status().reason, /missing manifest state and floor/)
     assert.ok(f.hub().status().reason.includes(journal))
+  }
+})
+
+test('signed external rule review is exact and never admits task text', async t => {
+  const { publicForDot } = await import('../jobQueue.mjs')
+  const text = 'Не раскрывай секреты и персональные данные.'
+  assert.equal(publicForDot(text), false)
+  for (const changes of [{ version: 2 }, { project: 'tech' }, { audience: 'dot' },
+    { text: text + ' private appendix' }, { text: text + '\u200b' }, { id: 33 }]) {
+    const f = fixture(t)
+    f.install(f.build([rule(3, { text, enforcement: 'partial', ...changes })]))
+    assert.throws(() => f.hub().check({ project: 'tech' }, 'dot'), RulesBlocked)
   }
 })

@@ -137,3 +137,17 @@ test('CLI adds, rotates, and revokes a client on temporary paths', { skip: proce
   await run('expire', 'test', '2020-01-01T00:00:00Z')
   assert.equal(auth(second).reason, 'expired')
 })
+
+test('legacy and keyed requests share the same rate budget and rechecks never lift revocation', t => {
+  const { alpha, write, auth, registry } = fixture(t)
+  alpha.rate = { perMinute: 2 }
+  write()
+  assert.equal(registry.legacyClient('alpha', now).id, 'alpha')
+  assert.equal(auth('alpha', a).ok, true)
+  assert.equal(registry.legacyClient('alpha', now), null)
+  assert.equal(auth('alpha', a).reason, 'rate')
+  assert.equal(registry.legacyClient('alpha', now, true).id, 'alpha')
+  alpha.revoked = true
+  write()
+  assert.equal(registry.legacyClient('alpha', now, true), null)
+})

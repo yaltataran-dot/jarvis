@@ -61,7 +61,8 @@ export function createPlanVoice({ call, allowed = false, now = Date.now, otherOf
       // so keeping the offer lets the owner repeat the phrase without any risk of a second start.
       // only if no newer offer was made meanwhile (its number is the one the owner heard last)
       if (offer === null) offer = o
-      return { say: `Связь прервалась, я не уверен, что план запустился. Скажите «запускай план ${(offer ?? o).code}» ещё раз — второй копии не будет.` }
+      // The command is never spoken whole, number included: heard back through the microphone it would be an approval.
+      return { say: `Связь прервалась, я не уверен, что план запустился. Повторите свою команду запуска, номер ${(offer ?? o).code} — второй копии не будет.` }
     }
     if (!r.ok) return { say: r.status === 409 ? 'Предложение устарело. Попросите составить план заново.' : UNAVAILABLE }
     if (decision === 'reject') return { say: 'Хорошо, план отменён.' }

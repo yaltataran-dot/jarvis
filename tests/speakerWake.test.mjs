@@ -130,6 +130,8 @@ before(async () => {
     },
     addEventListener() {},
   }
+  // Vite also uses real timers while resolving the module graph.
+  tts = await server.ssrLoadModule('/src/lib/tts.ts')
   g.setTimeout = (fn, ms = 0) => {
     due.set(++seq, { at: now + ms, fn })
     return seq
@@ -137,8 +139,6 @@ before(async () => {
   g.clearTimeout = (t) => void due.delete(t)
   g.setInterval = () => 0
   g.clearInterval = () => {}
-
-  tts = await server.ssrLoadModule('/src/lib/tts.ts')
 })
 
 after(async () => {

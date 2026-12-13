@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { graphNotice } from './planSpeech.mjs'
+import { reportBlade } from './reportScreen.mjs'
 
 /**
  * Results of background agent jobs, told by voice without being asked.
@@ -217,9 +218,15 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
   const sockets = new Map()
   /** id → text of what is pending now, as the hub last said */
   let pending = new Map()
+  /** id → the report panel that goes to the owner's screen with that notice */
+  let screens = new Map()
   const reportFailures = new Map()
   const reviews = new Map()
   const confirmationNotices = new Set()
+  /** notices about the owner's actions (recipients, subjects, results): for his connections only */
+  const privateIds = new Set()
+  const owners = new Set()
+  const shown = (id) => id.replace(/-a[^-]*$/, '-a…')
   /** ids a page has spoken but the hub has not yet taken as told (a failed call): asked again on the next look */
   const toTell = new Set()
   let timer = null
@@ -234,8 +241,10 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
     const sent = sockets.get(socket)
     if (!sent) return
     for (const [id, text] of pending) {
-      if (sent.has(id) || toTell.has(id)) continue
+      if (sent.has(id) || toTell.has(id) || (privateIds.has(id) && !owners.has(socket))) continue
       sent.add(id)
+      // The finished report first, straight from the hub: it needs no turn, so nothing said or heard can cancel it.
+      if (screens.has(id) && owners.has(socket)) sendTo(socket, { type: 'blade', blade: screens.get(id) })
       sendTo(socket, { type: 'notice', id, text })
     }
   }
@@ -246,7 +255,7 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
       toTell.delete(id)
       pending.delete(id)
       for (const s of sockets.keys()) sendTo(s, { type: 'notice_done', id })
-      log(`[agents] notice ${id}: told${r.ok ? '' : ` (${r.status})`}`)
+      log(`[agents] notice ${shown(id)}: told${r.ok ? '' : ` (${r.status})`}`)
       return true
     }
     toTell.add(id)
@@ -261,10 +270,14 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
       const r = await hub.call('GET', '/api/jobs?pending=announce&limit=50')
       if (!r.ok || !Array.isArray(r.body?.jobs)) return
       const next = new Map()
+      const nextScreens = new Map()
       confirmationNotices.clear()
+      const mine = new Set()
       for (const j of r.body.jobs) {
         if (!/^j-\d{8}-[0-9a-f]{6}$/.test(j.id)) continue
         const id = j.id + (j.confirmation ? `-a${j.confirmation.code}` : j.workflowWait ? `-w${j.workflowStep}` : '')
+        // a research summary is the owner's too, like the report itself (owner 13.12: nothing confidential to others)
+        if (j.workflow || j.confirmation || j.workflowWait || j.research) mine.add(id)
         if (j.type === 'code' && pending.has(id)) {
           next.set(id, pending.get(id))
         } else if (j.type === 'code' && j.status === 'done' && !toTell.has(id)) {
@@ -287,6 +300,26 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
           reportFailures.delete(id)
           next.set(id, noticeText(full, report))
         } else {
+          if (j.research && j.status === 'done' && !toTell.has(id)) {
+            let blade = screens.get(id) ?? reportBlade(j)
+            if (!blade) {
+              try {
+                const detail = await hub.call('GET', `/api/jobs/${j.id}`)
+                if (!detail.ok || !detail.body) throw new Error(`hub detail status ${detail.status}`)
+                blade = reportBlade({ ...j, ...detail.body })
+              } catch (error) {
+                logError(`[agents] report ${j.id}: ${error?.message ?? error}`)
+                const failures = (reportFailures.get(id) ?? 0) + 1
+                // the notice waits for the report, but not for ever
+                if (failures < 3) { reportFailures.set(id, failures); continue }
+              }
+              reportFailures.delete(id)
+            }
+            if (blade) {
+              if (!screens.has(id)) log(`[agents] report ${j.id}: ready for the screen chars=${blade.html.length}`)
+              nextScreens.set(id, blade)
+            }
+          }
           next.set(id, noticeText(j))
         }
         if (onFinished && j.status === 'done' && j.type === 'text' && !finishedSeen.has(j.id)) {
@@ -325,11 +358,14 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
           next.set(graph.id, pending.get(graph.id) ?? graphNotice(graph))
         }
       }
-      for (const id of next.keys()) if (!pending.has(id)) log(`[agents] notice ${id}: pending`)
+      for (const id of next.keys()) if (!pending.has(id)) log(`[agents] notice ${shown(id)}: pending`)
       for (const id of pending.keys()) if (!next.has(id)) {
         for (const socket of sockets.keys()) sendTo(socket, { type: 'notice_done', id })
       }
       pending = next
+      screens = nextScreens
+      for (const id of mine) privateIds.add(id)
+      for (const id of privateIds) if (!next.has(id)) privateIds.delete(id)
       for (const s of sockets.keys()) flush(s)
     } catch (e) {
       log(`[agents] notices: ${e?.message ?? e}`)
@@ -340,12 +376,14 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
 
   return {
     /** A page connected: it gets what is pending now (again, after a reconnect). */
-    attach(socket) {
+    attach(socket, { owner = false } = {}) {
       sockets.set(socket, new Set())
+      if (owner) owners.add(socket)
       flush(socket)
     },
     detach(socket) {
       sockets.delete(socket)
+      owners.delete(socket)
       reviews.delete(socket)
     },
     present(socket, text, offer) {
@@ -359,6 +397,8 @@ export function createAgentNotices({ hub, intervalMs = 4000, log = () => {}, onF
       return id
     },
     async ack(id, socket) {
+      // «Told» is told for everyone, so only the owner's own page may say it.
+      if (socket && !owners.has(socket)) return null
       const review = reviews.get(socket)
       if (review?.id === id) {
         reviews.delete(socket)

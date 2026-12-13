@@ -68,16 +68,20 @@ export function createVoiceApproval({ call, allowed }) {
   let handled = false
   let working = false
   let generation = 0
+  let asking = false
 
   return {
     wasHandled: () => handled || working,
     hasOffer: () => Boolean(offer),
     currentId: () => presented?.id,
+    /** A question to the owner is open right now: read or being read, and not answered or set aside. */
+    waiting: () => asking,
     presented(value) {
       if (!allowed || value?.reviewed !== true || !value.token || !value.id) return
       offer = undefined
       presented = value
       handled = false
+      asking = true
       generation++
     },
     generation: () => generation,
@@ -86,12 +90,15 @@ export function createVoiceApproval({ call, allowed }) {
       presented = value
       offer = value
       handled = false
+      asking = true
     },
     suspend() {
+      asking = false
       generation++
       offer = undefined
     },
     clear() {
+      asking = false
       generation++
       offer = undefined
       presented = undefined
@@ -110,11 +117,13 @@ export function createVoiceApproval({ call, allowed }) {
         return null
       }
       if (!intent || intent === 'review') {
+        asking = false
         offer = undefined
         return null
       }
       if (requestedEffect && offer.effect !== requestedEffect) return 'Сейчас ожидает подтверждения другое действие. Попросите повторить запрос подтверждения.'
       const current = offer
+      asking = false
       generation++
       offer = undefined
       handled = true

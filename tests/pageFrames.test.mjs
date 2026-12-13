@@ -46,7 +46,7 @@ function rig({ dryAsk = false, init = () => Promise.resolve(), mayOpen = true } 
     socket: { on: (event, fn) => { assert.equal(event, 'message'); onFrame = fn } },
     createInbox, asidesFrom, transcriptPath, existsSync, homedir, init, replaced, owner,
     TRACE: false, DIALOG_LOG: false, TURN_LOG: null, recordTrace: () => {},
-    DRY_ASK: dryAsk, DRY_REPLY: 'Готово.', EFFORT: 'medium', MEMORY: null,
+    GPT_PRIMARY: false, DRY_ASK: dryAsk, DRY_REPLY: 'Готово.', EFFORT: 'medium', MEMORY: null,
     ASK_GUARD: { check: () => 'go' }, factClient: 'test',
     AGENT_NOTICES: null, AGENTS_HUB: null, ownerReview: null, ownerVoice: false, planVoice: { wants: () => false }, // 5.8: the handler now consults plan voice first
     RESUMABLE: resumable, account: 'claude', PROFILE: { dir: join(dir, 'claude') },

@@ -24,8 +24,9 @@ const hash = (value) => ({ sha256: createHash('sha256').update(value).digest('he
 const registryPath = join(dir, 'clients.json')
 const registryClients = [
   { id: 'ui', kind: 'internal', scopes: ['view', 'jobs:cancel', 'agents:resume'], keys: [hash(key)] },
-  { id: 'bridge', kind: 'internal', scopes: ['view'], keys: [hash(bridgeKey)] },
-  { id: 'courier', kind: 'internal', scopes: ['deliveries'], keys: [hash(courierKey)] },
+  { id: 'claude', kind: 'internal', scopes: ['jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'view'], keys: [] },
+  { id: 'bridge', kind: 'internal', scopes: ['view', 'jobs:read', 'jobs:create', 'jobs:code', 'jobs:cancel', 'notices', 'workflows', 'agents:resume'], keys: [hash(bridgeKey)] },
+  { id: 'courier', kind: 'internal', scopes: ['deliveries', 'reference:write'], keys: [hash(courierKey)] },
 ]
 function writeRegistry() {
   writeFileSync(registryPath + '.tmp', JSON.stringify({ clients: registryClients }), { mode: 0o640 })
@@ -190,6 +191,19 @@ test('the common legacy token cannot authenticate ui or override an invalid key'
   assert.equal((await call('GET', '/api/auth/failures')).status, 403)
 })
 
+test('revoking a client in the registry also stops its legacy shared-token access', async () => {
+  const entry = registryClients.find(c => c.id === 'courier')
+  assert.equal((await call('GET', '/api/reference', { 'x-jarvis-client': 'courier', 'x-jarvis-hub-token': token })).status, 200)
+  entry.revoked = true; writeRegistry()
+  try {
+    for (let i = 0; i < 30; i++) {
+      if ((await call('GET', '/api/reference', { 'x-jarvis-client': 'courier', 'x-jarvis-hub-token': token })).status === 403) break
+      await new Promise(r => setTimeout(r, 200))
+    }
+    assert.equal((await call('GET', '/api/reference', { 'x-jarvis-client': 'courier', 'x-jarvis-hub-token': token })).status, 403)
+  } finally { delete entry.revoked; writeRegistry() }
+})
+
 test('the legacy caller token can be disabled', async () => {
   const socket = join(dir, 'no-legacy.sock')
   const second = startHub({ HUB_LEGACY_TOKEN: '0', HUB_SOCKET: socket, HUB_DATA: join(dir, 'no-legacy') })
@@ -205,7 +219,32 @@ test('the legacy caller token can be disabled', async () => {
   }
 })
 
-test('a valid registry key still needs the required scope and role', { skip: !root }, async () => {
+function restrictScopes(t, id, scopes) {
+  const entry = registryClients.find(client => client.id === id)
+  const previous = entry.scopes
+  t.after(() => { entry.scopes = previous; writeRegistry() })
+  entry.scopes = scopes
+  writeRegistry()
+}
+
+test('legacy grants follow registry changes under concurrent reads', { skip: !root }, async t => {
+  const headers = { ...bridgeHeaders, 'x-jarvis-client': 'courier' }
+  const burst = async status => {
+    const responses = await Promise.all(Array.from({ length: 32 }, () => call('GET', '/api/reference', headers)))
+    for (const response of responses) assert.equal(response.status, status)
+  }
+  await burst(200)
+  restrictScopes(t, 'courier', ['deliveries', 'view'])
+  await burst(403) // view exceeds the courier ceiling
+  writeFileSync(registryPath, '{')
+  await burst(403)
+  writeRegistry()
+  await burst(403)
+})
+
+test('a valid registry key still needs the required scope and role', { skip: !root }, async t => {
+  restrictScopes(t, 'bridge', ['view'])
+  restrictScopes(t, 'courier', ['deliveries'])
   const bridge = { 'x-jarvis-client': 'bridge', 'x-jarvis-key': bridgeKey }
   assert.equal((await call('GET', '/api/agents', bridge)).status, 200)
   assert.equal((await call('GET', '/api/workflows/voice-inventory', bridge)).status, 403)
@@ -224,7 +263,7 @@ test('health is public and anonymous requests elsewhere get 403', async () => {
   assert.equal((await call('DELETE', '/api/reference')).status, 403)
 })
 
-test('job access and cancellation respect scopes and ownership', async () => {
+test('job access and cancellation respect scopes and ownership', async t => {
   const data = join(dir, 'scopes')
   const socket = join(dir, 'scopes.sock')
   const privateId = 'j-20261208-000001'
@@ -289,6 +328,7 @@ test('job access and cancellation respect scopes and ownership', async () => {
       assert.equal(list.status, 200)
       assert.ok(list.body.jobs.some(job => job.id === noticeId))
       assert.equal(JSON.stringify(list.body).includes('819765'), false)
+      restrictScopes(t, 'bridge', ['view'])
       const limitedBridge = { 'x-jarvis-client': 'bridge', 'x-jarvis-key': bridgeKey }
       assert.equal((await post(`/api/jobs/${deliveryId}/cancel`, limitedBridge)).status, 403)
     }
@@ -303,7 +343,6 @@ test('job access and cancellation respect scopes and ownership', async () => {
 test('a key revoked while the request body is streaming cannot write', { skip: !root }, async () => {
   const courier = registryClients.find(client => client.id === 'courier')
   const headers = { 'x-jarvis-client': 'courier', 'x-jarvis-key': courierKey }
-  courier.scopes.push('reference:write')
   writeRegistry()
   try {
     assert.equal((await call('DELETE', '/api/reference', headers)).status, 200)
@@ -314,7 +353,6 @@ test('a key revoked while the request body is streaming cannot write', { skip: !
     assert.equal(result.status, 403)
   } finally {
     delete courier.revoked
-    courier.scopes.pop()
     writeRegistry()
   }
 })
@@ -363,6 +401,14 @@ test('concurrent POSTs with the same request key create one job and survive rest
     const replay = await submit()
     assert.equal(replay.status, 200)
     assert.equal(replay.body.id, first.id)
+    assert.equal(Object.hasOwn(replay.body, 'requestDigest'), false)
+    const reordered = Object.fromEntries(Object.entries(body).reverse())
+    assert.equal((await call('POST', '/api/jobs', claude, reordered, socket)).status, 200)
+    for (const change of [{ project: 'tech' }, { theme: 'new task' }, { type: 'text' }]) {
+      const conflict = await call('POST', '/api/jobs', claude, { ...body, ...change }, socket)
+      assert.equal(conflict.status, 409)
+      assert.equal(conflict.body.id, undefined)
+    }
     const list = await call('GET', '/api/jobs', claude, undefined, socket)
     assert.equal(list.status, 200)
     assert.deepEqual(list.body.jobs.map(j => j.id), [first.id])
@@ -579,7 +625,7 @@ test('coordinator routes require jobs:read and return bounded, visible metadata'
   writeFileSync(journalPath, journal.map(entry => JSON.stringify(entry) + '\n').join('') + 'invalid\n')
   const clients = join(data, 'clients.json')
   writeFileSync(clients, JSON.stringify({ clients: [
-    ...registryClients.map(entry => entry.id === 'bridge' ? { ...entry, scopes: ['jobs:read', 'jobs:code', 'graphs:control'] } : entry),
+    ...registryClients.filter(entry => entry.id !== 'claude').map(entry => entry.id === 'bridge' ? { ...entry, scopes: ['jobs:read', 'jobs:code', 'graphs:control'] } : entry),
     client, { id: 'claude', kind: 'internal', scopes: ['jobs:read', 'jobs:cancel', 'graphs:control'], keys: [hash(claudeKey)] },
   ] }), { mode: 0o640 })
   const instance = startHub({ HUB_DATA: data, HUB_SOCKET: socket, HUB_CLIENTS: clients })
@@ -700,10 +746,14 @@ test('gateway inbox claims and results are atomic, durable, scoped and announcea
       { memoryPack: 'private' }, { notify: true }, { research: 'monitoring' }, { task: 'Review my inbox' }]) {
       assert.equal((await api('POST', '/api/jobs', gateway, { ...research, ...extra })).status, 403)
     }
-    const accepted = await api('POST', '/api/jobs', gateway, { ...research, research: 'deep' })
-    assert.equal(accepted.status, 201)
-    assert.equal(accepted.body.agent, 'gpt')
-    assert.equal(accepted.body.by, 'chatgpt-gateway')
+    const unavailable = await api('POST', '/api/jobs', gateway, { ...research, research: 'deep' })
+    assert.equal(unavailable.status, 503)
+    assert.equal((await api('GET', '/api/jobs')).body.jobs.length, 19)
+    await stop()
+    const snapshot = JSON.parse(readFileSync(stateFile))
+    snapshot.jobs.push({ ...researchJobs[1], id: 'j-20261208-000033' })
+    writeFileSync(stateFile, JSON.stringify(snapshot))
+    await start()
     assert.equal((await api('POST', '/api/jobs', gateway, research)).status, 429)
     assert.equal((await api('POST', '/api/jobs', gateway, { ...research, requestKey: 'earlier' })).body.id, ownId)
     assert.equal((await api('GET', '/api/jobs')).body.jobs.length, 20)

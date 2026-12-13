@@ -47,9 +47,10 @@ const sections = [
   ['contradictions', 'Противоречия'], ['stale', 'Устаревшие знания'], ['archive', 'Архив'],
   ['agents', 'Агенты и права'], ['usage', 'Журнал обращений', 'journal'], ['skills', 'Применение навыков', 'usage'],
   ['usage', 'Статистика ошибок', 'errors'], ['queues', 'Очереди'], ['backups', 'Резервное копирование'],
-  ['mcp', 'Мониторинг MCP'], ['models', 'Состояние моделей'],
+  ['mcp', 'Мониторинг MCP'], ['models', 'Состояние моделей'], ['claude', 'Авторизация Claude'],
 ]
 const labels = {
+  reauth: 'Нужен повторный вход', subscription: 'Подписка', expiresAt: 'Вход действует до', lastOkAt: 'Последний успешный ответ', checkedAt: 'Проверено',
   id: 'Идентификатор', name: 'Название', project: 'Проект', count: 'Количество',
   read: 'Чтение', write: 'Запись', status: 'Статус', confidence: 'Достоверность',
   question: 'Вопрос', answer: 'Ответ', problem: 'Проблема', signature: 'Сигнатура',

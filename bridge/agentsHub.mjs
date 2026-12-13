@@ -9,8 +9,10 @@
  */
 import { request } from 'node:http'
 import { readFileSync } from 'node:fs'
+import { outboundRefusal } from './ownerGuard.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
+import { reportBlade } from './reportScreen.mjs'
 import { z } from 'zod'
 import { codeSummary } from './agentNotices.mjs'
 import { resolveAttachments } from './mailAttachments.mjs'
@@ -46,9 +48,11 @@ export function createHubClient(socketPath, { timeoutMs = TIMEOUT_MS, key = hubC
   const call = (method, path, body, { timeoutMs: limit = timeoutMs } = {}) =>
     new Promise((resolve) => {
       let settled = false
+      let deadline
       const done = (r) => {
         if (!settled) {
           settled = true
+          clearTimeout(deadline)
           resolve(r)
         }
       }
@@ -73,6 +77,8 @@ export function createHubClient(socketPath, { timeoutMs = TIMEOUT_MS, key = hubC
         })
       })
       req.on('timeout', () => req.destroy(new Error('timeout')))
+      // `timeout` above measures silence only: a reply that trickles would hold the caller for ever.
+      deadline = setTimeout(() => req.destroy(new Error('timeout')), limit)
       req.on('error', (err) => done({ ok: false, status: 0, error: err.code === 'ENOENT' || err.code === 'ECONNREFUSED' ? 'unavailable' : err.message === 'timeout' ? 'timeout' : 'failed' }))
       req.end(data ?? undefined)
     })
@@ -184,8 +190,13 @@ export const jobBrief = (j, document = null) => j.type === 'code' ? {
     : {}),
 })
 
+/** The hub said no, so nothing was created. A lost or broken answer says nothing of the sort. */
+const refusedByHub = (r) => (r?.status >= 400 && r.status < 500) || r?.status === 503
+
 /** @param {{ call: Function }} hub */
-export function agentsServer(hub, registry, { memory = null, docsDir = null, saveReport = null, now = Date.now } = {}) {
+// `owner`: this connection came through the owner's site. Off unless said: acting in his name is never the default.
+export function agentsServer(hub, registry, { memory = null, docsDir = null, saveReport = null, now = Date.now, owner = false, screen = null } = {}) {
+  const NOT_OWNER = 'Это действие от имени владельца: оно доступно только с сайта JARVIS.'
   const jobId = z.string().regex(JOB_ID)
   const submitJob = async (name, args, body, offerMemory) => {
     const time = now()
@@ -200,11 +211,17 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
       entry = { key: `${hash}.${randomBytes(16).toString('hex')}`, expires: time + REQUEST_KEY_MS, offered: new Set() }
       requestKeys.set(hash, entry)
     }
-    let accepted = false
+    const refusal = outboundRefusal(body.task, body.theme, args.scenes, args.caption, args.memoryQuery)
+    if (refusal) {
+      requestKeys.delete(hash)
+      return { ok: false, status: 400, body: { error: refusal } }
+    }
+    // A call that failed to be made at all (it throws) created nothing either.
+    let definiteNo = true
     try {
       const r = await hub.call('POST', '/api/jobs', { ...body, requestKey: entry.key })
+      definiteNo = refusedByHub(r)
       if (r.ok && r.body?.id) {
-        accepted = true
         if (offerMemory && !entry.offered.has(r.body.id)) {
           entry.offered.add(r.body.id)
           offerMemory(r.body.id)
@@ -212,7 +229,7 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
       }
       return r
     } finally {
-      if (!accepted && requestKeys.get(hash) === entry) requestKeys.delete(hash)
+      if (definiteNo && requestKeys.get(hash) === entry) requestKeys.delete(hash)
     }
   }
   const statusBrief = async (job) => {
@@ -268,6 +285,9 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
           args: z.record(z.string(), z.unknown()),
         })).min(1).max(8),
       }, async ({ task, steps }) => {
+        if (!owner && steps.some((step) => step.effect !== 'read')) return fail(NOT_OWNER)
+        const refusal = outboundRefusal(steps.filter((step) => step.tool.startsWith('research.')).map((step) => [task, JSON.stringify(step.args)]))
+        if (refusal) return fail(refusal)
         const mail = steps.length === 1 && steps[0].effect === 'send'
           && /(?:^|[/_.])_?send_email$|^gmail\.send$/.test(steps[0].tool)
         if (mail && steps[0].args.attachments != null) {
@@ -302,6 +322,8 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
         async ({ goal, project }) => {
           const p = projectOf(goal, project)
           if (p.fail) return p.fail
+          const refusal = outboundRefusal(goal)
+          if (refusal) return fail(refusal)
           const time = now()
           const hash = createHash('sha256').update(JSON.stringify(['agent_plan', p.project, goal])).digest('hex')
           let entry = requestKeys.get(hash)
@@ -310,13 +332,14 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
             requestKeys.set(hash, entry)
           }
           const r = await hub.call('POST', '/api/plans', { project: p.project, goal, requestKey: entry.key })
-          if (!r.ok) { requestKeys.delete(hash); return refused(r) }
+          if (!r.ok) { if (refusedByHub(r)) requestKeys.delete(hash); return refused(r) }
           return text({ sayExactlyAndEndTheTurn: 'Составляю план. Когда будет готов, скажите «покажи план».', planId: r.body?.id })
         },
       ),
       tool('agent_mail_preview', 'Read the exact immutable parameters of an external action awaiting confirmation. For mail this includes recipient, copies, subject, body and the attached files (name and size). Call when the owner asks to review the action.', {
         jobId,
       }, async ({ jobId: id }) => {
+        if (!owner) return fail(NOT_OWNER)
         const r = await hub.call('GET', `/api/workflows/${id}/preview`)
         return r.ok ? text(r.body) : refused(r)
       }),
@@ -414,6 +437,21 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
         const r = await hub.call('GET', `/api/jobs/${id}`)
         return r.ok ? text(await statusBrief(r.body)) : refused(r)
       }),
+      ...(screen ? [tool('agent_show_report', 'Put the finished report of a job on the owner\'s screen exactly as the hub holds it, instantly. ALWAYS use this to show a report, an investigation or a helper\'s written answer («покажи отчёт», «выведи на экран»); never retype it with blade. Without jobId — the latest finished research.', { jobId: jobId.optional() }, async ({ jobId: id }) => {
+        let target = id
+        if (!target) {
+          const list = await hub.call('GET', '/api/jobs?limit=50')
+          if (!list.ok) return refused(list)
+          target = (list.body?.jobs ?? []).filter((j) => j.research && j.status === 'done')
+            .sort((a, b) => String(b.finishedAt).localeCompare(String(a.finishedAt)))[0]?.id
+          if (!target) return text({ shown: false, reason: 'Готового отчёта нет.' })
+        }
+        const r = await hub.call('GET', `/api/jobs/${target}`)
+        if (!r.ok) return refused(r)
+        const blade = reportBlade(r.body)
+        if (!blade || !screen(blade)) return text({ shown: false, reason: 'Показать нечего: задание не завершено или без текста.' })
+        return text({ shown: true, jobId: target, note: 'Отчёт уже на экране целиком. Не пересказывай и не строй панель.' })
+      })] : []),
       tool(
         'agent_wait_job',
         'ONLY when the owner explicitly asks to wait for a job now: wait up to 30 seconds for it. Otherwise never — jobs run in the background and their result is told by voice automatically.',
@@ -461,6 +499,7 @@ export function agentsServer(hub, registry, { memory = null, docsDir = null, sav
           ({ id, title, role, status, verdict, verdictText, lastRun, capabilities, delegation, routable, queued }))) : refused(r)
       }),
       tool('agent_cancel_job', 'Only when the owner asks to stop a job: cancel it (pictures already made stay).', { jobId }, async ({ jobId: id }) => {
+        if (!owner) return fail(NOT_OWNER)
         const r = await hub.call('POST', `/api/jobs/${id}/cancel`, {})
         return r.ok ? text(jobBrief(r.body)) : refused(r)
       }),

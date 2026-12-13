@@ -171,8 +171,11 @@ export function watchPanelControl(fn: (req: PanelControlRequest) => Promise<Reco
 /** Blades arrive the same way panels do — pushed mid-turn, so the article is
  *  already open as he starts the sentence about it. */
 let onBlade: ((blade: Blade) => void) | null = null
+/** Panels that came before the page started (a finished report is sent on connect): shown once it does. */
+const earlyBlades: Blade[] = []
 export function watchBlades(fn: (blade: Blade) => void) {
   onBlade = fn
+  for (const blade of earlyBlades.splice(0)) fn(blade)
 }
 
 /** Commands that redress the interface — theme, reactor, orbits, effects. Same
@@ -312,7 +315,8 @@ function dispatch(ws: WebSocket) {
     } else if (msg.type === 'panel' && msg.panel) {
       onPanel?.(msg.panel)
     } else if (msg.type === 'blade' && msg.blade) {
-      onBlade?.(msg.blade)
+      if (onBlade) onBlade(msg.blade)
+      else if (earlyBlades.length < 6) earlyBlades.push(msg.blade)
     } else if (msg.type === 'capture' && msg.id) {
       const id = msg.id
       const reply = (payload: Record<string, unknown>) => {

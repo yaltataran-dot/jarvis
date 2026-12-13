@@ -162,8 +162,10 @@ export function createMemoryHttp({ api, proposeRule = api?.proposeRule, usage = 
     }
     // A gateway names the agent; anyone else is just itself. Nothing else in the body says who is calling.
     const { actFor, ...input } = body
+    // What the caller wrote goes to the log only when it has the shape of an agent name.
+    const actName = actFor === undefined ? '' : /^[a-z0-9_-]{1,32}$/i.test(String(actFor)) ? String(actFor) : '(invalid)'
     if (typeof actFor === 'string' && tokens.revoked?.(actFor)) {
-      log(`[memory-api] refused ${route}: ${principal}→${actFor} revoked`)
+      log(`[memory-api] refused ${route}: ${principal}→${actName} revoked`)
       send(res, 403, { ok: false, code: 'revoked' })
       return true
     }
@@ -175,7 +177,7 @@ export function createMemoryHttp({ api, proposeRule = api?.proposeRule, usage = 
     timing.calls++
     timing.totalMs += ms
     timing.maxMs = Math.max(timing.maxMs, ms)
-    log(`[memory-api] ${principal}${actFor ? `→${actFor}` : ''} ${route} ${result.ok ? result.outcome : result.code}`)
+    log(`[memory-api] ${principal}${actName ? `→${actName}` : ''} ${route} ${result.ok ? result.outcome : result.code}`)
     send(res, result.ok ? (result.status ?? 200) : result.status, result)
     return true
   }

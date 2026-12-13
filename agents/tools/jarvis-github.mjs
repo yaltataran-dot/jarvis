@@ -1,5 +1,6 @@
 // The configured connector account already owns connector input. This worker limits
 // requests but does not establish a security boundary against that account.
+import { verifiedIntegrityLines } from './npmIntegrity.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync } from 'node:fs'
@@ -299,6 +300,9 @@ function scanner(allowed, auditEntry, internal) {
   function scan(path, value, published) {
     const lines = value.split(/\r?\n/)
     const rules = lines.map(line => matchingRules(line, internal))
+    // Only the generic entropy hit can be a verified npm digest. Preserve
+    // token, internal-data and assignment checks, including multiline pairs.
+    for (const line of verifiedIntegrityLines(path, value)) rules[line].delete('long secret')
     const assignments = []
     // Preserve assignment checks when the separator or value is on a different line.
     for (const match of value.matchAll(ASSIGNMENT)) {

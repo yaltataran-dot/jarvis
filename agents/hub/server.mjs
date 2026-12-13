@@ -25,6 +25,7 @@ import { AGENTS, LOCAL_MODELS, byId, descriptorOf, registerAgent } from './agent
 import { statusOf } from './agentState.mjs'
 import { codeTimezone, DAILY_UNIT, DAY_TIMEZONE, projectHelper, projectLimits } from './registry.mjs'
 import { classifyAttempt, createRegistryStats, safeErrorCode } from './registryStats.mjs'
+import { panelJob, panelOverview } from './panelView.mjs'
 import { queueFields, phaseOf, nextQueued, expireJob, refreshInboxJob, findRequestJob, canRetryTextFailure, publicForDot, dotAccessNote, dotBackupDenied, textBackup, tryTextAgent, recordTextFailure, useDotBackupMemory, handOffText, recoverJob, recoverLease, queueRetry } from './jobQueue.mjs'
 import { backupFor, canBackUp, preferredCriticalHelper, PROJECTS, resolveProject, routeTask, SKIP, skipReason, WRITE_KINDS } from './router.mjs'
 import { scoreHelper, visibleHelperStats } from './scoring.mjs'
@@ -38,7 +39,7 @@ import { createPlanRunner } from './planRunner.mjs'
 import { buildProposalTask, PLAN_LIMITS } from './planCheck.mjs'
 import { markRunning, buildNodeTask } from './graph.mjs'
 import { buildVerifyTask, pickVerifier } from './verify.mjs'
-import { CANDIDATE } from './candidates.mjs'
+import { CANDIDATE, rememberSubmitted } from './candidates.mjs'
 import { hasScope, loadClients } from './clients.mjs'
 import { createDot, validProposals } from './agents/dot.mjs'
 import { summaryOf, taskPrompt } from './agents/gpt.mjs'
@@ -126,6 +127,9 @@ try {
         !snapshot.candidates.every(item => isRecord(item) && typeof item.id === 'string' &&
           PROJECTS.includes(item.project) && typeof item.fingerprint === 'string' && typeof item.text === 'string' &&
           ['new', 'submitted', 'rejected'].includes(item.status)))) ||
+      ('submittedCandidateHashes' in snapshot && (!Array.isArray(snapshot.submittedCandidateHashes) ||
+        snapshot.submittedCandidateHashes.length > CANDIDATE.submitted ||
+        !snapshot.submittedCandidateHashes.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)))) ||
       ('plans' in snapshot && (!Array.isArray(snapshot.plans) ||
         !snapshot.plans.every(plan => isRecord(plan) && typeof plan.id === 'string' &&
           typeof plan.owner === 'string' && typeof plan.goal === 'string' && PROJECTS.includes(plan.project) &&
@@ -192,8 +196,12 @@ const save = () => {
   if (shuttingDown) return
   const tmp = `${STATE_FILE}.${process.pid}.tmp`
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flush: true })
-  renameSync(tmp, STATE_FILE)
   syncDirectory(DATA)
+  renameSync(tmp, STATE_FILE)
+  // After publication callers must keep the staged work, even if the durability sync fails.
+  try { syncDirectory(DATA) } catch (error) {
+    log('state snapshot directory sync failed after publication', error.code ?? error.message)
+  }
 }
 function syncDirectory(dir) {
   const directory = openSync(dir, 'r')
@@ -1022,6 +1030,7 @@ function memoryFor(job, executor) {
 const textBackupHolds = new Map()
 
 async function availableTextBackup(job) {
+  if (job.by === 'chatgpt-gateway') return null
   const backup = byId(textBackup(job))
   if (!backup || !rules.canReadProject(job, backup.id)) return null
   const hold = state.agents[backup.id]?.hold
@@ -1328,6 +1337,11 @@ async function pump() {
       const job = nextQueued(state.jobs, j => ![...running.values()].some(slot => slot.jobId === j.id) &&
         (j === codeJob || (j.agent === a.id && j.status === 'queued' && !j.workflow)))
       if (!job) continue
+      // Older snapshots can contain gateway research previously routed to GPT.
+      if (job.by === 'chatgpt-gateway' && job.type === 'text' && a.id !== 'dot') {
+        cancelQueuedJob(job, 'hub', 'access')
+        continue
+      }
       // A child job needs a ready helper; any other non-code job is not started on a helper whose state is unknown
       // (it reported no sign of being signed in or available — codex re-audit 07.12.2026). Code jobs have their own
       // order of helpers and move on to the next one.
@@ -2008,7 +2022,11 @@ function createCodeJob(body, by = 'claude', queue = {}, graphNode = null, verifi
   }
   if (verification) verification.node.verifyJobId = job.id
   state.jobs.push(job)
-  try { save() } catch (error) {
+  try {
+    syncDirectory(dir)
+    syncDirectory(join(DATA, 'jobs'))
+    save()
+  } catch (error) {
     if (verification) delete verification.node.verifyJobId
     state.jobs.pop()
     if (graphNode) Object.assign(graphNode.graph.nodes.find(n => n.id === graphNode.id), { state: 'pending', jobId: null })
@@ -2029,7 +2047,7 @@ const send = (res, code, body, type = 'application/json') => {
 // The socket is shared with the helpers. A caller name must be backed by a credential.
 const graphExecutors = ['gpt', 'qwen', 'dot', 'codex']
 
-function graphTextRouting(kind, order, priority, job, task) {
+function graphTextRouting(kind, order, priority, job, task, hasInputs) {
   const unavailable = order.filter(id => byId(id)?.canRun?.() === false)
   const routing = codeRouting(kind, order, priority, unavailable, job)
   const views = routing.views.map(view => {
@@ -2041,7 +2059,7 @@ function graphTextRouting(kind, order, priority, job, task) {
   })
   return {
     ...routing, views,
-    canReadProject: id => routing.canReadProject(id) && (id !== 'dot' || publicForDot(task)),
+    canReadProject: id => routing.canReadProject(id) && (id !== 'dot' || (!hasInputs && publicForDot(task))),
   }
 }
 
@@ -2061,7 +2079,7 @@ function launchGraphText(node, inputs, graph) {
   })
   const order = node.executor === 'auto' ? [...new Set([...kindOrder(kind), ...eligible])].filter(id => eligible.includes(id))
     : eligible.filter(id => id === node.executor)
-  const { chosen, skipped } = routeTask(graphTextRouting(kind, order, node.priority, queue, task))
+  const { chosen, skipped } = routeTask(graphTextRouting(kind, order, node.priority, queue, task, node.deps?.length > 0))
   if (!chosen) return { error: skipped.length ? skipped.map(s => `${s.id}:${s.reason}`).join(',').slice(0, 150) : `no-executor:${node.executor}` }
   const agent = byId(chosen)
   try {
@@ -2332,6 +2350,8 @@ async function handleGraphRequest(req, res, path, client, can, recheck, checkEmp
     if (hasGraphFields(body)) return send(res, 400, { error: 'Поля связи с графом запрещены.' })
     if (typeof body?.requestKey === 'string' && body.requestKey.startsWith('plan-'))
       return send(res, 400, { error: 'Ключи с префиксом plan- зарезервированы.' })
+    if (Array.isArray(body?.nodes) && body.nodes.some(node => ['qwen', 'codex'].includes(node?.executor)) &&
+        (!can('jobs:code') || !recheck('jobs:code'))) return deny()
     const { code, graph, error } = graphs.create(body, client)
     return send(res, code, error ? { error } : graph)
   }
@@ -2433,9 +2453,12 @@ async function handleCandidateRequest(req, res, url, caller, can, recheck, deny)
     const item = state.candidates.find(candidate => candidate.id === route[1] && canRead(candidate))
     if (item) {
       if (item.status === 'new') {
+        const submitted = state.submittedCandidateHashes
         item.status = body.status
+        if (item.status === 'submitted') state.submittedCandidateHashes = rememberSubmitted(submitted ?? [], item.fingerprint)
         try { save() } catch (error) {
           item.status = 'new'
+          state.submittedCandidateHashes = submitted
           throw error
         }
       }
@@ -2448,6 +2471,15 @@ async function handleCandidateRequest(req, res, url, caller, can, recheck, deny)
 function canReadJobProject(job, client, keyed = true) {
   // plan/graph/verifier jobs are the owner's and reached only with an individual key, never through the legacy shared token
   return !(job.graph || job.plan || job.graphVerify) || (keyed && job.by === client && rules.canReadProject(job, client))
+}
+
+// A graph node belongs to the graph owner, so the rule above hides it from the helper it was given to. Dot alone, with its
+// own key, may read a node assigned to it. Only a node with no earlier nodes: their results are the owner's own material,
+// and a word filter cannot tell whether such a text may leave the server.
+function dotGraphNode(job) {
+  if (job.agent !== 'dot' || !job.graph || job.plan || job.graphVerify || !publicForDot(job.task)) return false
+  const node = state.graphs.find(g => g.id === job.graph.id)?.nodes.find(n => n.id === job.graph.node)
+  return !!node && !node.deps?.length
 }
 
 const registry = loadClients(process.env.HUB_CLIENTS || './config-agents/clients.json')
@@ -2479,7 +2511,10 @@ function clientOf(req, recheck = false) {
       legacyWarnings.set(id, at)
       console.warn(`[hub] legacy caller token used by ${id}`)
     }
-    return { id, scopes: legacyScopes.get(id) }
+    // Registry grants and legacy role ceilings must both allow the action.
+    const entry = registry.legacyClient(id, at, recheck)
+    if (!entry) return null
+    return { id, scopes: legacyScopes.get(id).filter(scope => hasScope(entry, scope)) }
   }
   const result = registry.authenticate({ id, key, recheck })
   return result.ok ? result.client : null
@@ -2518,12 +2553,24 @@ const server = createServer(async (req, res) => {
     const caller = namedLegacyDot ? undefined : clientOf(req)
     const client = caller?.id
     if (caller === null) return send(res, 403, { error: 'Нет доступа.' })
+    // The panel's key is answered here and only here: two reads, nothing else — whatever other scopes it were given.
+    if (client === 'panel' || hasScope(caller, 'panel:read') || path.startsWith('/api/panel')) {
+      if (!caller || typeof req.headers['x-jarvis-key'] !== 'string' || !hasScope(caller, 'panel:read') || req.method !== 'GET' || !/^\/api\/panel(\/|$)/.test(path)) return send(res, 403, { error: 'Нет доступа.' })
+      if (path === '/api/panel') {
+        const ordinary = (job) => !(job.graph || job.plan || job.graphVerify)
+        const agents = await Promise.all(AGENTS.map((a) => agentView(a, ordinary)))
+        return send(res, 200, panelOverview(state.jobs, agents, new Date().toISOString()))
+      }
+      const one = /^\/api\/panel\/jobs\/(j-\d{8}-[0-9a-f]{6})$/.exec(path)
+      const job = one && state.jobs.find((j) => j.id === one[1])
+      return job ? send(res, 200, panelJob(job)) : send(res, 404, { error: 'Нет такой задачи.' })
+    }
     if (path === '/mcp' && dot) {
       const actsForDot = client === 'dot-gateway' && hasScope(caller, 'mcp:dot') && caller.actFor?.includes('dot')
       if (!actsForDot && (caller !== undefined || !legacyEnabled)) return send(res, 403, { error: 'Нет доступа.' })
       return await dot.handle(req, res, send,
         (id) => state.jobs.find(job => job.id === id &&
-          rules.canReadProject(job, 'dot') && canReadJobProject(job, 'dot')),
+          rules.canReadProject(job, 'dot') && (canReadJobProject(job, 'dot') || (actsForDot && dotGraphNode(job)))),
         () => shuttingDown || running.get('dot')?.cancelled || running.get('dot')?.expired, actsForDot,
         () => {
           if (shuttingDown) return false
@@ -2542,7 +2589,8 @@ const server = createServer(async (req, res) => {
     const can = (scope) => permits(caller, scope)
     const canReadJobs = can('view') || can('jobs:read')
     const jobForCaller = job => publicJob(job, client === 'chatgpt-gateway' || (!can('view') && job.agent === 'chatgpt'))
-    const visible = (job) => canReadJobProject(job, client, keyed) && (client === 'chatgpt-gateway' ? job.by === client
+    // only the owner-side clients see ordinary jobs of other clients; any other registry client sees its own jobs
+    const visible = (job) => canReadJobProject(job, client, keyed) && (client === 'chatgpt-gateway' || !['ui', 'bridge', 'claude', 'courier'].includes(client) ? job.by === client
       : client !== 'bridge' || job.by !== 'claude')
     const visibleNotice = job => visible(job) || (canReadJobProject(job, client, keyed) && client === 'bridge' && job.agent === 'chatgpt' && job.notify)
     const findVisibleJob = (id) => state.jobs.find((job) => job.id === id && visible(job))
@@ -2579,7 +2627,7 @@ const server = createServer(async (req, res) => {
         let changed = false
         const jobs = []
         for (const job of state.jobs) {
-          if (job.agent !== 'chatgpt' || !canReadJobProject(job, client)) continue
+          if (job.agent !== 'chatgpt' || !rules.canReadProject(job, 'chatgpt') || !canReadJobProject(job, client)) continue
           if (refreshChatGPT(job, at)) changed = true
           if (job.status === 'queued') {
             const { id, createdAt, deadlineAt } = job
@@ -2601,7 +2649,7 @@ const server = createServer(async (req, res) => {
       if (shuttingDown) return send(res, 503, { error: 'Служба останавливается.' })
       if (!recheck('inbox')) return deny()
       const unavailable = () => send(res, 404, { error: 'Нет такой задачи.' })
-      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt' && canReadJobProject(j, client))
+      const job = state.jobs.find(j => j.id === id && j.agent === 'chatgpt' && rules.canReadProject(j, 'chatgpt') && canReadJobProject(j, client))
       if (!job) return unavailable()
       const at = now()
       let body
@@ -2641,7 +2689,7 @@ const server = createServer(async (req, res) => {
       if (refreshChatGPT(job, at)) save()
       if (typeof body?.claim !== 'string' || body.claim !== job.inboxClaim) return unavailable()
       const { outcome, report, proposals } = body
-      if (!['done', 'failed'].includes(outcome) || typeof report !== 'string' || !report.length
+      if (!['done', 'failed'].includes(outcome) || typeof report !== 'string' || !report.trim()
           || [...report].length > 40000 || (proposals !== undefined && !validProposals(proposals))) return invalid()
       const receipt = createHash('sha256').update(JSON.stringify([outcome, report, proposals?.map(p =>
         Object.fromEntries(Object.entries(p).sort(([a], [b]) => a.localeCompare(b))))])).digest('hex')
@@ -2987,7 +3035,9 @@ const server = createServer(async (req, res) => {
       if (!keyed || caller.job?.graph || caller.job?.plan || caller.job?.graphVerify) return deny()
       return await handleGraphRequest(req, res, path, client, can, recheck, checkEmptyAction, deny)
     }
-    if (req.method === 'POST' && path === '/api/jobs') {
+    const primaryGPT = path === '/api/jobs/gpt-primary'
+    if (req.method === 'POST' && (path === '/api/jobs' || primaryGPT)) {
+      if (primaryGPT && (!keyed || client !== 'bridge' || caller.kind !== 'internal' || !can('jobs:create'))) return deny()
       const gateway = client === 'chatgpt-gateway'
       if (gateway ? !can('jobs:research') : !can('jobs:create') && !can('jobs:code')) return deny()
       const parts = []
@@ -3013,16 +3063,31 @@ const server = createServer(async (req, res) => {
       if (hasRuleFields(body)) return gateway ? deny() : send(res, 400, { error: 'Поля обязательных правил запрещены.' })
       if (graphFields) return gateway ? deny() : send(res, 400, { error: 'Поля связи с графом запрещены.' })
       if (planFields) return gateway ? deny() : send(res, 400, { error: 'Поля связи с планом запрещены.' })
+      if (primaryGPT && (body.type !== 'text' || body.agent !== 'gpt' || !body.project || body.notify !== true ||
+          typeof body.requestKey !== 'string' || !/^primary\.[a-f0-9]{64}$/.test(body.requestKey) ||
+          Object.keys(body).some(k => !['type', 'agent', 'project', 'task', 'notify', 'requestKey', 'memoryRefs', 'memoryPack'].includes(k)) ||
+          rules.status().mode !== 'required' || rules.status().reason)) return deny()
+      // Bind retries to the original operation, including project and private inputs.
+      // Keep only a digest in the snapshot. Pre-upgrade jobs have no digest.
+      let digest
+      const requestDigest = () => digest ??= createHash('sha256').update(path).update(JSON.stringify(body, (_, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+          : value)).digest('hex')
+      const replay = job => job.requestDigest && job.requestDigest !== requestDigest()
+        ? send(res, 409, { error: 'Ключ запроса уже использован с другими параметрами.' })
+        : send(res, 200, jobForCaller(job))
       const requestFields = () => {
         if (body.requestKey !== undefined && (typeof body.requestKey !== 'string' || !/^[A-Za-z0-9._-]{1,100}$/.test(body.requestKey))) return null
         if (body.project !== undefined && !['tech', 'helpers', 'jarvis', 'yug-transfer'].includes(body.project)) return null
         if (body.priority !== undefined && (!Number.isInteger(body.priority) || body.priority < 0 || body.priority > 2)) return null
         if (body.deadlineAt !== undefined && (typeof body.deadlineAt !== 'string' || !Number.isFinite(Date.parse(body.deadlineAt)))) return null
         return {
+          ...(primaryGPT ? { gptOnly: true } : {}),
           ...(body.project !== undefined ? { project: body.project } : {}),
           ...(body.priority !== undefined ? { priority: body.priority } : {}),
           ...(body.deadlineAt !== undefined ? { deadlineAt: new Date(body.deadlineAt).toISOString() } : {}),
-          ...(body.requestKey !== undefined ? { requestKey: body.requestKey, requestClient: client } : {}),
+          ...(body.requestKey !== undefined ? { requestKey: body.requestKey, requestClient: client, requestDigest: requestDigest() } : {}),
         }
       }
       const blockedMemory = () => {
@@ -3052,28 +3117,17 @@ const server = createServer(async (req, res) => {
         const atCap = () => state.jobs.filter(j => j.by === client && j.createdAt.slice(0, 10) === now().slice(0, 10)).length >= 20
         const capped = () => send(res, 429, { error: 'Дневной предел 20 задач исчерпан.' })
         let job = existing()
-        if (job) return send(res, 200, jobForCaller(job))
+        if (job) return replay(job)
         if (atCap()) return capped()
-        const route = selectTool(await workflowInventory('research.public'), { tool: 'research.public', effect: 'read' })[0]
+        const inventory = await workflowInventory('research.public')
+        const route = selectTool(inventory.filter(view => view.id === 'dot'), { tool: 'research.public', effect: 'read' })[0]
         if (!recheck('jobs:research')) return deny()
         job = existing()
-        if (job) return send(res, 200, jobForCaller(job))
+        if (job) return replay(job)
         if (atCap()) return capped()
         if (!route) return send(res, 503, { error: 'Сейчас нет доступного исполнителя исследования.' })
         const selected = byId(route.agent.id)
         const r = createTextJob(selected, { task: body.task, by: client, research: selected.callbackJobs === true, queue })
-        return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
-      }
-      if (body.agent === 'chatgpt') {
-        if (!['bridge', 'claude'].includes(client) || !can('jobs:create') || !recheck('jobs:create')) return deny()
-        if (body.type !== 'text' || body.research !== undefined) return send(res, 400, { error: 'Нужна текстовая задача.' })
-        const queue = requestFields()
-        if (!queue) return invalidFields()
-        delete queue.deadlineAt
-        const existing = findRequestJob(state.jobs, client, body.requestKey)
-        if (existing) return send(res, 200, jobForCaller(existing))
-        if (blockedMemory()) return
-        const r = createTextJob(byId('chatgpt'), { task: body.task, by: client === 'bridge' ? 'jarvis' : client, notify: body.notify, queue })
         return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
       }
       const directCode = (client === 'claude' || client === 'bridge') && can('jobs:code')
@@ -3087,9 +3141,20 @@ const server = createServer(async (req, res) => {
           return true
         }
         if (job.type === 'code' ? directCode && recheck('jobs:code') : can('jobs:create') && recheck('jobs:create'))
-          send(res, 200, jobForCaller(job))
+          replay(job)
         else deny()
         return true
+      }
+      if (body.agent === 'chatgpt') {
+        if (!['bridge', 'claude'].includes(client) || !can('jobs:create') || !recheck('jobs:create')) return deny()
+        if (body.type !== 'text' || body.research !== undefined) return send(res, 400, { error: 'Нужна текстовая задача.' })
+        const queue = requestFields()
+        if (!queue) return invalidFields()
+        if (repeat()) return
+        if (!rules.canReadProject(queue, 'chatgpt')) return deny()
+        if (blockedMemory()) return
+        const r = createTextJob(byId('chatgpt'), { task: body.task, by: client === 'bridge' ? 'jarvis' : client, notify: body.notify, queue })
+        return r.error ? send(res, r.code, { error: r.error }) : send(res, 201, jobForCaller(r.job))
       }
       // Code tasks come straight to the socket from Claude or the authenticated bridge.
       if (body?.type === 'code') {
@@ -3157,6 +3222,7 @@ const server = createServer(async (req, res) => {
         const project = queue.project ?? 'tech'
         const candidate = { type: 'text', agent: target.id, task: body.task, project, rulesProject: project }
         if (body.type === 'text' && (unavailable || view.hold || !view.underCap)) {
+          if (primaryGPT) return send(res, 503, { error: 'GPT недоступен.' })
           initialFailure = view.hold?.kind ?? (!view.underCap ? 'limit' : view.status)
           initialBackup = await availableTextBackup(candidate)
         }
@@ -3175,7 +3241,7 @@ const server = createServer(async (req, res) => {
       const j = findVisibleJob(m[1])
       const review = j?.lifecycle?.state === 'REVIEW'
       if (!j || (!review && (j.plan || j.graphVerify)) || (j.graph && !can('graphs:control')) || (client !== 'ui' && client !== 'bridge' && j.by !== client)) return send(res, 404, { error: 'Нет такой задачи.' })
-      if (review && (!can('graphs:control') || !recheck('graphs:control'))) return deny()
+      if ((j.graph || review) && (!can('graphs:control') || !recheck('graphs:control'))) return deny()
       const refreshed = j.agent === 'chatgpt' ? refreshChatGPT(j, now(), false) : refreshInboxJob(j, now(), setState)
       if (refreshed) save()
       if (j.workflow && !review) return workflows.cancel(j.id) ? send(res, 200, jobForCaller(j))
